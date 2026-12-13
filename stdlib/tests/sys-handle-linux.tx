@@ -1,0 +1,146 @@
+// std/sys_handle 与运行时的 SysHandle（Linux）：最后一个引用释放即关闭；共享引用；显式关闭后不再重复关闭；跨线程 detach／adopt
+// 与令牌只能兑换一次；关闭时本线程的 I/O 等待以 IO_CLOSED 终结；任务被取消时句柄随之关闭；千个句柄建、放之后描述符数回到原值。
+// 只在 Linux 宿主上运行（verify 跳过名字以 -linux.tx 结尾的用例）。
+import { sysHandleOf, sysHandleRaw, sysHandleClose, sysHandleDetach, sysHandleAdopt, HANDLE_FD } from "std/sys_handle";
+import { ioReady, IO_READ, IO_CLOSED } from "std/io_ready";
+import { timeout } from "std/task";
+
+declare function lxPipe2(fds: Bytes, flags: int): int from syscall "pipe2";
+declare function lxClose(fd: int): int from syscall "close";
+declare function lxFcntl(fd: int, cmd: int, arg: int): int from syscall "fcntl";
+
+// O_NONBLOCK｜O_CLOEXEC
+const PIPE_FLAGS: int = 526336;
+const F_GETFD: int = 1;
+const EBADF: int = -9;
+
+struct Pipe { r: int, w: int }
+
+function pipe(): Pipe {
+    const b = bytesNew(8);
+    const rc = lxPipe2(b, PIPE_FLAGS);
+    if (rc != 0) { panic("pipe2 失败：" + toStr(rc)); }
+    const r = (bytesGetLE<i32>(b, 0) ?? (0 as i32)) as int;
+    const w = (bytesGetLE<i32>(b, 4) ?? (0 as i32)) as int;
+    return Pipe { r: r, w: w };
+}
+
+function isOpen(fd: int): bool { return lxFcntl(fd, F_GETFD, 0) != EBADF; }
+
+// 建一个句柄、取系统值后返回：唯一的引用随帧释放。
+function wrapAndDrop(fd: int): int {
+    const h = sysHandleOf(fd, HANDLE_FD);
+    return sysHandleRaw(h);
+}
+
+struct Held { s: SysHandle }
+
+function keepIn(xs: List<Held>, fd: int): void {
+    const h = sysHandleOf(fd, HANDLE_FD);
+    listPush(xs, Held { s: h });
+}
+
+// 关闭两次后建一个新管道再返回：句柄在新管道建好之后才随帧释放。
+function reuseAfterClose(fd: int): Pipe {
+    const h = sysHandleOf(fd, HANDLE_FD);
+    sysHandleClose(h);
+    assert(sysHandleRaw(h) == -1, "关闭后系统值为 -1");
+    assert(!isOpen(fd), "已关闭");
+    sysHandleClose(h);
+    return pipe();
+}
+
+function adoptFails(token: int): bool {
+    const g = sysHandleAdopt(token) catch (e) { return len(e.message) > 0; };
+    sysHandleClose(g);
+    return false;
+}
+
+async function cancelled(fd: int): bool {
+    const r = await timeout<int>(holdForever(fd), 20) catch (e) { return true; };
+    return r == -2;
+}
+
+async function holdForever(fd: int): int {
+    const h = sysHandleOf(fd, HANDLE_FD);
+    return await ioReady(sysHandleRaw(h), IO_READ, 0) catch -1;
+}
+
+test "最后一个引用释放即关闭" {
+    const p = pipe();
+    assert(wrapAndDrop(p.r) == p.r, "系统值原样取回");
+    assert(!isOpen(p.r), "读端已随句柄关闭");
+    assert(isOpen(p.w), "写端不受影响");
+    lxClose(p.w);
+}
+
+test "还有引用时不关闭" {
+    const p = pipe();
+    const xs: List<Held> = listNew();
+    keepIn(xs, p.r);
+    assert(isOpen(p.r), "列表还持有引用");
+    for (h in xs) { sysHandleClose(h.s); }
+    assert(!isOpen(p.r), "显式关闭");
+    lxClose(p.w);
+}
+
+test "显式关闭之后释放不再关闭（描述符号已被复用）" {
+    const p = pipe();
+    // 新管道复用刚关掉的描述符号；旧句柄随后释放时不得把它关掉。
+    const q = reuseAfterClose(p.r);
+    assert(q.r == p.r, "描述符号被复用：" + toStr(q.r) + " / " + toStr(p.r));
+    lxClose(p.w);
+    assert(isOpen(q.r), "旧句柄已作废，没有动复用的描述符");
+    lxClose(q.r); lxClose(q.w);
+}
+
+test "跨线程 detach／adopt，令牌只能兑换一次" {
+    const p = pipe();
+    const h = sysHandleOf(p.r, HANDLE_FD);
+    const token = sysHandleDetach(h);
+    assert(token >= 0, "得到令牌");
+    assert(sysHandleRaw(h) == -1, "交出后原对象作废");
+    assert(sysHandleDetach(h) == -1, "作废的对象不能再交出");
+    assert(isOpen(p.r), "交出不关闭");
+    const t = threadSpawn((): int => {
+            const g = sysHandleAdopt(token) catch (e) { return -2; };
+            const raw = sysHandleRaw(g);
+            sysHandleClose(g);
+            return raw;
+        });
+    assert((threadJoin(t) catch -3) == p.r, "另一线程兑换后得到同一个系统值");
+    assert(!isOpen(p.r), "另一线程关闭了它");
+    assert(adoptFails(token), "第二次兑换得错误值");
+    lxClose(p.w);
+}
+
+test "关闭时本线程的等待以 IO_CLOSED 终结" {
+    const p = pipe();
+    const h = sysHandleOf(p.r, HANDLE_FD);
+    const w = ioReady(sysHandleRaw(h), IO_READ, 0);
+    sysHandleClose(h);
+    assert((await w catch -1) == IO_CLOSED, "等待者得 IO_CLOSED");
+    lxClose(p.w);
+}
+
+test "任务被取消时句柄随之关闭" {
+    const p = pipe();
+    assert(await cancelled(p.r) catch false, "超时");
+    assert(!isOpen(p.r), "被取消的任务持有的句柄已关闭");
+    lxClose(p.w);
+}
+
+test "千个句柄建、放之后描述符数回到原值" {
+    const first = pipe();
+    lxClose(first.r); lxClose(first.w);
+    let i = 0;
+    while (i < 1000) {
+        const p = pipe();
+        wrapAndDrop(p.r);
+        wrapAndDrop(p.w);
+        i = i + 1;
+    }
+    const last = pipe();
+    assert(last.r == first.r && last.w == first.w, "描述符号回到原处：" + toStr(last.r) + "," + toStr(last.w));
+    lxClose(last.r); lxClose(last.w);
+}

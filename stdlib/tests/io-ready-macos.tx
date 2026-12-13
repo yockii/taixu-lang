@@ -1,0 +1,106 @@
+// std/io_ready 与调度泵的 I/O 等待（macOS kqueue）：管道读端上的等待——先挂起、写入后唤醒；截止时间到期；无效句柄；同一句柄上两个
+// 等待者都被唤醒；数据已在时立即就绪；没有写者时主入口阻塞在轮询器上而不判死锁；SysHandle 关闭时等待得 IO_CLOSED。
+// 只在 macOS 宿主上运行（verify 跳过名字以 -macos.tx 结尾的用例）。
+import { ioReady, IO_READ, IO_WRITE, IO_READY, IO_DEADLINE, IO_INVALID, IO_CLOSED } from "std/io_ready";
+import { sysHandleOf, sysHandleRaw, sysHandleClose, HANDLE_FD } from "std/sys_handle";
+import { monotonicNs } from "std/deadline";
+
+declare function pipe(fds: Bytes): i32 from "libSystem";
+declare function read(fd: i32, buf: Bytes, n: usize): isize from "libSystem";
+declare function write(fd: i32, buf: Bytes, n: usize): isize from "libSystem";
+declare function close(fd: i32): i32 from "libSystem";
+declare function fcntl(fd: i32, cmd: i32, ...arg: i32): i32 from "libSystem";
+
+// F_SETFL 4、O_NONBLOCK 4。
+struct Pipe { r: int, w: int }
+
+function newPipe(): Pipe {
+    const b = bytesNew(8);
+    if (pipe(b) != (0 as i32)) { panic("pipe 失败"); }
+    const r = bytesGetLE<i32>(b, 0) ?? (0 as i32);
+    const w = bytesGetLE<i32>(b, 4) ?? (0 as i32);
+    fcntl(r, 4 as i32, 4 as i32);
+    fcntl(w, 4 as i32, 4 as i32);
+    return Pipe { r: r as int, w: w as int };
+}
+
+function put(fd: int, text: string): int {
+    const b = bytesFromStr(text);
+    return write(fd as i32, b, bytesLen(b) as usize) as int;
+}
+
+function shut(p: Pipe): void {
+    close(p.r as i32);
+    close(p.w as i32);
+}
+
+async function writeLater(fd: int, ms: int, text: string): int {
+    await sleepMs(ms) catch (e) { return -1; };
+    return put(fd, text);
+}
+
+async function readWhenReady(fd: int): string {
+    const code = await ioReady(fd, IO_READ, 0) catch -1;
+    if (code != IO_READY) { return "code " + toStr(code); }
+    const b = bytesNew(64);
+    const n = read(fd as i32, b, 64 as usize) as int;
+    if (n <= 0) { return "read " + toStr(n); }
+    return bytesToStr(bytesSlice(b, 0, n)) catch "?";
+}
+
+test "等待挂起、写入后唤醒" {
+    const p = newPipe();
+    const reader = readWhenReady(p.r);
+    const writer = writeLater(p.w, 20, "hello");
+    assert((await reader catch "err") == "hello", "唤醒后读到数据");
+    assert((await writer catch -1) == 5, "写入 5 字节");
+    shut(p);
+}
+
+test "截止时间到期得 IO_DEADLINE" {
+    const p = newPipe();
+    const t0 = monotonicNs() catch 0;
+    const code = await ioReady(p.r, IO_READ, t0 + 30000000) catch -1;
+    const elapsed = (monotonicNs() catch 0) - t0;
+    assert(code == IO_DEADLINE, "截止码：" + toStr(code));
+    assert(elapsed >= 29000000, "至少等了约 30 毫秒：" + toStr(elapsed));
+    shut(p);
+}
+
+test "无效句柄得 IO_INVALID" {
+    assert((await ioReady(-1, IO_READ, 0) catch -1) == IO_INVALID, "负句柄");
+    assert((await ioReady(987654, IO_READ, 0) catch -1) == IO_INVALID, "未打开的描述符");
+}
+
+test "同一句柄两个等待者都被唤醒、写端立即可写" {
+    const p = newPipe();
+    const a = ioReady(p.r, IO_READ, 0);
+    const b = ioReady(p.r, IO_READ, 0);
+    assert((await ioReady(p.w, IO_WRITE, 0) catch -1) == IO_READY, "空管道的写端可写");
+    const writer = writeLater(p.w, 10, "x");
+    assert((await a catch -1) == IO_READY && (await b catch -1) == IO_READY, "两个等待者");
+    assert((await writer catch -1) == 1, "写入");
+    assert((await ioReady(p.r, IO_READ, 0) catch -1) == IO_READY, "数据还在时立即就绪");
+    shut(p);
+}
+
+test "主入口直接等 I/O：没有任务与定时器时阻塞在轮询器上，不判死锁" {
+    const p = newPipe();
+    const fd = p.w;
+    const t = threadSpawn((): int => {
+            await sleepMs(20) catch (e) { return -1; };
+            return put(fd, "z");
+        });
+    assert((await ioReady(p.r, IO_READ, 0) catch -1) == IO_READY, "入口等到另一线程写入");
+    assert((threadJoin(t) catch -1) == 1, "线程写入 1 字节");
+    shut(p);
+}
+
+test "SysHandle 关闭时等待得 IO_CLOSED" {
+    const p = newPipe();
+    const h = sysHandleOf(p.r, HANDLE_FD);
+    const w = ioReady(sysHandleRaw(h), IO_READ, 0);
+    sysHandleClose(h);
+    assert((await w catch -1) == IO_CLOSED, "等待者得 IO_CLOSED");
+    close(p.w as i32);
+}

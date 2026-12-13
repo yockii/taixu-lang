@@ -1,0 +1,198 @@
+// std/fetch 的带请求头取页（fetchAsyncWith）与流式取（fetchOpenAsync／fetchReadAsync／fetchCloseAsync）：服务端用 std/http_server
+// 或原样套接字，与客户端跑在同一个线程里。覆盖请求头送达、同源跳转保留与跨源跳转去掉凭据、不许给的头、逐块读正文、Range 与 206、
+// 流式跟随跳转、chunked 正文、正文超上限、连接提前断开时已读到的部分。只用 127.0.0.1，端口取 0。
+// 运行：taixu test tests/fetch-stream.tx
+import { fetchAsyncWith, fetchOpenAsync, fetchReadAsync, fetchCloseAsync, fetchDefaults, FetchOptions, FetchStream } from "std/fetch";
+import { HttpServer, HttpRequest, HttpResponse, httpListen, httpServerDefaults, httpServerPort, httpAccept, httpRespond, httpShutdown } from "std/http_server";
+import { HttpHeader, httpHeaderText } from "std/http_wire";
+import { listenTcp, accept, read, writeAll, close, tcpListenerClose, tcpListenerAddr, TcpListener, TcpConn } from "std/net";
+
+function header(name: string, value: string): HttpHeader { return HttpHeader { name: name, value: bytesFromStr(value) }; }
+
+function text(req: HttpRequest, name: string): string {
+    const t = httpHeaderText(req.head, name) catch (e) { return "?"; };
+    if (!t.present) { return "-"; }
+    return t.value;
+}
+
+// 0..n-1 各字节取 i % 251，便于核对区间。
+function pattern(n: int): Bytes {
+    const b = bytesNew(n);
+    let i = 0;
+    while (i < n) { bytesSet(b, i, i % 251); i = i + 1; }
+    return b;
+}
+
+// 按路径回应：/echo 回送几个请求头；/to-same 同源跳到 /echo；/to-other 跳到另一个服务端的 /echo；/big 回 300000 字节（认 Range）。
+async function handle(req: HttpRequest, other: int): void | Error {
+    const headers: List<HttpHeader> = listNew();
+    let status = 200;
+    let body = bytesNew(0);
+    if (req.path == "/echo") {
+        body = bytesFromStr("auth=" + text(req, "Authorization") + " x=" + text(req, "X-Probe") + " ae=" + text(req, "Accept-Encoding") + " ua=" + text(req, "User-Agent"));
+    } else if (req.path == "/to-same") {
+        status = 302;
+        listPush(headers, header("Location", "/echo"));
+    } else if (req.path == "/to-other") {
+        status = 302;
+        listPush(headers, header("Location", "http://127.0.0.1:" + toStr(other) + "/echo"));
+    } else if (req.path == "/big") {
+        const all = pattern(300000);
+        const range = text(req, "Range");
+        if (strFind(range, "bytes=") == 0 && strFind(range, "-") == len(range) - 1) {
+            let from = 0;
+            for (c in strSlice(range, 6, len(range) - 1)) { from = from * 10 + (c - '0'); }
+            status = 206;
+            listPush(headers, header("Content-Range", "bytes " + toStr(from) + "-299999/300000"));
+            body = bytesSlice(all, from, 300000 - from);
+        } else {
+            body = all;
+        }
+        listPush(headers, header("Accept-Ranges", "bytes"));
+    } else {
+        status = 404;
+    }
+    (await httpRespond(req, HttpResponse { status: status, headers: headers, body: body }))?;
+}
+
+async function serveLoop(srv: Ref<HttpServer>, other: int): int {
+    let n = 0;
+    while (true) {
+        const req = (await httpAccept(srv)) catch (e) { return n; };
+        n = n + 1;
+        detach handle(req, other);
+    }
+    return n;
+}
+
+async function bodyOf(url: string, headers: List<HttpHeader>): string {
+    const r = (await fetchAsyncWith(url, fetchDefaults(), headers)) catch (e) { return "error: " + e.message; };
+    return toStr(r.status) + " " + (bytesToStr(r.body) catch "?");
+}
+
+async function rejected(url: string, headers: List<HttpHeader>): bool {
+    (await fetchAsyncWith(url, fetchDefaults(), headers)) catch (e) { return true; };
+    return false;
+}
+
+// 读完一个流，返回总长；核对内容为 pattern 从 from 起的字节。
+async function drain(s: Ref<FetchStream>, from: int, chunk: int): int | Error {
+    let total = 0;
+    while (true) {
+        const part = (await fetchReadAsync(s, chunk))?;
+        if (bytesLen(part) == 0) { break; }
+        if (bytesLen(part) > chunk) { return err("chunk larger than asked"); }
+        let i = 0;
+        while (i < bytesLen(part)) {
+            if ((bytesGet(part, i) ?? -1) != (from + total + i) % 251) { return err("content mismatch at " + toStr(from + total + i)); }
+            i = i + 1;
+        }
+        total = total + bytesLen(part);
+    }
+    return total;
+}
+
+test "fetchAsyncWith：请求头送达，同源跳转保留凭据、跨源跳转去掉" {
+    const a = (await httpListen("127.0.0.1:0", httpServerDefaults())) catch (e) { panic(e.message); };
+    const b = (await httpListen("127.0.0.1:0", httpServerDefaults())) catch (e) { panic(e.message); };
+    const la = serveLoop(a, httpServerPort(b));
+    const lb = serveLoop(b, 0);
+    const base = "http://127.0.0.1:" + toStr(httpServerPort(a));
+    const h: List<HttpHeader> = listNew();
+    listPush(h, header("Authorization", "Bearer secret-token"));
+    listPush(h, header("X-Probe", "1"));
+    listPush(h, header("User-Agent", "probe/1"));
+    assert(((await bodyOf(base + "/echo", h)) catch "") == "200 auth=Bearer secret-token x=1 ae=gzip ua=probe/1", "headers delivered, User-Agent replaced");
+    assert(((await bodyOf(base + "/to-same", h)) catch "") == "200 auth=Bearer secret-token x=1 ae=gzip ua=probe/1", "same-origin redirect keeps credentials");
+    assert(((await bodyOf(base + "/to-other", h)) catch "") == "200 auth=- x=1 ae=gzip ua=probe/1", "cross-origin redirect drops credentials");
+    const bad: List<HttpHeader> = listNew();
+    listPush(bad, header("Host", "evil"));
+    assert(((await rejected(base + "/echo", bad)) catch false), "Host is generated");
+    const crlf: List<HttpHeader> = listNew();
+    listPush(crlf, header("X-Probe", "a\r\nInjected: 1"));
+    assert(((await rejected(base + "/echo", crlf)) catch false), "header value with CR LF rejected");
+    (await httpShutdown(a, 0)) catch (e) { panic(e.message); };
+    (await httpShutdown(b, 0)) catch (e) { panic(e.message); };
+    assert(((await la) catch -1) == 4, "server a");
+    assert(((await lb) catch -1) == 1, "server b");
+}
+
+test "fetchOpenAsync：逐块读、Range 与 206、跟随跳转、identity" {
+    const a = (await httpListen("127.0.0.1:0", httpServerDefaults())) catch (e) { panic(e.message); };
+    const la = serveLoop(a, 0);
+    const base = "http://127.0.0.1:" + toStr(httpServerPort(a));
+    const s = (await fetchOpenAsync(base + "/big", fetchDefaults(), listNew())) catch (e) { panic(e.message); };
+    assert(s.status == 200 && s.url == base + "/big", "head returned before the body");
+    assert(((await drain(s, 0, 7000)) catch -1) == 300000, "whole body in chunks");
+    assert(bytesLen((await fetchReadAsync(s, 10)) catch bytesFromStr("x")) == 0, "end stays at end");
+    const r: List<HttpHeader> = listNew();
+    listPush(r, header("Range", "bytes=123456-"));
+    const p = (await fetchOpenAsync(base + "/big", fetchDefaults(), r)) catch (e) { panic(e.message); };
+    const cr = httpHeaderText(p.head, "Content-Range") catch (e) { panic(e.message); };
+    assert(p.status == 206 && cr.value == "bytes 123456-299999/300000", "partial content");
+    assert(((await drain(p, 123456, 65536)) catch -1) == 300000 - 123456, "rest of the body");
+    const e = (await fetchOpenAsync(base + "/to-same", fetchDefaults(), listNew())) catch (e) { panic(e.message); };
+    assert(e.status == 200 && e.redirects == 1, "stream follows redirects");
+    const echo = bytesToStr((await fetchReadAsync(e, 65536)) catch bytesNew(0)) catch "";
+    assert(strFind(echo, "ae=identity") >= 0, "stream asks for identity encoding");
+    fetchCloseAsync(e);
+    const ae: List<HttpHeader> = listNew();
+    listPush(ae, header("Accept-Encoding", "gzip"));
+    assert(((await openRejected(base + "/big", ae)) catch false), "Accept-Encoding not allowed for streams");
+    (await httpShutdown(a, 0)) catch (e) { panic(e.message); };
+    assert(((await la) catch -1) == 4, "server");
+}
+
+async function openRejected(url: string, headers: List<HttpHeader>): bool {
+    (await fetchOpenAsync(url, fetchDefaults(), headers)) catch (e) { return true; };
+    return false;
+}
+
+// 原样套接字的服务端：读到请求头结束后按顺序回 replies 里的一条，然后关闭。
+async function rawServe(l: TcpListener, replies: List<string>): int {
+    let n = 0;
+    for (reply in replies) {
+        const c = (await accept(l, 0)) catch (e) { return -1; };
+        let raw = "";
+        while (strFind(raw, "\r\n\r\n") < 0) {
+            const part = (await read(c, 4096, 0)) catch (e) { break; };
+            if (bytesLen(part) == 0) { break; }
+            raw = raw + (bytesToStr(part) catch "");
+        }
+        (await writeAll(c, bytesFromStr(reply), 0)) catch (e) {};
+        close(c);
+        n = n + 1;
+    }
+    tcpListenerClose(l);
+    return n;
+}
+
+// 读完流，返回 "<字节数> <内容>" 或 "<已读字节数> error"。
+async function readAll(url: string, o: FetchOptions): string {
+    const s = (await fetchOpenAsync(url, o, listNew())) catch (e) { return "open error"; };
+    let out = "";
+    while (true) {
+        const part = (await fetchReadAsync(s, 3)) catch (e) { return toStr(len(out)) + " error"; };
+        if (bytesLen(part) == 0) { break; }
+        out = out + (bytesToStr(part) catch "?");
+    }
+    return toStr(len(out)) + " " + out;
+}
+
+test "fetchOpenAsync：chunked 正文、正文超上限、连接提前断开" {
+    const l = (await listenTcp("127.0.0.1:0", 8)) catch (e) { panic(e.message); };
+    const base = "http://127.0.0.1:" + toStr(tcpListenerAddr(l).port);
+    const replies: List<string> = listNew();
+    listPush(replies, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n7\r\n stream\r\n0\r\n\r\n");
+    listPush(replies, "HTTP/1.1 200 OK\r\nContent-Length: 40\r\n\r\n0123456789012345678901234567890123456789");
+    listPush(replies, "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n0123456789");
+    listPush(replies, "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    const server = rawServe(l, replies);
+    assert(((await readAll(base + "/", fetchDefaults())) catch "") == "12 hello stream", "chunked body decoded");
+    let small = fetchDefaults();
+    small.maxBodyBytes = 10;
+    assert(((await readAll(base + "/", small)) catch "") == "open error", "declared body over the limit");
+    assert(((await readAll(base + "/", fetchDefaults())) catch "") == "10 error", "early close after part of the body");
+    assert(((await readAll(base + "/", fetchDefaults())) catch "") == "2 ok", "1xx skipped");
+    assert(((await server) catch -1) == 4, "server");
+}

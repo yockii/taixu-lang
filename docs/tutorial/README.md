@@ -17,9 +17,9 @@
 | 03 | [03-control-flow.md](03-control-flow.md) | 控制流：条件严格 bool、while/for/for-in/switch |
 | 04 | [04-failure-channels.md](04-failure-channels.md) | 失败通道：`T \| Error`、`?`/`catch`/`??`、`T?` 桥接 |
 | 05 | [05-heap-references.md](05-heap-references.md) | 堆与引用：`new`/`Ref`/`Weak`/`List`，成环与 `--leak-check` |
-| 06 | [06-modules-stdlib.md](06-modules-stdlib.md) | 模块与标准库：import、`std/` 模块、自带的 Map/Set |
+| 06 | [06-modules-stdlib.md](06-modules-stdlib.md) | 模块与标准库：import、`std/` 模块、自带的 Map/Set、包与依赖（试验版） |
 | 07 | [07-closures-events.md](07-closures-events.md) | 闭包与函数类型：捕获、fn 类型字段、事件订阅 |
-| 08 | [08-async-tasks.md](08-async-tasks.md) | 异步与任务：async/await、TaskGroup、定时器与取消 |
+| 08 | [08-async-tasks.md](08-async-tasks.md) | 异步与任务：async/await、TaskGroup、定时器与取消、std/net 网络 |
 | 09 | [09-toolchain.md](09-toolchain.md) | 工具链：fmt/test/doc/lsp/dap/build 与发布 |
 | 10 | [10-gui.md](10-gui.md) | GUI 入门：取 GUI 库、`taixu init gui`、真窗、发布与重放测试 |
 | 11 | [11-ai-workflow.md](11-ai-workflow.md) | AI 原生工作流：CLI/LSP/MCP 三通道、诊断码即事实源 |

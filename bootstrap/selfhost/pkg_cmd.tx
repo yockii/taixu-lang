@@ -1,0 +1,1269 @@
+// `taixu pkg`（包管理试验版，第六、七节）：
+//   taixu pkg init [--name <包路径>]          在当前目录写 pkg.tx 与空锁（缺省名取 .git/config 里 origin 的地址）
+//   taixu pkg add <包路径> --dir <本地目录>    在 deps 与 replace 里各加一项（按源码位置插入，保留其余文本与注释），再重写锁
+//   taixu pkg get [<包路径>@<版本>]          取齐缓存里缺的依赖（先把给出的一条加进 deps）；联网由随工具链的取包工具做
+//                                           （tools/pkg_fetch.tx，编译后缓存），编译器只核对内容哈希、移入缓存并重写锁；
+//                                           TAIXU_PKG_MIRROR="<路径前缀>=<基地址>,…"（最长前缀优先，* 匹配全部）改从镜像取；
+//                                           --offline 只用缓存的下载区（同镜像布局），不联网。先只取各版本的 pkg.tx（最小版本选择与
+//                                           能力确认都只用清单），确认后才下载代码；--jobs 为同时下载的包数（缺省 4）。令牌按
+//                                           TAIXU_PKG_AUTH 或 netrc 由取包工具读（beta3-pkg-network-v0.1 第二节）
+//   taixu pkg serve [--addr <主机:端口>] [--dir <目录>] [--upstream <基地址>] [--offline]
+//                                           把缓存的下载区（或 --dir）按取包协议甲经 HTTP 提供（缺省 127.0.0.1:7070），缺的按需回源、
+//                                           落盘后不改；回源不带令牌
+//   taixu pkg vendor                          把锁里联网取得的包从缓存复制到 vendor/<路径>/ 并写 vendor/taixu-vendor.txt；
+//                                           有这份清单时编译从 vendor 取（版本须一致），复制后的内容哈希须与锁一致
+//   taixu pkg report [--format=json] <入口.tx> 构建报告：程序实际引用到的依赖代码按包列出声明的能力、用到的能力、声明了没用到的；
+//                                           持有底层权限（ffi、ffi.mem）的包列在最前
+//   taixu pkg why <能力> <入口.tx>            哪个包、哪个文件哪一行、经什么调用链用到了这项能力
+//   taixu pkg audit                           给库作者的整包核对（不做树摇）：本包每个模块里的全部函数用到的能力，与本包 caps 比较，
+//                                           报出漏声明（发布前查漏）与声明了却没用到的
+//   taixu pkg lock                            按当前包图重写 taixu.lock
+//   taixu pkg verify [--format=json]          重算各依赖的内容哈希与锁逐项比较；本地替代的差异只报告（编译照常），退出码 1
+// 主项目是当前目录向上最近的 pkg.tx。锁 taixu.lock 为按行纯文本：首行 `taixu-lock 1`，之后每个依赖一行
+// “路径 版本 提交号 sha256:哈希”，按路径的字节序排列。内容哈希：包目录下按相对路径字节序排列的全部 .tx 文件（不进 .git 与
+// 含自己 pkg.tx 的子目录），每个依次写入“相对路径、NUL、长度（十进制）、NUL、内容”后整体取 SHA-256。
+import { PKG_MANIFEST_FILE, pkgReadManifest, pkgPathProblem, pkgSemver, pkgSemverCompare } from "./pkg_manifest";
+import { PkgGraph, PkgNode, pkgGraphLoad, pkgGraphIgnoreVendor, pkgGraphIgnoreApproval } from "./pkg_graph";
+import { pkgCacheRoot, pkgCacheSrc, pkgCacheDownload, pkgInfoRev, PKG_VENDOR_DIR, PKG_VENDOR_LIST, PKG_VENDOR_HEADER } from "./pkg_cache";
+import { drvNormPath, drvCapReport, drvCapAnalyze, drvDiagOut, DrvCapReport } from "./driver";
+import { filePath } from "./file_path";
+import { sha256Hex } from "./sha256";
+import { jsonQuote } from "./json_text";
+import { parseSource } from "../parser";
+import { astNodes, children, nodeText } from "./ast_text";
+
+export const PKG_LOCK_FILE: string = "taixu.lock";
+const LOCK_HEADER: string = "taixu-lock 2";
+const LOCK_HEADER_V1: string = "taixu-lock 1";
+
+function usage(): int {
+    eprint("用法：taixu pkg init [--name <包路径>] | add <包路径> --dir <本地目录> | get [<包路径>@<版本>] [--allow <包路径>=<能力>,…] [--offline] [--jobs <1..16>] [--format=json] | serve [--addr <主机:端口>] [--dir <目录>] [--upstream <基地址>] [--offline] | vendor | report <入口.tx> | why <能力> <入口.tx> | audit | lock | verify [--format=json]（包管理试验版：格式仍可能调整，调整会登记并尽量给出迁移诊断）");
+    return 64;
+}
+
+function cwdAbs(): string {
+    const c = currentDir() catch ".";
+    return drvNormPath(c);
+}
+
+function joinPath(dir: string, name: string): string {
+    if (len(dir) == 0) { return name; }
+    if (strSlice(dir, len(dir) - 1, len(dir)) == "/") { return dir + name; }
+    return dir + "/" + name;
+}
+
+function isFile(p: string): bool { return entryKind(filePath(p)) == 1; }
+function isDir(p: string): bool { return entryKind(filePath(p)) == 2; }
+
+function readText(p: string): string? {
+    if (!isFile(p)) { return None; }
+    const t = readFile(filePath(p)) catch (e) { return None; };
+    return t;
+}
+
+function loadGraph(): Ref<PkgGraph> {
+    return pkgGraphLoad(cwdAbs(), (f: string): bool => isFile(f), (f: string): string? => readText(f), (f: string): string => drvNormPath(f), (d: string): bool => true);
+}
+
+function reportGraph(g: Ref<PkgGraph>): bool {
+    for (d in g.diags) {
+        eprint(d.file + ":" + toStr(d.line) + ":" + toStr(d.col) + ": error " + toStr(d.code) + ": " + d.message);
+    }
+    return listLen(g.diags) == 0;
+}
+
+export function pkgCommand(args: []string, version: string): int {
+    if (len(args) < 2) { return usage(); }
+    const sub = args[1];
+    if (sub == "init") { return cmdInit(args, version); }
+    if (sub == "add") { return cmdAdd(args); }
+    if (sub == "lock") { return cmdLock(); }
+    if (sub == "get") { return cmdGet(args); }
+    if (sub == "serve") { return cmdServe(args); }
+    if (sub == "vendor") { return cmdVendor(); }
+    if (sub == "report") { return cmdReport(args); }
+    if (sub == "why") { return cmdWhy(args); }
+    if (sub == "audit") { return cmdAudit(); }
+    if (sub == "verify") { return cmdVerify(args); }
+    return usage();
+}
+
+// ---- init ----
+
+// .git/config 里 [remote "origin"] 的 url 换成包路径：git@host:a/b.git、https://host/a/b(.git) → host/a/b。
+function originPath(dir: string): string {
+    const cfg = readText(joinPath(dir, ".git/config")) ?? "";
+    let inOrigin = false;
+    for (raw in strSplit(cfg, "\n")) {
+        const ln = trim(raw);
+        if (strFind(ln, "[") == 0) { inOrigin = ln == "[remote \"origin\"]"; continue; }
+        if (!inOrigin || strFind(ln, "url") != 0) { continue; }
+        const eq = strFind(ln, "=");
+        if (eq < 0) { continue; }
+        let u = trim(strSlice(ln, eq + 1, len(ln)));
+        const scheme = strFind(u, "://");
+        if (scheme >= 0) {
+            u = strSlice(u, scheme + 3, len(u));
+            const at = strFind(u, "@");
+            if (at >= 0 && at < len(u)) { u = strSlice(u, at + 1, len(u)); }
+        } else {
+            const at = strFind(u, "@");
+            if (at >= 0) { u = strSlice(u, at + 1, len(u)); }
+            const colon = strFind(u, ":");
+            if (colon >= 0) { u = strSlice(u, 0, colon) + "/" + strSlice(u, colon + 1, len(u)); }
+        }
+        if (len(u) > 4 && strSlice(u, len(u) - 4, len(u)) == ".git") { u = strSlice(u, 0, len(u) - 4); }
+        while (len(u) > 0 && strSlice(u, len(u) - 1, len(u)) == "/") { u = strSlice(u, 0, len(u) - 1); }
+        return u;
+    }
+    return "";
+}
+
+function trim(s: string): string {
+    let a = 0;
+    let b = len(s);
+    while (a < b && isWs(byteAt(s, a) catch 0)) { a = a + 1; }
+    while (b > a && isWs(byteAt(s, b - 1) catch 0)) { b = b - 1; }
+    return strSlice(s, a, b);
+}
+
+function isWs(c: int): bool { return c == 32 || c == 9 || c == 13 || c == 10; }
+
+// "0.3.0-beta.3" → "0.3"。
+function majorMinor(v: string): string {
+    const parts = strSplit(v, ".");
+    if (listLen(parts) < 2) { return "0.3"; }
+    return (listGet(parts, 0) catch "0") + "." + (listGet(parts, 1) catch "3");
+}
+
+function cmdInit(args: []string, version: string): int {
+    let name = "";
+    let i = 2;
+    while (i < len(args)) {
+        if (args[i] == "--name" && i + 1 < len(args)) { name = args[i + 1]; i = i + 2; continue; }
+        return usage();
+    }
+    const dir = cwdAbs();
+    const file = joinPath(dir, PKG_MANIFEST_FILE);
+    if (isFile(file)) { eprint("taixu pkg init: 这里已有 pkg.tx"); return 1; }
+    if (len(name) == 0) { name = originPath(dir); }
+    if (len(name) == 0) { eprint("taixu pkg init: 取不到 git 远端 origin，请用 --name 给出包路径（如 github.com/名字/仓库）"); return 1; }
+    const why = pkgPathProblem(name);
+    if (len(why) > 0) { eprint("taixu pkg init: “" + name + "”不是合规的包路径：" + why); return 1; }
+    const text = "// 包清单（包管理试验版：格式仍可能调整，调整会登记并尽量给出迁移诊断）。依赖写进 deps，本地目录写进 replace（只在主项目里生效）。\n"
+    + "const pkg = {\n    name: " + jsonQuote(name) + ",\n    version: \"0.1.0\",\n    langMin: " + jsonQuote(majorMinor(version))
+    + ",\n    deps: [],\n    replace: [],\n};\n";
+    writeFile(filePath(file), text) catch (e) { eprint("taixu pkg init: 写不了 pkg.tx：" + e.message); return 1; };
+    writeFile(filePath(joinPath(dir, PKG_LOCK_FILE)), LOCK_HEADER + "\n") catch (e) { eprint("taixu pkg init: 写不了 taixu.lock：" + e.message); return 1; };
+    print("已写 pkg.tx（name " + name + "）与 taixu.lock");
+    return 0;
+}
+
+// ---- add ----
+
+// 源码里第 line 行第 col 列（列按字节、从 1 起）的字节偏移。
+function offsetOf(src: string, line: int, col: int): int {
+    let l = 1;
+    let i = 0;
+    while (i < len(src) && l < line) {
+        if ((byteAt(src, i) catch 0) == 10) { l = l + 1; }
+        i = i + 1;
+    }
+    return i + col - 1;
+}
+
+// 从开括号（[ 或 {）处起找配对的闭括号，跳过字符串与注释；找不到得 -1。
+function matchClose(src: string, open: int): int {
+    let depth = 0;
+    let i = open;
+    while (i < len(src)) {
+        const c = byteAt(src, i) catch 0;
+        if (c == 34) {
+            i = i + 1;
+            while (i < len(src) && (byteAt(src, i) catch 0) != 34) {
+                if ((byteAt(src, i) catch 0) == 92) { i = i + 1; }
+                i = i + 1;
+            }
+        } else if (c == 47 && (byteAt(src, i + 1) catch 0) == 47) {
+            while (i < len(src) && (byteAt(src, i) catch 0) != 10) { i = i + 1; }
+        } else if (c == 47 && (byteAt(src, i + 1) catch 0) == 42) {
+            i = i + 2;
+            while (i + 1 < len(src) && !((byteAt(src, i) catch 0) == 42 && (byteAt(src, i + 1) catch 0) == 47)) { i = i + 1; }
+            i = i + 1;
+        } else if (c == 91 || c == 123) {
+            depth = depth + 1;
+        } else if (c == 93 || c == 125) {
+            depth = depth - 1;
+            if (depth == 0) { return i; }
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+// 闭括号 close 之前最后一个非空白字符（跳过注释不处理：插入时只看紧邻的字符）。
+function lastNonWs(src: string, close: int): int {
+    let i = close - 1;
+    while (i >= 0 && isWs(byteAt(src, i) catch 0)) { i = i - 1; }
+    return i;
+}
+
+// 在 pkg 对象字面量的 field 数组里加一项 item（对象字面量的源码）；没有该字段时在对象末尾加上整个字段。
+function insertItem(src: string, field: string, item: string): string {
+    const ns = astNodes(parseSource(src));
+    let lit = -1;
+    let i = 0;
+    while (i < listLen(ns.depth)) {
+        if ((listGet(ns.depth, i) catch 1) == 0 && strFind(nodeText(ns, i), "const pkg ") == 0) {
+            for (c in children(ns, i)) { if (strFind(nodeText(ns, c), "struct_lit ") == 0) { lit = c; } }
+        }
+        i = i + 1;
+    }
+    if (lit < 0) { return ""; }
+    for (f in children(ns, lit)) {
+        if (nodeText(ns, f) != "finit " + field) { continue; }
+        const vs = children(ns, f);
+        if (listLen(vs) != 1) { return ""; }
+        const ws = strSplit(nodeText(ns, listGet(vs, 0) catch 0), " ");
+        if ((listGet(ws, 0) catch "") != "array_lit") { return ""; }
+        const open = offsetOf(src, number(listGet(ws, 1) catch ""), number(listGet(ws, 2) catch ""));
+        const close = matchClose(src, open);
+        if (close < 0) { return ""; }
+        const prev = lastNonWs(src, close);
+        if (prev == open) {
+            return strSlice(src, 0, open + 1) + "\n        " + item + ",\n    " + strSlice(src, close, len(src));
+        }
+        let sep = "";
+        if ((byteAt(src, prev) catch 0) != 44) { sep = ","; }
+        return strSlice(src, 0, prev + 1) + sep + "\n        " + item + "," + strSlice(src, prev + 1, len(src));
+    }
+    const lws = strSplit(nodeText(ns, lit), " ");
+    const open = offsetOf(src, number(listGet(lws, 1) catch ""), number(listGet(lws, 2) catch ""));
+    const close = matchClose(src, open);
+    if (close < 0) { return ""; }
+    const prev = lastNonWs(src, close);
+    let sep = "";
+    if (prev != open && (byteAt(src, prev) catch 0) != 44) { sep = ","; }
+    return strSlice(src, 0, prev + 1) + sep + "\n    " + field + ": [\n        " + item + ",\n    ]," + "\n" + strSlice(src, close, len(src));
+}
+
+function number(t: string): int {
+    let v = 0;
+    let i = 0;
+    while (i < len(t)) {
+        const c = byteAt(t, i) catch 0;
+        if (c < 48 || c > 57) { return v; }
+        v = v * 10 + c - 48;
+        i = i + 1;
+    }
+    return v;
+}
+
+function cmdAdd(args: []string): int {
+    let path = "";
+    let dir = "";
+    let i = 2;
+    while (i < len(args)) {
+        if (args[i] == "--dir" && i + 1 < len(args)) { dir = args[i + 1]; i = i + 2; continue; }
+        if (len(path) == 0 && strFind(args[i], "--") != 0) { path = args[i]; i = i + 1; continue; }
+        return usage();
+    }
+    if (len(path) == 0 || len(dir) == 0) { return usage(); }
+    const why = pkgPathProblem(path);
+    if (len(why) > 0) { eprint("taixu pkg add: “" + path + "”不是合规的包路径：" + why); return 1; }
+    const g = loadGraph();
+    if (!g.active) { eprint("taixu pkg add: 当前目录及其上级没有 pkg.tx（先 taixu pkg init）"); return 1; }
+    // 只要求主项目自己的清单无误；包图里缺本地来源之类的错误正是 add 要补的，不拦。
+    let mainBad = false;
+    for (d in g.diags) {
+        if (d.file == g.manifestFile && d.code != 3038) {
+            eprint(d.file + ":" + toStr(d.line) + ":" + toStr(d.col) + ": error " + toStr(d.code) + ": " + d.message);
+            mainBad = true;
+        }
+    }
+    if (mainBad || listLen(g.nodes) == 0) { return 1; }
+    const main = listGet(g.nodes, 0) catch PkgNode { name: "", root: "", version: "", caps: listNew(), deps: listNew() };
+    for (d in main.deps) { if (d == path) { eprint("taixu pkg add: 已依赖 " + path); return 1; } }
+    // 已是别的包的依赖（传递依赖）：只在主项目里补 replace，不加进 deps。
+    let transitive = false;
+    for (m in g.missing) { if (m == path) { transitive = true; } }
+    for (n in g.nodes) { for (d in n.deps) { if (d == path) { transitive = true; } } }
+    // 目录相对当前目录给出；写进清单的是相对主项目根的写法。
+    const absDir = drvNormPath(joinPath(cwdAbs(), dir));
+    const depFile = joinPath(absDir, PKG_MANIFEST_FILE);
+    const depSrc = readText(depFile);
+    if (depSrc == None) { eprint("taixu pkg add: " + absDir + " 里没有 pkg.tx"); return 1; }
+    const dm = pkgReadManifest(depSrc ?? "");
+    if (listLen(dm.diags) > 0 || dm.name != path) {
+        eprint("taixu pkg add: " + depFile + " 的 name 是 " + dm.name + "，与 " + path + " 不同（或清单有错）");
+        return 1;
+    }
+    const rel = relativeDir(g.mainRoot, absDir);
+    const src = readText(g.manifestFile) ?? "";
+    let next = src;
+    if (!transitive) {
+        next = insertItem(src, "deps", "{ path: " + jsonQuote(path) + ", version: \"local\" }");
+        if (len(next) == 0) { eprint("taixu pkg add: 改写不了 pkg.tx（deps 须是数组字面量）"); return 1; }
+    }
+    let replaced = false;
+    for (r in pkgReadManifest(src).replaces) { if (r.path == path) { replaced = true; } }
+    if (!replaced) {
+        next = insertItem(next, "replace", "{ path: " + jsonQuote(path) + ", dir: " + jsonQuote(rel) + " }");
+        if (len(next) == 0) { eprint("taixu pkg add: 改写不了 pkg.tx（replace 须是数组字面量）"); return 1; }
+    }
+    const check = pkgReadManifest(next);
+    for (d in check.diags) { eprint("taixu pkg add: 改写后的 pkg.tx 不合规（未写入）：" + toStr(d.line) + ":" + toStr(d.col) + " " + d.message); return 1; }
+    writeFile(filePath(g.manifestFile), next) catch (e) { eprint("taixu pkg add: 写不了 pkg.tx：" + e.message); return 1; };
+    if (transitive) { print("已为传递依赖 " + path + " 加本地目录 " + rel + "（只加 replace）"); }
+    else { print("已加依赖 " + path + "（本地目录 " + rel + "）"); }
+    return cmdLock();
+}
+
+// from 到 to 的相对写法（两者都是绝对、规范形）。
+function relativeDir(from: string, to: string): string {
+    const a = strSplit(from, "/");
+    const b = strSplit(to, "/");
+    let k = 0;
+    while (k < listLen(a) && k < listLen(b) && (listGet(a, k) catch "") == (listGet(b, k) catch "")) { k = k + 1; }
+    let out = "";
+    let i = k;
+    while (i < listLen(a)) {
+        if (len(listGet(a, i) catch "") > 0) { out = joinPath(out, ".."); }
+        i = i + 1;
+    }
+    i = k;
+    while (i < listLen(b)) { out = joinPath(out, listGet(b, i) catch ""); i = i + 1; }
+    if (len(out) == 0) { return "."; }
+    return out;
+}
+
+// ---- 锁 ----
+
+struct LockLine {
+    path: string,
+    version: string,
+    rev: string,
+    digest: string,
+    // 确认时该包声明的能力（逗号分隔，没有为 -；本地替代为 -）。
+    caps: string,
+}
+
+function collectTx(root: string, rel: string, out: List<string>): void {
+    const dir = joinPath(root, rel);
+    const names = listDir(filePath(dir)) catch (e) { return; };
+    for (n in names) {
+        if (n == ".git") { continue; }
+        const r = joinPath(rel, n);
+        const p = joinPath(root, r);
+        if (isDir(p)) {
+            if (isFile(joinPath(p, PKG_MANIFEST_FILE))) { continue; }
+            collectTx(root, r, out);
+        } else if (len(n) > 3 && strSlice(n, len(n) - 3, len(n)) == ".tx") {
+            listPush(out, r);
+        }
+    }
+}
+
+function sortStrings(xs: List<string>): List<string> {
+    const out: List<string> = listNew();
+    for (x in xs) {
+        let k = listLen(out);
+        while (k > 0 && strCompare(x, listGet(out, k - 1) catch "") < 0) { k = k - 1; }
+        listInsert(out, k, x);
+    }
+    return out;
+}
+
+/// 包目录的内容哈希（见文件头）。
+export function pkgContentDigest(root: string): string {
+    const files: List<string> = listNew();
+    collectTx(root, "", files);
+    const buf = bytesNew(0);
+    for (r in sortStrings(files)) {
+        const b = readFileBytes(filePath(joinPath(root, r))) catch bytesNew(0);
+        bytesAppend(buf, bytesFromStr(r));
+        bytesPush(buf, 0);
+        bytesAppend(buf, bytesFromStr(toStr(bytesLen(b))));
+        bytesPush(buf, 0);
+        bytesAppend(buf, b);
+    }
+    return "sha256:" + sha256Hex(buf);
+}
+
+// 目录自己的 .git 给出的提交号（HEAD 指向的分支或直接的提交）；不是 git 检出得 "-"。
+function revOf(root: string): string {
+    const head = trim(readText(joinPath(root, ".git/HEAD")) ?? "");
+    if (len(head) == 0) { return "-"; }
+    if (strFind(head, "ref: ") == 0) {
+        const ref = trim(readText(joinPath(root, ".git/" + strSlice(head, 5, len(head)))) ?? "");
+        if (len(ref) == 0) { return "-"; }
+        return ref;
+    }
+    return head;
+}
+
+function computeLock(g: Ref<PkgGraph>): List<LockLine> {
+    const names: List<string> = listNew();
+    let i = 1;
+    while (i < listLen(g.nodes)) { listPush(names, (listGet(g.nodes, i) catch PkgNode { name: "", root: "", version: "", caps: listNew(), deps: listNew() }).name); i = i + 1; }
+    const out: List<LockLine> = listNew();
+    for (n in sortStrings(names)) {
+        for (node in g.nodes) {
+            if (node.name == n) {
+                let rev = revOf(node.root);
+                if (node.version != "local") {
+                    rev = pkgInfoRev(readText(pkgCacheDownload(pkgCacheRoot(), n) + "/" + node.version + ".info") ?? "");
+                }
+                let caps = "-";
+                if (node.version != "local" && listLen(node.caps) > 0) { caps = joinCaps(node.caps); }
+                listPush(out, LockLine { path: n, version: node.version, rev: rev, digest: pkgContentDigest(node.root), caps: caps });
+            }
+        }
+    }
+    return out;
+}
+
+function lockText(lines: List<LockLine>): string {
+    let t = LOCK_HEADER + "\n";
+    for (l in lines) { t = t + l.path + " " + l.version + " " + l.rev + " " + l.digest + " " + l.caps + "\n"; }
+    return t;
+}
+
+function readLock(file: string): List<LockLine>? {
+    const t = readText(file);
+    if (t == None) { return None; }
+    const out: List<LockLine> = listNew();
+    let first = true;
+    for (raw in strSplit(t ?? "", "\n")) {
+        const ln = trim(raw);
+        if (first) {
+            first = false;
+            if (ln != LOCK_HEADER && ln != LOCK_HEADER_V1) { return None; }
+            continue;
+        }
+        if (len(ln) == 0) { continue; }
+        const ws = strSplit(ln, " ");
+        if (listLen(ws) != 4 && listLen(ws) != 5) { return None; }
+        listPush(out, LockLine { path: listGet(ws, 0) catch "", version: listGet(ws, 1) catch "", rev: listGet(ws, 2) catch "", digest: listGet(ws, 3) catch "",
+                caps: listGet(ws, 4) catch "-" });
+    }
+    return out;
+}
+
+function cmdLock(): int {
+    const g = loadGraph();
+    if (!g.active) { eprint("taixu pkg lock: 当前目录及其上级没有 pkg.tx"); return 1; }
+    if (!reportGraph(g)) { return 1; }
+    const file = joinPath(g.mainRoot, PKG_LOCK_FILE);
+    const lines = computeLock(g);
+    writeFile(filePath(file), lockText(lines)) catch (e) { eprint("taixu pkg lock: 写不了 taixu.lock：" + e.message); return 1; };
+    print("已写 taixu.lock（" + toStr(listLen(lines)) + " 个依赖）");
+    return 0;
+}
+
+function cmdVerify(args: []string): int {
+    let json = false;
+    let i = 2;
+    while (i < len(args)) {
+        if (args[i] == "--format=json") { json = true; i = i + 1; continue; }
+        return usage();
+    }
+    const g = loadGraph();
+    if (!g.active) { eprint("taixu pkg verify: 当前目录及其上级没有 pkg.tx"); return 1; }
+    if (!reportGraph(g)) { return 1; }
+    const lockFile = joinPath(g.mainRoot, PKG_LOCK_FILE);
+    const locked = readLock(lockFile);
+    const actual = computeLock(g);
+    let ok = locked != None;
+    let rows = "";
+    let human = "";
+    const noLines: List<LockLine> = listNew();
+    const lk = locked ?? noLines;
+    for (a in actual) {
+        let status = "unlocked";
+        let lockedDigest = "";
+        for (l in lk) {
+            if (l.path == a.path) {
+                lockedDigest = l.digest;
+                if (l.digest == a.digest && l.version == a.version) { status = "same"; } else { status = "changed"; }
+            }
+        }
+        if (status != "same") { ok = false; }
+        if (len(rows) > 0) { rows = rows + ","; }
+        rows = rows + "{\"path\":" + jsonQuote(a.path) + ",\"version\":" + jsonQuote(a.version) + ",\"rev\":" + jsonQuote(a.rev)
+        + ",\"locked\":" + jsonQuote(lockedDigest) + ",\"actual\":" + jsonQuote(a.digest) + ",\"status\":" + jsonQuote(status) + "}";
+        human = human + status + " " + a.path + " " + a.digest + "\n";
+    }
+    for (l in lk) {
+        let present = false;
+        for (a in actual) { if (a.path == l.path) { present = true; } }
+        if (!present) {
+            ok = false;
+            if (len(rows) > 0) { rows = rows + ","; }
+            rows = rows + "{\"path\":" + jsonQuote(l.path) + ",\"version\":" + jsonQuote(l.version) + ",\"rev\":" + jsonQuote(l.rev)
+            + ",\"locked\":" + jsonQuote(l.digest) + ",\"actual\":\"\",\"status\":\"stale\"}";
+            human = human + "stale " + l.path + "\n";
+        }
+    }
+    if (json) {
+        let lockState = "present";
+        if (locked == None) { lockState = "missing_or_invalid"; }
+        print("{\"schema\":\"pkg-verify/1\",\"ok\":" + toStr(ok) + ",\"lock\":" + jsonQuote(lockState) + ",\"packages\":[" + rows + "]}");
+    } else {
+        if (locked == None) { print("taixu.lock 缺失或格式不对（taixu pkg lock 重写）"); }
+        printNoNl(human);
+        if (ok) { print("与锁一致"); } else { print("与锁不同：本地替代的目录有改动属正常，确认后 taixu pkg lock 更新锁（编译不受影响）"); }
+    }
+    if (ok) { return 0; }
+    return 1;
+}
+
+function printNoNl(s: string): void {
+    if (len(s) == 0) { return; }
+    if (strSlice(s, len(s) - 1, len(s)) == "\n") { print(strSlice(s, 0, len(s) - 1)); } else { print(s); }
+}
+
+// ---- get ----
+
+// --format=json：确认缺失与成功时各打印一行机器可读的结果（schema pkg-get/1），供 CI、AI 代理与 MCP 读取；人读的说明照常写到标准错误／输出。
+let getJson: bool = false;
+
+// 取包工具的源码目录：环境变量 TAIXU_TOOLS，否则编译器同目录的 tools/。
+function toolsRoot(): string {
+    const env = getEnv("TAIXU_TOOLS") ?? "";
+    if (len(env) > 0) { return drvNormPath(env); }
+    const exe = drvNormPath(selfExePath());
+    let cut = -1;
+    let k = 0;
+    while (k < len(exe)) { if ((byteAt(exe, k) catch 0) == 47) { cut = k; } k = k + 1; }
+    if (cut <= 0) { return ""; }
+    return strSlice(exe, 0, cut) + "/tools";
+}
+
+function exeName(stem: string): string {
+    if (hostTarget() == "windows") { return stem + ".exe"; }
+    return stem;
+}
+
+function makeDirs(p: string): void {
+    let at = 0;
+    while (at < len(p)) {
+        if ((byteAt(p, at) catch 0) == 47 && at > 0) { makeDir(filePath(strSlice(p, 0, at))) catch (e) {}; }
+        at = at + 1;
+    }
+    makeDir(filePath(p)) catch (e) {};
+}
+
+// 编好的取包工具（按工具源码的哈希缓存）；编不出来得空串。
+function toolFiles(): List<string> {
+    const out: List<string> = listNew();
+    listPush(out, "pkg_fetch.tx");
+    listPush(out, "pkg_fetch_lib.tx");
+    listPush(out, "pkg_serve_lib.tx");
+    return out;
+}
+
+function ensureTool(cache: string): string {
+    const root = toolsRoot();
+    const main = joinPath(root, "pkg_fetch.tx");
+    let all = "";
+    for (f in toolFiles()) {
+        const t = readText(joinPath(root, f));
+        if (t == None) { eprint("taixu pkg: 找不到取包工具 " + joinPath(root, f) + "（设 TAIXU_TOOLS 指向工具目录）"); return ""; }
+        all = all + (t ?? "") + "\u{0}";
+    }
+    const key = strSlice(sha256Hex(bytesFromStr(all)), 0, 16);
+    const dir = cache + "/tool/" + key;
+    const exe = dir + "/" + exeName("pkg_fetch");
+    if (isFile(exe)) { return exe; }
+    makeDirs(dir);
+    print("编译取包工具 → " + dir);
+    const code = runProcess(selfExePath(), ["build", main, "--out", dir], "") catch (e) { eprint("taixu pkg: 起不了编译：" + e.message); return ""; };
+    if (code != 0 || !isFile(exe)) { eprint("taixu pkg: 取包工具编译失败（退出码 " + toStr(code) + "）"); return ""; }
+    return exe;
+}
+
+// 跑一次取包工具，结果 JSON 从 --result 文件读回；失败得 None（错误已打印）。
+function runTool(exe: string, cache: string, args: List<string>, base: string): string? {
+    const result = cache + "/tmp/result-" + toStr(nowMs()) + ".json";
+    makeDirs(cache + "/tmp");
+    const full: List<string> = listNew();
+    for (x in args) { listPush(full, x); }
+    if (len(base) > 0) { listPush(full, "--base"); listPush(full, base); }
+    listPush(full, "--result"); listPush(full, result);
+    const code = runProcess(exe, full, "") catch (e) { eprint("taixu pkg get: 起不了取包工具：" + e.message); return None; };
+    const text = readText(result) ?? "";
+    removeFile(filePath(result)) catch (e) {};
+    if (code != 0 || strFind(text, "{\"error\":") == 0) {
+        eprint("taixu pkg get: " + jsonField(text, "error"));
+        return None;
+    }
+    return text;
+}
+
+// 取一行 JSON 里某个字符串字段的值（工具输出的字段不含转义的引号以外的特殊字符；含转义时原样返回转义形）。
+function jsonField(text: string, name: string): string {
+    const key = "\"" + name + "\":\"";
+    const at = strFind(text, key);
+    if (at < 0) { return trim(text); }
+    const rest = strSlice(text, at + len(key), len(text));
+    let i = 0;
+    while (i < len(rest)) {
+        const c = (byteAt(rest, i) catch 0);
+        if (c == 92) { i = i + 2; continue; }
+        if (c == 34) { return strSlice(rest, 0, i); }
+        i = i + 1;
+    }
+    return rest;
+}
+
+// 包路径命中的镜像基地址：TAIXU_PKG_MIRROR 里按 / 为界的最长前缀，* 兜底；都不中得空串（从托管站取）。
+export function pkgMirrorFor(spec: string, path: string): string {
+    let best = "";
+    let bestLen = -1;
+    for (raw in strSplit(spec, ",")) {
+        const item = trim(raw);
+        const eq = strFind(item, "=");
+        if (eq <= 0) { continue; }
+        const prefix = trim(strSlice(item, 0, eq));
+        const base = trim(strSlice(item, eq + 1, len(item)));
+        if (len(base) == 0) { continue; }
+        let hit = prefix == "*";
+        if (!hit && (path == prefix || strFind(path, prefix + "/") == 0)) { hit = true; }
+        let weight = len(prefix);
+        if (prefix == "*") { weight = 0; }
+        if (hit && weight > bestLen) { best = base; bestLen = weight; }
+    }
+    while (len(best) > 1 && (byteAt(best, len(best) - 1) catch 0) == 47) { best = strSlice(best, 0, len(best) - 1); }
+    return best;
+}
+
+function mirrorNote(mirrors: string, path: string): string {
+    const m = pkgMirrorFor(mirrors, path);
+    if (len(m) == 0) { return ""; }
+    return "（镜像 " + m + "）";
+}
+
+function sanitize(path: string): string {
+    let out = "";
+    for (part in strSplit(path, "/")) { if (len(out) > 0) { out = out + "_"; } out = out + part; }
+    return out;
+}
+
+// 先取到的清单：<缓存>/manifest/<路径>/@v/<版本>.pkg（未核对的，不进下载区；归档核对通过后由工具在下载区写出 .pkg）。
+function manifestFile(cache: string, path: string, version: string): string { return cache + "/manifest/" + path + "/@v/" + version + ".pkg"; }
+
+// 一个“包@版本”的清单原文：缓存里已解开的包优先，其次先取到的清单；都没有得 None。
+function manifestText(cache: string, path: string, version: string): string? {
+    const src = readText(joinPath(pkgCacheSrc(cache, path, version), PKG_MANIFEST_FILE));
+    if (src != None) { return src; }
+    return readText(manifestFile(cache, path, version));
+}
+
+// 一批“包 版本 第三列”的任务按命中的镜像分组跑工具（manifest-many 或 get-many），返回各任务的结果对象（按任务顺序，失败的含 error）。
+// 工具本身失败（起不来、任务文件写不了）得 None。
+struct ToolJob { path: string, version: string, third: string }
+
+function runBatch(exe: string, cache: string, command: string, jobs: List<ToolJob>, base: string, mirrors: string, parallel: int): List<string>? {
+    const results: Map<string, string> = mapNew();
+    const groups: List<string> = listNew();
+    const seen: Map<string, bool> = mapNew();
+    for (j in jobs) {
+        const m = pkgMirrorFor(mirrors, j.path);
+        if (!mapHas(seen, m)) { mapSet(seen, m, true); listPush(groups, m); }
+    }
+    for (m in groups) {
+        let text = "";
+        for (j in jobs) {
+            if (pkgMirrorFor(mirrors, j.path) == m) { text = text + j.path + " " + j.version + " " + j.third + "\n"; }
+        }
+        const file = cache + "/tmp/jobs-" + toStr(nowMs()) + ".txt";
+        makeDirs(cache + "/tmp");
+        writeFile(filePath(file), text) catch (e) { eprint("taixu pkg get: 写不了任务文件：" + e.message); return None; };
+        const args: List<string> = listNew();
+        listPush(args, command); listPush(args, file);
+        listPush(args, "--jobs"); listPush(args, toStr(parallel));
+        if (len(m) > 0) { listPush(args, "--mirror"); listPush(args, m); }
+        const out = runTool(exe, cache, args, base);
+        removeFile(filePath(file)) catch (e) {};
+        if (out == None) { return None; }
+        const body = out ?? "";
+        const marker = "{\"path\":";
+        let at = strFind(body, marker);
+        while (at >= 0) {
+            const rest = strSlice(body, at + 1, len(body));
+            const next = strFind(rest, marker);
+            let obj = strSlice(body, at, len(body));
+            if (next >= 0) { obj = strSlice(body, at, at + 1 + next); }
+            mapSet(results, jsonField(obj, "path") + "@" + jsonField(obj, "version"), obj);
+            if (next < 0) { at = -1; } else { at = at + 1 + next; }
+        }
+    }
+    const ordered: List<string> = listNew();
+    for (j in jobs) { listPush(ordered, mapGet(results, j.path + "@" + j.version) ?? ("{\"error\":\"取包工具没有给出 " + j.path + "@" + j.version + " 的结果\"}")); }
+    return ordered;
+}
+
+function cmdGet(args: []string): int {
+    let base = "";
+    let add = "";
+    let offline = false;
+    let parallel = 4;
+    const allow: Map<string, string> = mapNew();
+    let i = 2;
+    while (i < len(args)) {
+        if (args[i] == "--base" && i + 1 < len(args)) { base = args[i + 1]; i = i + 2; continue; }
+        if (args[i] == "--offline") { offline = true; i = i + 1; continue; }
+        if (args[i] == "--format=json") { getJson = true; i = i + 1; continue; }
+        if (args[i] == "--jobs" && i + 1 < len(args)) {
+            parallel = number(args[i + 1]);
+            if (parallel < 1 || parallel > 16) { eprint("taixu pkg get: --jobs 须为 1..16"); return 64; }
+            i = i + 2;
+            continue;
+        }
+        if (args[i] == "--allow" && i + 1 < len(args)) {
+            const item = args[i + 1];
+            const eq = strFind(item, "=");
+            if (eq <= 0) { eprint("taixu pkg get: --allow 的写法是 <包路径>=<能力>[,<能力>…]"); return 64; }
+            const p = strSlice(item, 0, eq);
+            const old = mapGet(allow, p) ?? "";
+            let more = strSlice(item, eq + 1, len(item));
+            if (len(old) > 0) { more = old + "," + more; }
+            mapSet(allow, p, more);
+            i = i + 2;
+            continue;
+        }
+        if (len(add) == 0 && strFind(args[i], "@") > 0) { add = args[i]; i = i + 1; continue; }
+        return usage();
+    }
+    const cache = pkgCacheRoot();
+    if (len(cache) == 0) { eprint("taixu pkg get: 取不到缓存目录（设 TAIXU_PKG_CACHE）"); return 1; }
+    pkgGraphIgnoreVendor(true);
+    pkgGraphIgnoreApproval(true);
+    let g = loadGraph();
+    if (!g.active) { eprint("taixu pkg get: 当前目录及其上级没有 pkg.tx"); return 1; }
+    // 加依赖时先改清单再取包；取包或包图有错即把清单恢复原样（同 go get：失败不改 go.mod）。
+    let original = "";
+    let added = "";
+    if (len(add) > 0) {
+        const at = strFind(add, "@");
+        const path = strSlice(add, 0, at);
+        const version = strSlice(add, at + 1, len(add));
+        const problem = pkgPathProblem(path);
+        if (len(problem) > 0) { eprint("taixu pkg get: " + problem); return 1; }
+        const src = readText(g.manifestFile) ?? "";
+        let present = "";
+        for (d in pkgReadManifest(src).deps) { if (d.path == path) { present = d.version; } }
+        if (len(present) > 0 && present != version) {
+            eprint("taixu pkg get: " + path + " 已在 deps 里（版本 " + present + "）；改版本请编辑 pkg.tx 后再运行 taixu pkg get");
+            return 1;
+        }
+        if (len(present) == 0) {
+            const next = insertItem(src, "deps", "{ path: " + jsonQuote(path) + ", version: " + jsonQuote(version) + " }");
+            if (len(next) == 0) { eprint("taixu pkg get: 改写不了 pkg.tx（deps 须是数组字面量）"); return 1; }
+            writeFile(filePath(g.manifestFile), next) catch (e) { eprint("taixu pkg get: 写不了 pkg.tx：" + e.message); return 1; };
+            original = src;
+            added = path + "@" + version;
+        }
+        g = loadGraph();
+    }
+    // 离线：缓存的下载区当唯一的镜像（file: 读本地文件，不联网）。
+    let mirrors = getEnv("TAIXU_PKG_MIRROR") ?? "";
+    if (offline) { mirrors = "*=file:" + cache + "/download"; }
+    const code = fetchAll(g, cache, base, mirrors, allow, parallel);
+    if (len(added) > 0) {
+        if (code == 0) {
+            print("已把 " + added + " 加进 deps");
+        } else {
+            writeFile(filePath(g.manifestFile), original) catch (e) { eprint("taixu pkg get: 恢复不了 pkg.tx：" + e.message); return 1; };
+            eprint("taixu pkg get: 未能取到，pkg.tx 已恢复原样（没有加 " + added + "）");
+        }
+    }
+    return code;
+}
+
+// 一个待写锁的依赖：路径、版本、声明的能力（逗号分隔，没有为 -）。
+struct CapLine { path: string, version: string, caps: string }
+
+// 能力确认（防投毒设计第五节）：各联网依赖声明的能力里，锁里没确认过、命令行也没 --allow 的，一律不写锁，列出来要求逐项授权。
+// 不设“全部同意”；人与 AI 代理同样以命令行逐项授权（编译器分不清标准输入是不是终端，不做交互询问）。有待确认的得假（已打印）。
+function capsConfirmed(lines: List<CapLine>, locked: List<LockLine>, allow: Map<string, string>): bool {
+    let pending = "";
+    let pendingJson = "";
+    for (l in lines) {
+        let oldCaps = "";
+        let oldVersion = "";
+        for (o in locked) {
+            if (o.path == l.path) { oldVersion = o.version; if (o.caps != "-") { oldCaps = o.caps; } }
+        }
+        const granted = "," + oldCaps + "," + (mapGet(allow, l.path) ?? "") + ",";
+        let added = "";
+        if (l.caps != "-") {
+            for (cap in strSplit(l.caps, ",")) {
+                if (strFind(granted, "," + cap + ",") < 0) { if (len(added) > 0) { added = added + ","; } added = added + cap; }
+            }
+        }
+        if (len(added) > 0) {
+            let was = "";
+            if (len(oldVersion) > 0 && oldVersion != l.version) { was = "；锁里是 " + oldVersion; }
+            pending = pending + "  " + l.path + "@" + l.version + " 声明能力 " + l.caps + "（待确认：" + added + was + "）\n";
+            if (len(pendingJson) > 0) { pendingJson = pendingJson + ","; }
+            pendingJson = pendingJson + "{\"path\":" + jsonQuote(l.path) + ",\"version\":" + jsonQuote(l.version) + ",\"declared\":"
+            + jsonList(strSplit(l.caps, ",")) + ",\"pending\":" + jsonList(strSplit(added, ",")) + "}";
+        }
+    }
+    if (len(pending) == 0) { return true; }
+    let hint = "";
+    for (l in lines) {
+        if (l.caps == "-") { continue; }
+        hint = hint + " --allow " + l.path + "=" + l.caps;
+    }
+    if (getJson) {
+        print("{\"schema\":\"pkg-get/1\",\"ok\":false,\"reason\":\"capabilities_need_confirmation\",\"pending\":[" + pendingJson
+            + "],\"allowArgs\":" + jsonQuote(strSlice(hint, 1, len(hint))) + "}");
+    }
+    eprint("taixu pkg get: 以下依赖声明了需要确认的敏感能力，确认它们确实需要之后逐项授权（此时还没有下载它们的代码）：\n" + pending
+        + "  确认后运行：taixu pkg get" + hint + "（锁会记下确认的能力，以后升级有新增时再次确认）");
+    return false;
+}
+
+function capsOf(text: string): string {
+    const caps = pkgReadManifest(text).caps;
+    if (listLen(caps) == 0) { return "-"; }
+    return joinCaps(caps);
+}
+
+// 取齐依赖并写锁，分三段（beta3-pkg-network-v0.1 第一节）：
+// 一、遍历清单：最小版本选择（同 Go 的 MVS），从主项目与它本地替代的包出发，逐层遍历能到达的“包@版本”，缺的只取 pkg.tx（同一层
+//     一起取），每个包选被要求过的最高版本；主项目 replace 了的包不参与选择（用本地目录）。
+// 二、确认能力：按选定版本的清单比对锁与 --allow，有待确认的即失败——此时没有下载任何代码。
+// 三、下载代码：只取选定版本的归档（并发），解开后的 pkg.tx 须与先取到的清单逐字节相同、内容哈希须与锁一致，再移入缓存、写锁。
+// 成功 0，任何一步失败 1（错误已打印）。
+function fetchAll(start: Ref<PkgGraph>, cache: string, base: string, mirrors: string, allow: Map<string, string>, parallel: int): int {
+    const lockFile = joinPath(start.mainRoot, PKG_LOCK_FILE);
+    const noLines: List<LockLine> = listNew();
+    const locked = readLock(lockFile) ?? noLines;
+    const mainSrc = readText(start.manifestFile) ?? "";
+    const mm = pkgReadManifest(mainSrc);
+    const replaced: Map<string, string> = mapNew();
+    for (r in mm.replaces) { mapSet(replaced, r.path, drvNormPath(joinPath(start.mainRoot, r.dir))); }
+    let fPath: List<string> = listNew();
+    let fVer: List<string> = listNew();
+    let fFrom: List<string> = listNew();
+    for (d in mm.deps) { listPush(fPath, d.path); listPush(fVer, d.version); listPush(fFrom, start.manifestFile); }
+    const visited: Map<string, bool> = mapNew();
+    const selected: Map<string, string> = mapNew();
+    const order: List<string> = listNew();
+    let exe = "";
+    // ---- 一、遍历清单 ----
+    while (listLen(fPath) > 0) {
+        // 本层缺清单的先一起取。
+        const missing: List<ToolJob> = listNew();
+        const queued: Map<string, bool> = mapNew();
+        let k = 0;
+        while (k < listLen(fPath)) {
+            const path = listGet(fPath, k) catch "";
+            const version = listGet(fVer, k) catch "";
+            k = k + 1;
+            if (mapHas(replaced, path) || !pkgSemver(version) || mapHas(visited, path + "@" + version) || mapHas(queued, path + "@" + version)) { continue; }
+            if (manifestText(cache, path, version) == None) {
+                mapSet(queued, path + "@" + version, true);
+                listPush(missing, ToolJob { path: path, version: version, third: manifestFile(cache, path, version) });
+            }
+        }
+        if (listLen(missing) > 0) {
+            if (len(exe) == 0) { exe = ensureTool(cache); if (len(exe) == 0) { return 1; } }
+            for (j in missing) { print("取清单 " + j.path + "@" + j.version + mirrorNote(mirrors, j.path)); }
+            const got = runBatch(exe, cache, "manifest-many", missing, base, mirrors, parallel);
+            if (got == None) { return 1; }
+            let failed = false;
+            const none: List<string> = listNew();
+            for (r in got ?? none) {
+                if (strFind(r, "\"error\":") >= 0) { eprint("taixu pkg get: " + jsonField(r, "error")); failed = true; }
+            }
+            if (failed) { return 1; }
+        }
+        const nPath: List<string> = listNew();
+        const nVer: List<string> = listNew();
+        const nFrom: List<string> = listNew();
+        k = 0;
+        while (k < listLen(fPath)) {
+            const path = listGet(fPath, k) catch "";
+            const version = listGet(fVer, k) catch "";
+            const from = listGet(fFrom, k) catch "";
+            k = k + 1;
+            const key = path + "@" + version;
+            if (mapHas(visited, key)) { continue; }
+            mapSet(visited, key, true);
+            let text = "";
+            const dir = mapGet(replaced, path) ?? "";
+            if (len(dir) == 0) {
+                if (!pkgSemver(version)) {
+                    eprint("taixu pkg get: " + from + " 要求 " + path + "（版本 " + version + "），但主项目没有给它本地目录：写版本标签，或在主项目的 replace 里给出目录");
+                    return 1;
+                }
+                const cur = mapGet(selected, path) ?? "";
+                if (len(cur) == 0) { listPush(order, path); mapSet(selected, path, version); }
+                else if (pkgSemverCompare(version, cur) > 0) { mapSet(selected, path, version); }
+                const t = manifestText(cache, path, version);
+                if (t == None) { eprint("taixu pkg get: 没取到 " + key + " 的清单"); return 1; }
+                text = t ?? "";
+            } else if (mapHas(visited, path + "@<local>")) {
+                continue;
+            } else {
+                mapSet(visited, path + "@<local>", true);
+                text = readText(joinPath(dir, PKG_MANIFEST_FILE)) ?? "";
+            }
+            let where = manifestFile(cache, path, version);
+            if (len(dir) > 0) { where = joinPath(dir, PKG_MANIFEST_FILE); }
+            for (d in pkgReadManifest(text).deps) { listPush(nPath, d.path); listPush(nVer, d.version); listPush(nFrom, where); }
+        }
+        fPath = nPath;
+        fVer = nVer;
+        fFrom = nFrom;
+    }
+    // ---- 二、确认能力（按选定版本的清单；代码还没下载）----
+    const capLines: List<CapLine> = listNew();
+    for (path in sortStrings(order)) {
+        const version = mapGet(selected, path) ?? "";
+        listPush(capLines, CapLine { path: path, version: version, caps: capsOf(manifestText(cache, path, version) ?? "") });
+    }
+    if (!capsConfirmed(capLines, locked, allow)) { return 1; }
+    // ---- 三、下载代码 ----
+    const downloads: List<ToolJob> = listNew();
+    for (path in order) {
+        const version = mapGet(selected, path) ?? "";
+        if (!isFile(joinPath(pkgCacheSrc(cache, path, version), PKG_MANIFEST_FILE))) {
+            listPush(downloads, ToolJob { path: path, version: version, third: cache + "/tmp/" + toStr(nowMs()) + "-" + sanitize(path) });
+        }
+    }
+    let fetched = 0;
+    if (listLen(downloads) > 0) {
+        if (len(exe) == 0) { exe = ensureTool(cache); if (len(exe) == 0) { return 1; } }
+        for (j in downloads) { print("取 " + j.path + "@" + j.version + mirrorNote(mirrors, j.path)); }
+        const got = runBatch(exe, cache, "get-many", downloads, base, mirrors, parallel);
+        if (got == None) {
+            for (j in downloads) { const d = runTool(exe, cache, ["discard", j.third], ""); }
+            return 1;
+        }
+        const noResults: List<string> = listNew();
+        const results = got ?? noResults;
+        let failed = false;
+        let n = 0;
+        while (n < listLen(downloads)) {
+            const j = listGet(downloads, n) catch ToolJob { path: "", version: "", third: "" };
+            const r = listGet(results, n) catch "";
+            n = n + 1;
+            if (failed || strFind(r, "\"error\":") >= 0) {
+                if (!failed) { eprint("taixu pkg get: " + jsonField(r, "error")); }
+                failed = true;
+                const d = runTool(exe, cache, ["discard", j.third], "");
+                continue;
+            }
+            if (!commitOne(exe, cache, j, locked)) { failed = true; continue; }
+            fetched = fetched + 1;
+        }
+        if (failed) { return 1; }
+    }
+    // 先写只含选定版本的锁（包图按锁取版本），再按包图算哈希写最终的锁。
+    let provisional = LOCK_HEADER + "\n";
+    for (path in sortStrings(order)) { provisional = provisional + path + " " + (mapGet(selected, path) ?? "") + " - sha256:- -\n"; }
+    const before = readText(lockFile);
+    writeFile(filePath(lockFile), provisional) catch (e) { eprint("taixu pkg get: 写不了 taixu.lock：" + e.message); return 1; };
+    const g = loadGraph();
+    if (!reportGraph(g)) {
+        // 包图有错：锁恢复原样（没有锁时删掉临时锁），不留占位的哈希。
+        if (before != None) { writeFile(filePath(lockFile), before ?? "") catch (e) {}; } else { removeFile(filePath(lockFile)) catch (e) {}; }
+        return 1;
+    }
+    const lines = computeLock(g);
+    // 差异报告：版本与内容哈希的变化、新增的能力（已在第二段确认）。
+    let report = "";
+    const finalCaps: List<CapLine> = listNew();
+    for (l in lines) {
+        if (l.version == "local") { continue; }
+        listPush(finalCaps, CapLine { path: l.path, version: l.version, caps: l.caps });
+        let oldVersion = "";
+        let oldDigest = "";
+        let oldCaps = "";
+        for (o in locked) {
+            if (o.path == l.path) { oldVersion = o.version; oldDigest = o.digest; if (o.caps != "-") { oldCaps = o.caps; } }
+        }
+        if (len(oldVersion) > 0 && (oldVersion != l.version || oldDigest != l.digest)) {
+            report = report + "  " + l.path + " " + oldVersion + " → " + l.version + "，内容哈希 " + oldDigest + " → " + l.digest;
+            let added = "";
+            if (l.caps != "-") {
+                for (cap in strSplit(l.caps, ",")) {
+                    if (strFind("," + oldCaps + ",", "," + cap + ",") < 0) { if (len(added) > 0) { added = added + ","; } added = added + cap; }
+                }
+            }
+            if (len(added) > 0) { report = report + "，新增能力 " + added; }
+            report = report + "\n";
+        }
+    }
+    if (len(report) > 0) { print("依赖有变化：\n" + strSlice(report, 0, len(report) - 1)); }
+    // 再核一遍（缓存里早先解开的包按它自己的 pkg.tx）：不一致即不写锁。
+    if (!capsConfirmed(finalCaps, locked, allow)) {
+        if (before != None) { writeFile(filePath(lockFile), before ?? "") catch (e) {}; } else { removeFile(filePath(lockFile)) catch (e) {}; }
+        return 1;
+    }
+    writeFile(filePath(lockFile), lockText(lines)) catch (e) { eprint("taixu pkg get: 写不了 taixu.lock：" + e.message); return 1; };
+    if (getJson) { print("{\"schema\":\"pkg-get/1\",\"ok\":true,\"fetched\":" + toStr(fetched) + ",\"locked\":" + toStr(listLen(lines)) + "}"); }
+    print("取到 " + toStr(fetched) + " 个包；已写 taixu.lock（" + toStr(listLen(lines)) + " 个依赖）");
+    if (isFile(joinPath(g.mainRoot, PKG_VENDOR_LIST))) { print("项目有 vendor 目录：运行 taixu pkg vendor 使它与新锁一致"); }
+    return 0;
+}
+
+// 核对一个下载好的暂存目录并移入缓存：须有 pkg.tx、与先取到的清单逐字节相同、内容哈希与锁里记的该版本一致。失败即删暂存（已打印）。
+function commitOne(exe: string, cache: string, j: ToolJob, locked: List<LockLine>): bool {
+    const key = j.path + "@" + j.version;
+    const got = readText(joinPath(j.third, PKG_MANIFEST_FILE));
+    if (got == None) {
+        eprint("taixu pkg get: " + key + " 不是太虚包（归档里没有 pkg.tx），未移入缓存");
+        const d = runTool(exe, cache, ["discard", j.third], "");
+        return false;
+    }
+    const want = readText(manifestFile(cache, j.path, j.version));
+    if (want != None && (want ?? "") != (got ?? "")) {
+        eprint("taixu pkg get: " + key + " 归档里的 pkg.tx 与先取到的清单不符（来源可能被篡改），未移入缓存");
+        const d = runTool(exe, cache, ["discard", j.third], "");
+        removeFile(filePath(manifestFile(cache, j.path, j.version))) catch (e) {};
+        return false;
+    }
+    const digest = pkgContentDigest(j.third);
+    for (l in locked) {
+        if (l.path == j.path && l.version == j.version && l.digest != digest) {
+            eprint("taixu pkg get: " + key + " 的内容哈希与锁不符（锁 " + l.digest + "，取到 " + digest
+                + "）：标签可能被改写或来源被篡改，未移入缓存");
+            const d = runTool(exe, cache, ["discard", j.third], "");
+            return false;
+        }
+    }
+    const moved = runTool(exe, cache, ["commit", j.third, pkgCacheSrc(cache, j.path, j.version), pkgCacheDownload(cache, j.path), j.version], "");
+    if (moved == None) { const d = runTool(exe, cache, ["discard", j.third], ""); return false; }
+    return true;
+}
+
+// ---- serve ----
+
+// taixu pkg serve：把缓存的下载区（或 --dir）按取包协议甲经 HTTP 对外提供，缺的按需回源（取包工具的 serve 子命令，前台运行）。
+function cmdServe(args: []string): int {
+    let dir = "";
+    let base = "";
+    const pass: List<string> = listNew();
+    let i = 2;
+    while (i < len(args)) {
+        if ((args[i] == "--addr" || args[i] == "--upstream") && i + 1 < len(args)) { listPush(pass, args[i]); listPush(pass, args[i + 1]); i = i + 2; continue; }
+        if (args[i] == "--dir" && i + 1 < len(args)) { dir = args[i + 1]; i = i + 2; continue; }
+        if (args[i] == "--base" && i + 1 < len(args)) { base = args[i + 1]; i = i + 2; continue; }
+        if (args[i] == "--offline") { listPush(pass, "--offline"); i = i + 1; continue; }
+        return usage();
+    }
+    const cache = pkgCacheRoot();
+    if (len(cache) == 0) { eprint("taixu pkg serve: 取不到缓存目录（设 TAIXU_PKG_CACHE）"); return 1; }
+    if (len(dir) == 0) { dir = cache + "/download"; }
+    const exe = ensureTool(cache);
+    if (len(exe) == 0) { return 1; }
+    const full: List<string> = listNew();
+    if (len(base) > 0) { listPush(full, "--base"); listPush(full, base); }
+    listPush(full, "serve");
+    listPush(full, "--dir"); listPush(full, drvNormPath(dir));
+    for (x in pass) { listPush(full, x); }
+    const code = runProcess(exe, full, "") catch (e) { eprint("taixu pkg serve: 起不了取包工具：" + e.message); return 1; };
+    return code;
+}
+
+function joinCaps(caps: List<string>): string {
+    let out = "";
+    for (cap in caps) { if (len(out) > 0) { out = out + ","; } out = out + cap; }
+    return out;
+}
+
+// ---- vendor ----
+
+function copyTree(from: string, to: string): bool {
+    makeDirs(to);
+    const names = listDir(filePath(from)) catch (e) { eprint("taixu pkg vendor: 读不了 " + from + "：" + e.message); return false; };
+    for (n in names) {
+        const src = joinPath(from, n);
+        const dst = joinPath(to, n);
+        if (isDir(src)) {
+            if (!copyTree(src, dst)) { return false; }
+        } else if (isFile(src)) {
+            const b = readFileBytes(filePath(src)) catch (e) { eprint("taixu pkg vendor: 读不了 " + src + "：" + e.message); return false; };
+            writeFileBytes(filePath(dst), b) catch (e) { eprint("taixu pkg vendor: 写不了 " + dst + "：" + e.message); return false; };
+        }
+    }
+    return true;
+}
+
+function cmdVendor(): int {
+    const g = loadGraph();
+    if (!g.active) { eprint("taixu pkg vendor: 当前目录及其上级没有 pkg.tx"); return 1; }
+    const lockFile = joinPath(g.mainRoot, PKG_LOCK_FILE);
+    const locked = readLock(lockFile);
+    if (locked == None) { eprint("taixu pkg vendor: 没有 taixu.lock（先运行 taixu pkg get）"); return 1; }
+    const cache = pkgCacheRoot();
+    const vendorRoot = joinPath(g.mainRoot, PKG_VENDOR_DIR);
+    const listFile = joinPath(g.mainRoot, PKG_VENDOR_LIST);
+    // 旧 vendor 清单先删：本次复制以缓存为准；删不掉目录里的旧文件时由哈希核对兜底（多出的 .tx 会让哈希不符）。
+    removeFile(filePath(listFile)) catch (e) {};
+    let text = PKG_VENDOR_HEADER + "\n";
+    let count = 0;
+    const none: List<LockLine> = listNew();
+    for (l in locked ?? none) {
+        if (l.version == "local") { continue; }
+        const src = pkgCacheSrc(cache, l.path, l.version);
+        if (!isFile(joinPath(src, PKG_MANIFEST_FILE))) {
+            eprint("taixu pkg vendor: " + l.path + "@" + l.version + " 不在本地缓存里（先运行 taixu pkg get）");
+            return 1;
+        }
+        const dst = joinPath(vendorRoot, l.path);
+        if (!copyTree(src, dst)) { return 1; }
+        const digest = pkgContentDigest(dst);
+        if (digest != l.digest) {
+            eprint("taixu pkg vendor: " + dst + " 的内容哈希 " + digest + " 与锁里的 " + l.digest + " 不符（目录里有旧文件或缓存被改动；删掉 vendor 目录后重试）");
+            return 1;
+        }
+        text = text + l.path + " " + l.version + "\n";
+        count = count + 1;
+    }
+    writeFile(filePath(listFile), text) catch (e) { eprint("taixu pkg vendor: 写不了 " + listFile + "：" + e.message); return 1; };
+    print("已把 " + toStr(count) + " 个包复制到 vendor/（编译改从 vendor 取；删掉 " + PKG_VENDOR_LIST + " 即恢复用本地缓存）");
+    return 0;
+}
+
+// ---- 构建报告与 why ----
+
+function lowLevel(caps: List<string>): bool {
+    for (c in caps) { if (c == "ffi" || c == "ffi.mem") { return true; } }
+    return false;
+}
+
+function capsText(caps: List<string>): string {
+    if (listLen(caps) == 0) { return "（无）"; }
+    return joinCaps(caps);
+}
+
+function jsonList(xs: List<string>): string {
+    let out = "[";
+    let first = true;
+    for (x in xs) { if (!first) { out = out + ","; } out = out + jsonQuote(x); first = false; }
+    return out + "]";
+}
+
+function cmdReport(args: []string): int {
+    let json = false;
+    let entry = "";
+    let i = 2;
+    while (i < len(args)) {
+        if (args[i] == "--format=json") { json = true; } else if (len(entry) == 0) { entry = args[i]; } else { return usage(); }
+        i = i + 1;
+    }
+    if (len(entry) == 0) { return usage(); }
+    const r = drvCapReport(entry);
+    if (!r.ok) { eprint(drvDiagOut()); return 1; }
+    // 包按“持有底层权限的在前”排列，同级按名字。
+    const order: List<int> = listNew();
+    let pass = 0;
+    while (pass < 2) {
+        const names: List<string> = listNew();
+        let k = 1;
+        while (k < listLen(r.nodes)) {
+            const n = listGet(r.nodes, k) catch PkgNode { name: "", root: "", version: "", caps: listNew(), deps: listNew() };
+            if (lowLevel(n.caps) == (pass == 0)) { listPush(names, n.name); }
+            k = k + 1;
+        }
+        for (name in sortStrings(names)) {
+            let k2 = 1;
+            while (k2 < listLen(r.nodes)) { if ((listGet(r.nodes, k2) catch PkgNode { name: "", root: "", version: "", caps: listNew(), deps: listNew() }).name == name) { listPush(order, k2); } k2 = k2 + 1; }
+        }
+        pass = pass + 1;
+    }
+    let rows = "";
+    let text = "";
+    for (k in order) {
+        const n = listGet(r.nodes, k) catch PkgNode { name: "", root: "", version: "", caps: listNew(), deps: listNew() };
+        const used: List<string> = listNew();
+        const undeclared: List<string> = listNew();
+        for (u in r.uses) {
+            if (u.pkg != k) { continue; }
+            let seenCap = false;
+            for (x in used) { if (x == u.cap) { seenCap = true; } }
+            if (!seenCap) { listPush(used, u.cap); if (!u.declared) { listPush(undeclared, u.cap); } }
+        }
+        const unused: List<string> = listNew();
+        for (cap in n.caps) {
+            let hit = false;
+            for (x in used) { if (x == cap) { hit = true; } }
+            if (!hit) { listPush(unused, cap); }
+        }
+        let mark = "";
+        if (lowLevel(n.caps)) { mark = "【底层权限：持有即视为完全信任】"; }
+        text = text + n.name + " " + n.version + " " + mark + "\n  声明：" + capsText(n.caps) + "\n  本程序用到：" + capsText(used)
+        + "\n  声明了但没用到：" + capsText(unused) + "\n";
+        if (listLen(undeclared) > 0) { text = text + "  未声明却用到（构建会报 3039）：" + joinCaps(undeclared) + "\n"; }
+        if (len(rows) > 0) { rows = rows + ","; }
+        rows = rows + "{\"path\":" + jsonQuote(n.name) + ",\"version\":" + jsonQuote(n.version) + ",\"lowLevel\":" + toStr(lowLevel(n.caps))
+        + ",\"declared\":" + jsonList(n.caps) + ",\"used\":" + jsonList(used) + ",\"unused\":" + jsonList(unused) + ",\"undeclared\":" + jsonList(undeclared) + "}";
+    }
+    if (json) { print("{\"schema\":\"pkg-report/1\",\"packages\":[" + rows + "]}"); return 0; }
+    if (listLen(order) == 0) { print("没有依赖包"); return 0; }
+    printNoNl(text);
+    return 0;
+}
+
+function cmdWhy(args: []string): int {
+    if (len(args) != 4) { return usage(); }
+    const cap = args[2];
+    const r = drvCapReport(args[3]);
+    if (!r.ok) { eprint(drvDiagOut()); return 1; }
+    let n = 0;
+    for (u in r.uses) {
+        if (u.cap != cap) { continue; }
+        let state = "已声明";
+        if (!u.declared) { state = "未声明"; }
+        print(u.pkgName + "（" + state + "）" + u.file + ":" + toStr(u.line) + ":" + toStr(u.col) + "  " + u.chain);
+        n = n + 1;
+    }
+    if (n == 0) { print("本程序引用到的依赖代码没有用到 " + cap); }
+    return 0;
+}
+
+function cmdAudit(): int {
+    const g = loadGraph();
+    if (!g.active) { eprint("taixu pkg audit: 当前目录及其上级没有 pkg.tx"); return 1; }
+    const main = listGet(g.nodes, 0) catch PkgNode { name: "", root: "", version: "", caps: listNew(), deps: listNew() };
+    const files: List<string> = listNew();
+    collectTx(g.mainRoot, "", files);
+    const used: List<string> = listNew();
+    const where: Map<string, string> = mapNew();
+    for (rel in sortStrings(files)) {
+        if (rel == PKG_MANIFEST_FILE) { continue; }
+        const r = drvCapAnalyze(joinPath(g.mainRoot, rel), true);
+        if (!r.ok) { eprint(drvDiagOut()); return 1; }
+        for (u in r.uses) {
+            if (u.pkg != 0) { continue; }
+            let seenCap = false;
+            for (x in used) { if (x == u.cap) { seenCap = true; } }
+            if (!seenCap) { listPush(used, u.cap); mapSet(where, u.cap, u.file + ":" + toStr(u.line) + ":" + toStr(u.col) + "  " + u.chain); }
+        }
+    }
+    let missing = 0;
+    for (cap in used) {
+        let declared = false;
+        for (d in main.caps) { if (d == cap) { declared = true; } }
+        if (!declared) {
+            print("漏声明 " + cap + "：" + (mapGet(where, cap) ?? ""));
+            missing = missing + 1;
+        }
+    }
+    for (cap in main.caps) {
+        let hit = false;
+        for (x in used) { if (x == cap) { hit = true; } }
+        if (!hit) { print("声明了但本包代码没用到 " + cap + "（声明是上限，可保留；用不到就删掉）"); }
+    }
+    if (missing > 0) { print(main.name + "：" + toStr(missing) + " 项能力漏声明，在 pkg.tx 的 caps 里补上"); return 1; }
+    print(main.name + "：声明覆盖本包代码用到的全部能力（" + capsText(used) + "）");
+    return 0;
+}

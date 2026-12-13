@@ -1,0 +1,125 @@
+// std/fetch 的本地回环用例：线程里起一个只接受若干连接的明文 HTTP 服务端（异步 std/net，按请求路径给固定
+// 响应），客户端经 localhost 访问——覆盖主机名解析、多地址连接（服务端只监听 IPv4，::1 被拒后退到 127.0.0.1）、跳转、不跟随跳转、
+// chunked 分帧、正文超上限、跳转循环与超时。gzip 解码与 TLS 由 http-client 与 tls13 的固定向量覆盖，这里不重复。
+// 运行：taixu test tests/fetch.tx
+import { fetchWith, fetchDefaults, FetchOptions } from "std/fetch";
+import { dnsResolve } from "std/dns";
+import { deadlineAfterMs } from "std/deadline";
+import { listenTcp, accept, read, writeAll, close, tcpListenerClose, tcpListenerAddr, tcpListenerDetach, adoptListener, TcpConn } from "std/net";
+
+// 监听器由测试线程先建好（端口 0，系统分配），经 tcpListenerDetach 交给服务端线程：客户端连接时服务端一定已在监听，
+// 不依赖线程启动的先后（macOS 上曾因服务端线程尚未 listen 而连接被拒）。
+struct Listener { token: int, port: int }
+
+// 读到请求头结束，取请求行里的路径。
+async function requestPath(c: TcpConn): string {
+    let raw = "";
+    while (strFind(raw, "\r\n\r\n") < 0) {
+        const part = await read(c, 4096, 0) catch (e) { return ""; };
+        if (bytesLen(part) == 0) { return ""; }
+        raw = raw + (bytesToStr(part) catch "");
+    }
+    const sp1 = strFind(raw, " ");
+    const rest = strSlice(raw, sp1 + 1, len(raw));
+    return strSlice(rest, 0, strFind(rest, " "));
+}
+
+function reply(path: string): string {
+    if (path == "/redir") { return "HTTP/1.1 302 Found\r\nLocation: /chunked\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"; }
+    if (path == "/chunked") {
+        return "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+        + "6\r\nhello \r\n5\r\nfetch\r\n0\r\n\r\n";
+    }
+    if (path == "/big") {
+        let body = "";
+        while (len(body) < 2000) { body = body + "0123456789"; }
+        return "HTTP/1.1 200 OK\r\nContent-Length: 2000\r\nConnection: close\r\n\r\n" + body;
+    }
+    if (path == "/loop") { return "HTTP/1.1 301 Moved\r\nLocation: /loop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"; }
+    return "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+}
+
+// 服务 count 个连接；/slow 不回应，等客户端关闭。
+async function serve(token: int, count: int): int | Error {
+    const l = adoptListener(token)?;
+    let i = 0;
+    while (i < count) {
+        const c = await accept(l, 0) catch (e) { return e; };
+        const path = await requestPath(c) catch "";
+        if (path == "/slow") {
+            // 不回应：读到客户端到截止后关闭连接。
+            const rest = await read(c, 1, 0) catch bytesNew(0);
+        } else {
+            await writeAll(c, bytesFromStr(reply(path)), 0) catch (e) { return e; };
+        }
+        close(c);
+        i = i + 1;
+    }
+    tcpListenerClose(l);
+    return i;
+}
+
+async function listenLocal(): Listener {
+    const l = await listenTcp("127.0.0.1:0", 8) catch (e) { return Listener { token: -1, port: -1 }; };
+    const port = tcpListenerAddr(l).port;
+    return Listener { token: tcpListenerDetach(l), port: port };
+}
+
+// 取页失败时的错误信息；成功得空串。
+function failure(url: string, o: FetchOptions, cancelled: () => bool): string {
+    const r = fetchWith(url, o, cancelled) catch (e) { return e.message; };
+    return "";
+}
+
+function options(timeoutMs: int, maxBody: int, redirects: int): FetchOptions {
+    return FetchOptions { timeoutMs: timeoutMs, maxBodyBytes: maxBody, maxRedirects: redirects, roots: listNew() };
+}
+
+test "fetch：本地回环的跳转、分帧、上限、循环与超时" {
+    const ls = await listenLocal() catch Listener { token: -1, port: -1 };
+    assert(ls.token >= 0, "建好监听");
+    const token = ls.token;
+    const server = threadSpawn((): int => {
+            return await serve(token, 5) catch -1;
+        });
+    const base = "http://localhost:" + toStr(ls.port);
+    const never = (): bool => false;
+    // 1、2：跳转到 chunked 正文。
+    const page = fetchWith(base + "/redir", options(10000, 1048576, 10), never) catch (e) { panic("跟随跳转：" + e.message); };
+    assert(page.status == 200 && page.redirects == 1, "跟随一次跳转");
+    assert((bytesToStr(page.body) catch "") == "hello fetch", "chunked 正文拼接");
+    assert(strFind(page.url, "/chunked") > 0, "最终 URL");
+    // 3：正文超上限。
+    assert(len(failure(base + "/big", options(10000, 1000, 10), never)) > 0, "正文超过上限即失败");
+    // 4：跳转循环（只连一次，第二次在连接前就发现）。
+    assert(strFind(failure(base + "/loop", options(10000, 1048576, 10), never), "redirect loop") >= 0, "跳转循环");
+    // 5：服务端不回应，500 ms 截止。
+    assert(strFind(failure(base + "/slow", options(500, 1048576, 10), never), "deadline") >= 0, "超时报截止");
+    assert((threadJoin(server) catch -1) == 5, "服务端收到 5 个连接");
+}
+
+test "fetch：不跟随跳转时原样返回 3xx" {
+    const ls = await listenLocal() catch Listener { token: -1, port: -1 };
+    assert(ls.token >= 0, "建好监听");
+    const token = ls.token;
+    const server = threadSpawn((): int => {
+            return await serve(token, 1) catch -1;
+        });
+    const page = fetchWith("http://127.0.0.1:" + toStr(ls.port) + "/redir", options(10000, 1048576, 0), (): bool => false) catch (e) { panic(e.message); };
+    assert(page.status == 302 && page.redirects == 0, "maxRedirects 0 不跟随");
+    assert((threadJoin(server) catch -1) == 1, "服务端收到 1 个连接");
+}
+
+test "fetch：取消与参数检查" {
+    assert(strFind(failure("http://127.0.0.1:9/", fetchDefaults(), (): bool => true), "cancelled") >= 0, "取消回调为真即放弃");
+    assert(strFind(failure("http://127.0.0.1:9/", options(0, 1, 0), (): bool => false), "timeoutMs") >= 0, "时限越界");
+    assert(len(failure("ftp://example.org/", fetchDefaults(), (): bool => false)) > 0, "不支持的协议");
+}
+
+test "dns：localhost 与字面量" {
+    const deadline = deadlineAfterMs(5000) catch panic("deadline");
+    const local = dnsResolve("localhost", deadline, (): bool => false) catch panic("localhost 解析");
+    assert(listLen(local) >= 1, "localhost 至少一个地址");
+    const lit = dnsResolve("127.0.0.1", deadline, (): bool => false) catch panic("字面量");
+    assert(listLen(lit) == 1 && bytesLen(listGet(lit, 0).ip) == 4, "IPv4 字面量直接返回");
+}

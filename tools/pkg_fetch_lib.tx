@@ -1,0 +1,1043 @@
+// 取包工具的实现（入口见 pkg_fetch.tx；beta3-pkg-network-v0.1-20261127.md）：只做联网与
+// 解包，由 `taixu pkg get` 编译后作子进程调用。内容哈希、版本选择、清单与锁都在编译器一侧。结果为一行 JSON，写到 --result 给的文件
+// （缺省打印到标准输出）；失败时结果为 {"error": "..."}、以 1 退出。
+//
+//   pkg_fetch list <包路径>
+//       列出该包所在仓库的语义化版本标签：{"tags":[{"tag":"v1.2.3","rev":"<提交号>"},...]}
+//   pkg_fetch manifest <包路径> <版本> <输出文件>
+//       只取该版本的 pkg.tx（不取代码），原样写到输出文件：{"version":"v1.2.3","rev":"<提交号>"}
+//   pkg_fetch get <包路径> <版本> <暂存目录>
+//       取该版本的归档，原样存为 <暂存目录>.zip、提交号存为 <暂存目录>.info，解开到 <暂存目录>（去掉归档顶层目录；包路径带子目录时
+//       只取该子目录）。下载区在核对通过之前不动：{"path":…,"version":"v1.2.3","rev":"<提交号>","files":<文件数>}
+//   pkg_fetch manifest-many <任务文件>
+//       任务文件每行“包路径 版本 输出文件”，并发只取清单：{"results":[{"path","version","rev"} 或 {"path","version","error"},…]}
+//   pkg_fetch get-many <任务文件>
+//       任务文件每行“包路径 版本 暂存目录”，并发取（--jobs，缺省 4）：{"results":[<同 get 的结果，失败的为 {"path","version","error"}>,…]}
+//   以上加 --mirror <基地址> 时改从镜像取（取包协议甲的静态布局，任何托管站的路径都可）：版本列表读 <基地址>/<包路径>/@v/list，
+//   提交号读 <版本>.info，清单读 <版本>.pkg，归档读 <版本>.zip；基地址可为 https:// 或 file:<目录>。file: 镜像缺 .pkg 而有 .zip 时
+//   从本地归档里读出 pkg.tx（旧缓存的下载区）。
+//   pkg_fetch commit <暂存目录> <目标目录> <下载目录> <版本>
+//       编译器核对哈希无误后，把暂存目录改名为目标目录（上级目录自动建），<暂存目录>.zip／.info 移为 <下载目录>/<版本>.zip／.info，
+//       由暂存目录里的 pkg.tx 写出 <版本>.pkg，并在 <下载目录>/list 补上该版本：{"ok":true}
+//   pkg_fetch discard <暂存目录>              删掉暂存目录及其 .zip／.info（核对失败或中途出错时）：{"ok":true}
+//
+// 版本列表用 git 的 HTTP 引用发现（info/refs?service=git-upload-pack）；清单取单个文件，归档按托管站的地址规则取 zip（std/zip 校验路径
+// 与 CRC）。联网走 std/fetch 的异步接口：TLS 1.3、跟随跳转、按环境变量经 HTTP 代理。
+// 令牌：TAIXU_PKG_AUTH="<主机>=[<用户>:]<令牌>,…" 优先，否则读 netrc（NETRC 指的文件或 ~/.netrc、_netrc）；只发给对应主机，任何输出先脱敏。
+// 稳健性：连接失败、超时、5xx、408、429 至多重试 3 次（间隔 1、2、4 秒加 ±25% 抖动，认 Retry-After 至多 60 秒）；归档边下边写
+// <缓存>/tmp/part/ 下的 .part，重试或下次再取同一“包@版本”时以 Range＋If-Range 续传；下载时每包每 25% 或每 5 秒一行进度写到标准错误。
+// --base 把 https://<托管站> 换成给定地址（测试用）：引用发现读 <基地址>/<托管站>/<所有者>/<仓库>.git/info/refs（file: 时为 info-refs），
+// 清单读 <基地址>/<托管站>/<所有者>/<仓库>/raw/<标签>/[子目录/]pkg.tx，归档读 <基地址>/<托管站>/<所有者>/<仓库>/archive/<标签>.zip。
+import { fetchAsyncWith, fetchOpenAsync, fetchReadAsync, fetchCloseAsync, fetchDefaults, FetchOptions, FetchStream } from "std/fetch";
+import { HttpHeader, HttpHead, httpHeaderText } from "std/http_wire";
+import { ZipEntry, zipRead, zipDefaultLimits } from "std/zip";
+import { makeDirAll } from "std/dir";
+import { fsRename, fsRemove, readDir, statIsDir, fsExists, statSize } from "std/fs";
+import { fileOpen, fileWrite, fileClose, FILE_WRITE, FILE_APPEND } from "std/file";
+import { b64Encode } from "std/base64";
+import { getenvOr } from "std/os";
+import { Random, randomNew, randomRange } from "std/random";
+
+export struct Repo { host: string, owner: string, name: string, sub: string }
+
+export struct Tag { tag: string, rev: string }
+
+/// 一台主机的凭据：login 可为空（按各站的约定补），secret 是令牌或密码。
+export struct Cred { host: string, login: string, secret: string }
+
+/// 一次运行的上下文：--base、--mirror、凭据、要脱敏的字符串、并发数与重试的基本间隔。
+export struct Ctx {
+    base: string,
+    mirror: string,
+    creds: List<Cred>,
+    secrets: List<string>,
+    jobs: int,
+    retryBaseMs: int,
+    rng: Ref<Random>,
+}
+
+export function newCtx(base: string, mirror: string): Ref<Ctx> {
+    return new Ctx { base: trimSlash(base), mirror: trimSlash(mirror), creds: listNew(), secrets: listNew(), jobs: 4, retryBaseMs: 1000, rng: randomNew(nowMs()) };
+}
+
+function trimSlash(s: string): string {
+    let out = s;
+    while (len(out) > 1 && byteAt(out, len(out) - 1) == 47) { out = strSlice(out, 0, len(out) - 1); }
+    return out;
+}
+
+// 按字节扫描，只在需要转义的 ASCII 字节处切开，切点总在 UTF-8 字符边界上。
+function quote(s: string): string {
+    let out = "\"";
+    let run = 0;
+    let i = 0;
+    while (i < len(s)) {
+        const c = byteAt(s, i);
+        if (c == 34 || c == 92 || c < 32) {
+            out = out + strSlice(s, run, i);
+            if (c == 34) { out = out + "\\\""; }
+            else if (c == 92) { out = out + "\\\\"; }
+            else { out = out + "\\u00" + hex2(c); }
+            run = i + 1;
+        }
+        i = i + 1;
+    }
+    return out + strSlice(s, run, len(s)) + "\"";
+}
+
+function hex2(c: int): string {
+    const digits = "0123456789abcdef";
+    return strSlice(digits, c / 16, c / 16 + 1) + strSlice(digits, c % 16, c % 16 + 1);
+}
+
+export function quoteJson(text: string): string { return quote(text); }
+
+// ---------------------------------------------------------------------------
+// 凭据与脱敏
+// ---------------------------------------------------------------------------
+
+function isSpace(c: int): bool { return c == 32 || c == 9 || c == 10 || c == 13; }
+
+function words(text: string): List<string> {
+    const out: List<string> = listNew();
+    let start = -1;
+    let i = 0;
+    while (i < len(text)) {
+        const c = byteAt(text, i);
+        if (isSpace(c)) {
+            if (start >= 0) { listPush(out, strSlice(text, start, i)); start = -1; }
+        } else if (start < 0) { start = i; }
+        i = i + 1;
+    }
+    if (start >= 0) { listPush(out, strSlice(text, start, len(text))); }
+    return out;
+}
+
+function addCred(ctx: Ref<Ctx>, host: string, login: string, secret: string): void {
+    if (len(host) == 0 || len(secret) == 0) { return; }
+    const h = lower(host);
+    for (c in ctx.creds) { if (c.host == h) { return; } }
+    listPush(ctx.creds, Cred { host: h, login: login, secret: secret });
+    listPush(ctx.secrets, secret);
+    if (len(login) > 0) { listPush(ctx.secrets, b64Encode(login + ":" + secret)); } else { listPush(ctx.secrets, b64Encode(":" + secret)); }
+}
+
+function lower(s: string): string {
+    const b = bytesFromStr(s);
+    let i = 0;
+    while (i < bytesLen(b)) {
+        const c = bytesGet(b, i) ?? 0;
+        if (c >= 65 && c <= 90) { bytesSet(b, i, c + 32); }
+        i = i + 1;
+    }
+    return bytesToStr(b) catch s;
+}
+
+/// 读凭据：env 为 TAIXU_PKG_AUTH 的值（“主机=[用户:]令牌”，逗号分隔），netrc 为 netrc 文件的内容；同一主机以 env 为准。
+export function loadCreds(ctx: Ref<Ctx>, env: string, netrc: string): void {
+    for (raw in strSplit(env, ",")) {
+        const item = trimText(raw);
+        const eq = strFind(item, "=");
+        if (eq <= 0) { continue; }
+        const host = trimText(strSlice(item, 0, eq));
+        const value = trimText(strSlice(item, eq + 1, len(item)));
+        const colon = strFind(value, ":");
+        if (colon > 0) { addCred(ctx, host, strSlice(value, 0, colon), strSlice(value, colon + 1, len(value))); }
+        else { addCred(ctx, host, "", value); }
+    }
+    const w = words(netrc);
+    let i = 0;
+    let host = "";
+    let login = "";
+    let secret = "";
+    while (i < listLen(w)) {
+        const k = listGet(w, i);
+        if (k == "machine" || k == "default") {
+            addCred(ctx, host, login, secret);
+            host = "";
+            login = "";
+            secret = "";
+            if (k == "machine" && i + 1 < listLen(w)) { host = listGet(w, i + 1); i = i + 2; continue; }
+            i = i + 1;
+            continue;
+        }
+        if ((k == "login" || k == "password" || k == "account" || k == "macdef") && i + 1 < listLen(w)) {
+            if (k == "login") { login = listGet(w, i + 1); }
+            if (k == "password") { secret = listGet(w, i + 1); }
+            i = i + 2;
+            continue;
+        }
+        i = i + 1;
+    }
+    addCred(ctx, host, login, secret);
+}
+
+function trimText(s: string): string {
+    let a = 0;
+    let z = len(s);
+    while (a < z && isSpace(byteAt(s, a))) { a = a + 1; }
+    while (z > a && isSpace(byteAt(s, z - 1))) { z = z - 1; }
+    return strSlice(s, a, z);
+}
+
+/// 按环境读凭据：TAIXU_PKG_AUTH 与 netrc（NETRC 指的文件，否则 HOME 或 USERPROFILE 下的 .netrc、_netrc）。
+export function loadCredsFromEnv(ctx: Ref<Ctx>): void {
+    let netrc = "";
+    const explicit = getenvOr("NETRC", "");
+    if (len(explicit) > 0) {
+        netrc = readFile(explicit) catch "";
+    } else {
+        const homes: List<string> = listNew();
+        listPush(homes, getenvOr("HOME", ""));
+        listPush(homes, getenvOr("USERPROFILE", ""));
+        for (home in homes) {
+            if (len(home) == 0 || len(netrc) > 0) { continue; }
+            netrc = readFile(home + "/.netrc") catch "";
+            if (len(netrc) == 0) { netrc = readFile(home + "/_netrc") catch ""; }
+        }
+    }
+    loadCreds(ctx, getenvOr("TAIXU_PKG_AUTH", ""), netrc);
+}
+
+function credFor(ctx: Ref<Ctx>, host: string): Cred? {
+    const h = lower(host);
+    for (c in ctx.creds) { if (c.host == h) { return c; } }
+    return None;
+}
+
+/// 脱敏：已知的令牌、密码及其 Basic 编码替换为 ***，地址里的 access_token= 参数打码。
+export function redact(ctx: Ref<Ctx>, text: string): string {
+    let out = text;
+    for (s in ctx.secrets) {
+        if (len(s) < 4) { continue; }
+        out = replaceAll(out, s, "***");
+    }
+    const key = "access_token=";
+    let at = strFind(out, key);
+    while (at >= 0) {
+        let end = at + len(key);
+        while (end < len(out)) {
+            const c = byteAt(out, end);
+            if (c == 38 || c == 34 || isSpace(c)) { break; }
+            end = end + 1;
+        }
+        out = strSlice(out, 0, at + len(key)) + "***" + strSlice(out, end, len(out));
+        const next = strFind(strSlice(out, at + len(key) + 3, len(out)), key);
+        if (next < 0) { at = -1; } else { at = at + len(key) + 3 + next; }
+    }
+    return out;
+}
+
+function replaceAll(s: string, from: string, to: string): string {
+    let out = "";
+    let rest = s;
+    while (true) {
+        const at = strFind(rest, from);
+        if (at < 0) { return out + rest; }
+        out = out + strSlice(rest, 0, at) + to;
+        rest = strSlice(rest, at + len(from), len(rest));
+    }
+    return out + rest;
+}
+
+function header(name: string, value: string): HttpHeader { return HttpHeader { name: name, value: bytesFromStr(value) }; }
+
+function basic(login: string, secret: string): HttpHeader { return header("Authorization", "Basic " + b64Encode(login + ":" + secret)); }
+
+// 凭据只经 https 发出；--base（测试）时照发，好让假托管站核对请求头。
+function mayAuth(ctx: Ref<Ctx>, url: string): bool { return strFind(url, "https://") == 0 || len(ctx.base) > 0; }
+
+// 引用发现（git 的 HTTP 协议）用 Basic：各站的令牌约定不同的用户名。
+function gitAuth(ctx: Ref<Ctx>, repo: Repo, url: string): List<HttpHeader> {
+    const out: List<HttpHeader> = listNew();
+    const c = credFor(ctx, repo.host);
+    if (c == None || !mayAuth(ctx, url)) { return out; }
+    let login = c.login;
+    if (len(login) == 0) {
+        if (repo.host == "github.com") { login = "x-access-token"; }
+        else if (repo.host == "gitlab.com") { login = "oauth2"; }
+        else if (repo.host == "bitbucket.org") { login = "x-token-auth"; }
+        else { login = "taixu"; }
+    }
+    listPush(out, basic(login, c.secret));
+    return out;
+}
+
+// 各站 API（取单个文件与归档）的认证头；Gitee 用查询参数，不在这里。
+function apiAuth(ctx: Ref<Ctx>, repo: Repo, url: string): List<HttpHeader> {
+    const out: List<HttpHeader> = listNew();
+    const c = credFor(ctx, repo.host);
+    if (c == None || !mayAuth(ctx, url)) { return out; }
+    if (repo.host == "github.com") { listPush(out, header("Authorization", "Bearer " + c.secret)); }
+    else if (repo.host == "gitlab.com") { listPush(out, header("PRIVATE-TOKEN", c.secret)); }
+    else if (repo.host == "bitbucket.org") {
+        let login = c.login;
+        if (len(login) == 0) { login = "x-token-auth"; }
+        listPush(out, basic(login, c.secret));
+    }
+    else if (repo.host == "codeberg.org") { listPush(out, header("Authorization", "token " + c.secret)); }
+    return out;
+}
+
+// 镜像基地址的主机在凭据里有条目时用 Basic（同 Go 的 GOPROXY＋netrc）。
+function mirrorAuth(ctx: Ref<Ctx>, url: string): List<HttpHeader> {
+    const out: List<HttpHeader> = listNew();
+    if (strFind(url, "https://") != 0) { return out; }
+    let host = strSlice(url, 8, len(url));
+    const slash = strFind(host, "/");
+    if (slash >= 0) { host = strSlice(host, 0, slash); }
+    const colon = strFind(host, ":");
+    if (colon >= 0) { host = strSlice(host, 0, colon); }
+    const c = credFor(ctx, host);
+    if (c != None) { listPush(out, basic(c.login, c.secret)); }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// 包路径与地址
+// ---------------------------------------------------------------------------
+
+const HOSTS: string = "github.com gitlab.com bitbucket.org codeberg.org gitee.com";
+
+export function parseRepo(path: string): Repo | Error { return parseRepoFor(path, false); }
+
+// mirrored 为真时不限托管站（镜像按包路径提供文件）。
+function parseRepoFor(path: string, mirrored: bool): Repo | Error {
+    const parts = strSplit(path, "/");
+    if (listLen(parts) < 3) { return err("包路径须为 <托管站>/<所有者>/<仓库>[/<子目录>]：" + path); }
+    const host = listGet(parts, 0);
+    let known = mirrored;
+    for (h in strSplit(HOSTS, " ")) { if (h == host) { known = true; } }
+    if (!known) { return err("暂不支持从 " + host + " 直接取包（支持 " + HOSTS + "）；可在镜像配置里为该路径指定下载地址"); }
+    let sub = "";
+    let i = 3;
+    while (i < listLen(parts)) {
+        const p = listGet(parts, i);
+        if (len(p) == 0 || p == "." || p == "..") { return err("包路径的子目录无效：" + path); }
+        if (len(sub) > 0) { sub = sub + "/"; }
+        sub = sub + p;
+        i = i + 1;
+    }
+    const owner = listGet(parts, 1);
+    const name = listGet(parts, 2);
+    if (len(owner) == 0 || len(name) == 0 || owner == "." || owner == ".." || name == "." || name == "..") { return err("包路径无效：" + path); }
+    return Repo { host: host, owner: owner, name: name, sub: sub };
+}
+
+function isFileBase(base: string): bool { return strFind(base, "file:") == 0; }
+
+function repoBase(ctx: Ref<Ctx>, repo: Repo): string { return ctx.base + "/" + repo.host + "/" + repo.owner + "/" + repo.name; }
+
+function filePath(repo: Repo): string {
+    if (len(repo.sub) > 0) { return repo.sub + "/pkg.tx"; }
+    return "pkg.tx";
+}
+
+// 路径里的 / 编成 %2F（GitLab 的项目与文件参数）。
+function encodeSlashes(s: string): string { return replaceAll(replaceAll(s, ".", "%2E"), "/", "%2F"); }
+
+function giteeToken(ctx: Ref<Ctx>, repo: Repo): string | Error {
+    const c = credFor(ctx, repo.host);
+    if (c == None) {
+        return err("Gitee 匿名不提供单个文件与归档的下载：在 TAIXU_PKG_AUTH 或 netrc 里配置 gitee.com 的私人令牌（见 taixu pkg 的帮助）");
+    }
+    return c.secret;
+}
+
+struct Request { url: string, headers: List<HttpHeader> }
+
+function refsRequest(ctx: Ref<Ctx>, repo: Repo): Request {
+    let url = "https://" + repo.host + "/" + repo.owner + "/" + repo.name + ".git/info/refs?service=git-upload-pack";
+    if (len(ctx.base) > 0) {
+        url = repoBase(ctx, repo) + ".git/info/refs?service=git-upload-pack";
+        if (isFileBase(ctx.base)) { url = repoBase(ctx, repo) + ".git/info-refs"; }
+    }
+    return Request { url: url, headers: gitAuth(ctx, repo, url) };
+}
+
+function manifestRequest(ctx: Ref<Ctx>, repo: Repo, tag: string): Request | Error {
+    const file = filePath(repo);
+    const o = repo.owner;
+    const r = repo.name;
+    let url = "";
+    const hasCred = credFor(ctx, repo.host) != None;
+    if (len(ctx.base) > 0) {
+        url = repoBase(ctx, repo) + "/raw/" + tag + "/" + file;
+        if (repo.host == "gitee.com" && hasCred && !isFileBase(ctx.base)) { url = url + "?access_token=" + giteeToken(ctx, repo)?; }
+    } else if (repo.host == "github.com") {
+        if (hasCred) {
+            url = "https://api.github.com/repos/" + o + "/" + r + "/contents/" + file + "?ref=" + tag;
+            const h = apiAuth(ctx, repo, url);
+            listPush(h, header("Accept", "application/vnd.github.raw"));
+            return Request { url: url, headers: h };
+        }
+        url = "https://raw.githubusercontent.com/" + o + "/" + r + "/" + tag + "/" + file;
+    } else if (repo.host == "gitlab.com") {
+        if (hasCred) { url = "https://gitlab.com/api/v4/projects/" + encodeSlashes(o + "/" + r) + "/repository/files/" + encodeSlashes(file) + "/raw?ref=" + tag; }
+        else { url = "https://gitlab.com/" + o + "/" + r + "/-/raw/" + tag + "/" + file; }
+    } else if (repo.host == "bitbucket.org") {
+        url = "https://bitbucket.org/" + o + "/" + r + "/raw/" + tag + "/" + file;
+    } else if (repo.host == "codeberg.org") {
+        if (hasCred) { url = "https://codeberg.org/api/v1/repos/" + o + "/" + r + "/raw/" + file + "?ref=" + tag; }
+        else { url = "https://codeberg.org/" + o + "/" + r + "/raw/tag/" + tag + "/" + file; }
+    } else {
+        url = "https://gitee.com/api/v5/repos/" + o + "/" + r + "/raw/" + file + "?ref=" + tag + "&access_token=" + giteeToken(ctx, repo)?;
+    }
+    return Request { url: url, headers: apiAuth(ctx, repo, url) };
+}
+
+function archiveRequest(ctx: Ref<Ctx>, repo: Repo, tag: string): Request | Error {
+    const o = repo.owner;
+    const r = repo.name;
+    let url = "";
+    const hasCred = credFor(ctx, repo.host) != None;
+    if (len(ctx.base) > 0) {
+        url = repoBase(ctx, repo) + "/archive/" + tag + ".zip";
+        if (repo.host == "gitee.com" && hasCred && !isFileBase(ctx.base)) { url = url + "?access_token=" + giteeToken(ctx, repo)?; }
+    } else if (repo.host == "github.com") {
+        if (hasCred) { url = "https://api.github.com/repos/" + o + "/" + r + "/zipball/refs/tags/" + tag; }
+        else { url = "https://codeload.github.com/" + o + "/" + r + "/zip/refs/tags/" + tag; }
+    } else if (repo.host == "gitlab.com") {
+        if (hasCred) { url = "https://gitlab.com/api/v4/projects/" + encodeSlashes(o + "/" + r) + "/repository/archive.zip?sha=" + tag; }
+        else { url = "https://gitlab.com/" + o + "/" + r + "/-/archive/" + tag + "/" + r + "-" + tag + ".zip"; }
+    } else if (repo.host == "bitbucket.org") {
+        url = "https://bitbucket.org/" + o + "/" + r + "/get/" + tag + ".zip";
+    } else if (repo.host == "codeberg.org") {
+        if (hasCred) { url = "https://codeberg.org/api/v1/repos/" + o + "/" + r + "/archive/" + tag + ".zip"; }
+        else { url = "https://codeberg.org/" + o + "/" + r + "/archive/" + tag + ".zip"; }
+    } else {
+        url = "https://gitee.com/api/v5/repos/" + o + "/" + r + "/zipball?ref=" + tag + "&access_token=" + giteeToken(ctx, repo)?;
+    }
+    return Request { url: url, headers: apiAuth(ctx, repo, url) };
+}
+
+// ---------------------------------------------------------------------------
+// 取：重试、续传与进度
+// ---------------------------------------------------------------------------
+
+const MAX_RETRIES: int = 3;
+
+function options(timeoutMs: int, maxBody: int): FetchOptions {
+    let o = fetchDefaults();
+    o.timeoutMs = timeoutMs;
+    o.maxBodyBytes = maxBody;
+    return o;
+}
+
+// 连接层的失败（断开、重置、超时、TLS 记录层读写失败）值得重试；地址、证书、上限、跳转循环之类不重试。
+export function retryableError(message: string): bool {
+    if (strFind(message, "limit") >= 0 || strFind(message, "redirect") >= 0 || strFind(message, "certificate") >= 0) { return false; }
+    return strFind(message, "net:") >= 0 || strFind(message, "timed out") >= 0 || strFind(message, "closed") >= 0 || strFind(message, "reset") >= 0
+    || strFind(message, "connection") >= 0 || strFind(message, "incomplete") >= 0;
+}
+
+export function retryableStatus(status: int): bool { return status == 408 || status == 429 || (status >= 500 && status <= 599); }
+
+function retryAfterMs(head: Ref<HttpHead>): int {
+    const t = httpHeaderText(head, "Retry-After") catch (e) { return 0; };
+    if (!t.present) { return 0; }
+    let n = 0;
+    for (c in trimText(t.value)) {
+        if (c < 48 || c > 57) { return 0; }
+        n = n * 10 + (c - 48);
+        if (n > 60) { return 60000; }
+    }
+    return n * 1000;
+}
+
+// 第 attempt 次重试前等：基本间隔×2^attempt，±25% 抖动；hint（Retry-After）更大时用它，至多 60 秒。
+async function backoff(ctx: Ref<Ctx>, attempt: int, hintMs: int): void | Error {
+    let wait = ctx.retryBaseMs;
+    let k = 0;
+    while (k < attempt) { wait = wait * 2; k = k + 1; }
+    const spread = wait / 4;
+    if (spread > 0) { wait = wait - spread + randomRange(ctx.rng, 0, spread * 2); }
+    if (hintMs > wait) { wait = hintMs; }
+    if (wait > 60000) { wait = 60000; }
+    (await sleepMs(wait))?;
+}
+
+// 取一个地址的正文：file: 读本地文件，其余经 std/fetch（重试），非 200 报错（错误里带状态码，地址已脱敏）。
+async function getBytes(ctx: Ref<Ctx>, url: string, headers: List<HttpHeader>, timeoutMs: int, maxBody: int): Bytes | Error {
+    if (isFileBase(url)) {
+        const data = readFileBytes(strSlice(url, 5, len(url))) catch (e) { return err("读不了 " + url); };
+        if (bytesLen(data) > maxBody) { return err(url + " 超过 " + toStr(maxBody) + " 字节"); }
+        return data;
+    }
+    let attempt = 0;
+    while (true) {
+        const page = (await fetchAsyncWith(url, options(timeoutMs, maxBody), headers)) catch (e) {
+            if (attempt < MAX_RETRIES && retryableError(e.message)) {
+                (await backoff(ctx, attempt, 0))?;
+                attempt = attempt + 1;
+                continue;
+            }
+            return err(redact(ctx, url + "：" + e.message));
+        };
+        if (page.status == 200) { return page.body; }
+        if (attempt < MAX_RETRIES && retryableStatus(page.status)) {
+            (await backoff(ctx, attempt, retryAfterMs(page.head)))?;
+            attempt = attempt + 1;
+            continue;
+        }
+        return err(redact(ctx, url + " 返回 " + toStr(page.status)));
+    }
+    return err("unreachable");
+}
+
+function sizeText(n: int): string {
+    if (n < 1024) { return toStr(n) + " B"; }
+    if (n < 1048576) { return toStr(n / 1024) + "." + toStr((n % 1024) * 10 / 1024) + " KiB"; }
+    return toStr(n / 1048576) + "." + toStr((n % 1048576) * 10 / 1048576) + " MiB";
+}
+
+struct Progress { label: string, total: int, done: int, startMs: int, lastMs: int, lastQuarter: int }
+
+function progressLine(p: Ref<Progress>, force: bool): void {
+    const now = nowMs();
+    let quarter = -1;
+    if (p.total > 0) { quarter = p.done * 4 / p.total; }
+    if (!force && now - p.lastMs < 5000 && quarter == p.lastQuarter) { return; }
+    p.lastMs = now;
+    p.lastQuarter = quarter;
+    let line = p.label + "  " + sizeText(p.done);
+    if (p.total > 0) { line = line + "／" + sizeText(p.total) + "（" + toStr(p.done * 100 / p.total) + "%）"; }
+    const elapsed = now - p.startMs;
+    if (elapsed > 0) { line = line + "  " + sizeText(p.done * 1000 / elapsed) + "/s"; }
+    eprint(line);
+}
+
+// 续传的元数据：地址与校验值（ETag 优先，其次 Last-Modified）。
+function readMeta(file: string): List<string> {
+    const out: List<string> = ["", ""];
+    const text = readFile(file) catch "";
+    const lines = strSplit(text, "\n");
+    if (listLen(lines) >= 2) { listSet(out, 0, listGet(lines, 0)); listSet(out, 1, listGet(lines, 1)); }
+    return out;
+}
+
+function validatorOf(head: Ref<HttpHead>): string {
+    const etag = httpHeaderText(head, "ETag") catch (e) { return ""; };
+    if (etag.present && strFind(etag.value, "W/") != 0) { return etag.value; }
+    const lm = httpHeaderText(head, "Last-Modified") catch (e) { return ""; };
+    if (lm.present) { return lm.value; }
+    return "";
+}
+
+// 把 url 下载到 part（maxBytes 为上限）：part 已有、且元数据里的地址相同又有校验值时以 Range＋If-Range 续传；出错按策略重试，
+// 重试也从已写下的字节续传。成功后 part 是完整的正文。
+export async function downloadFile(ctx: Ref<Ctx>, url: string, headers: List<HttpHeader>, part: string, maxBytes: int, label: string): void | Error {
+    if (isFileBase(url)) {
+        const data = readFileBytes(strSlice(url, 5, len(url))) catch (e) { return err("读不了 " + url); };
+        if (bytesLen(data) > maxBytes) { return err(url + " 超过 " + toStr(maxBytes) + " 字节"); }
+        writeFileBytes(part, data)?;
+        return;
+    }
+    const metaFile = part + ".meta";
+    const meta = readMeta(metaFile);
+    let have = 0;
+    let validator = "";
+    if (fsExists(part) && listGet(meta, 0) == redact(ctx, url) && len(listGet(meta, 1)) > 0) {
+        have = statSize(part) catch 0;
+        validator = listGet(meta, 1);
+    } else if (fsExists(part)) {
+        fsRemove(part) catch (e) {};
+    }
+    const p = new Progress { label: label, total: 0, done: have, startMs: nowMs(), lastMs: 0, lastQuarter: -1 };
+    let attempt = 0;
+    while (true) {
+        const h: List<HttpHeader> = listNew();
+        for (x in headers) { listPush(h, x); }
+        if (have > 0 && len(validator) > 0) {
+            listPush(h, header("Range", "bytes=" + toStr(have) + "-"));
+            listPush(h, header("If-Range", validator));
+        }
+        const s = (await fetchOpenAsync(url, options(600000, maxBytes), h)) catch (e) {
+            if (attempt < MAX_RETRIES && retryableError(e.message)) {
+                (await backoff(ctx, attempt, 0))?;
+                attempt = attempt + 1;
+                continue;
+            }
+            return err(redact(ctx, url + "：" + e.message));
+        };
+        let mode = FILE_WRITE;
+        if (s.status == 206 && have > 0) {
+            const cr = httpHeaderText(s.head, "Content-Range") catch (e) { fetchCloseAsync(s); return e; };
+            if (!cr.present || strFind(cr.value, "bytes " + toStr(have) + "-") != 0) { fetchCloseAsync(s); return err(redact(ctx, url + " 的区间应答对不上")); }
+            mode = FILE_APPEND;
+            const slash = strFind(cr.value, "/");
+            if (slash > 0) { p.total = numberOf(strSlice(cr.value, slash + 1, len(cr.value))); }
+        } else if (s.status == 200) {
+            have = 0;
+            p.done = 0;
+            p.total = contentLength(s.head);
+            validator = validatorOf(s.head);
+            writeFile(metaFile, redact(ctx, url) + "\n" + validator + "\n") catch (e) {};
+        } else {
+            fetchCloseAsync(s);
+            if (attempt < MAX_RETRIES && retryableStatus(s.status)) {
+                (await backoff(ctx, attempt, retryAfterMs(s.head)))?;
+                attempt = attempt + 1;
+                continue;
+            }
+            return err(redact(ctx, url + " 返回 " + toStr(s.status)));
+        }
+        const f = fileOpen(part, mode) catch (e) { fetchCloseAsync(s); return e; };
+        let failed = "";
+        while (true) {
+            const chunk = (await fetchReadAsync(s, 1048576)) catch (e) { failed = e.message; break; };
+            if (bytesLen(chunk) == 0) { break; }
+            fileWrite(f, chunk) catch (e) { fileClose(f); fetchCloseAsync(s); return e; };
+            have = have + bytesLen(chunk);
+            p.done = have;
+            progressLine(p, false);
+        }
+        fileClose(f);
+        fetchCloseAsync(s);
+        if (len(failed) == 0) {
+            progressLine(p, true);
+            fsRemove(metaFile) catch (e) {};
+            return;
+        }
+        if (attempt < MAX_RETRIES && retryableError(failed)) {
+            (await backoff(ctx, attempt, 0))?;
+            attempt = attempt + 1;
+            if (len(validator) == 0) { have = 0; }
+            continue;
+        }
+        return err(redact(ctx, url + "：" + failed));
+    }
+    return err("unreachable");
+}
+
+function numberOf(text: string): int {
+    let n = 0;
+    for (c in trimText(text)) {
+        if (c < 48 || c > 57) { return 0; }
+        n = n * 10 + (c - 48);
+    }
+    return n;
+}
+
+function contentLength(head: Ref<HttpHead>): int {
+    const t = httpHeaderText(head, "Content-Length") catch (e) { return 0; };
+    if (!t.present) { return 0; }
+    return numberOf(t.value);
+}
+
+// ---------------------------------------------------------------------------
+// 版本列表
+// ---------------------------------------------------------------------------
+
+function semver(tag: string): bool {
+    if (len(tag) < 6 || byteAt(tag, 0) != 118) { return false; }
+    let core = strSlice(tag, 1, len(tag));
+    const dash = strFind(core, "-");
+    if (dash >= 0) { core = strSlice(core, 0, dash); }
+    const nums = strSplit(core, ".");
+    if (listLen(nums) != 3) { return false; }
+    for (n in nums) {
+        if (len(n) == 0) { return false; }
+        for (c in n) { if (c < 48 || c > 57) { return false; } }
+    }
+    return true;
+}
+
+function hexValue(c: int): int {
+    if (c >= 48 && c <= 57) { return c - 48; }
+    if (c >= 97 && c <= 102) { return c - 87; }
+    if (c >= 65 && c <= 70) { return c - 55; }
+    return -1;
+}
+
+/// 解析 git upload-pack 的引用发现应答（pkt-line），取 refs/tags/ 下的语义化版本标签；附注标签取剥皮后的提交号。
+export function parseRefs(body: Bytes): List<Tag> | Error {
+    const direct: Map<string, string> = mapNew();
+    const peeled: Map<string, string> = mapNew();
+    const order: List<string> = listNew();
+    let p = 0;
+    const n = bytesLen(body);
+    while (p + 4 <= n) {
+        let length = 0;
+        let k = 0;
+        while (k < 4) {
+            const v = hexValue(bytesGet(body, p + k) catch 0);
+            if (v < 0) { return err("引用发现应答格式错误"); }
+            length = length * 16 + v;
+            k = k + 1;
+        }
+        if (length == 0) { p = p + 4; continue; }
+        if (length < 4 || p + length > n) { return err("引用发现应答被截断"); }
+        // 首行在 NUL 之后带能力表，只取 NUL 之前。
+        let end = p + 4;
+        while (end < p + length && (bytesGet(body, end) catch 0) != 0) { end = end + 1; }
+        let line = bytesToStr(bytesSlice(body, p + 4, end - p - 4)) catch "";
+        p = p + length;
+        if (len(line) > 0 && byteAt(line, len(line) - 1) == 10) { line = strSlice(line, 0, len(line) - 1); }
+        const space = strFind(line, " ");
+        if (space != 40) { continue; }
+        const rev = strSlice(line, 0, 40);
+        const ref = strSlice(line, 41, len(line));
+        if (strFind(ref, "refs/tags/") != 0) { continue; }
+        let tag = strSlice(ref, 10, len(ref));
+        if (len(tag) > 3 && strSlice(tag, len(tag) - 3, len(tag)) == "^{}") {
+            mapSet(peeled, strSlice(tag, 0, len(tag) - 3), rev);
+            continue;
+        }
+        if (!semver(tag)) { continue; }
+        if (!mapHas(direct, tag)) { listPush(order, tag); }
+        mapSet(direct, tag, rev);
+    }
+    if (p != n) { return err("引用发现应答末尾不完整"); }
+    const out: List<Tag> = listNew();
+    for (tag in order) {
+        let rev = mapGet(direct, tag) ?? "";
+        if (mapHas(peeled, tag)) { rev = mapGet(peeled, tag) ?? rev; }
+        listPush(out, Tag { tag: tag, rev: rev });
+    }
+    return out;
+}
+
+export async function listTags(ctx: Ref<Ctx>, repo: Repo): List<Tag> | Error {
+    const req = refsRequest(ctx, repo);
+    const body = (await getBytes(ctx, req.url, req.headers, 60000, 16777216)) catch (e) { return err("列版本失败：" + e.message); };
+    return parseRefs(body);
+}
+
+// 镜像的版本列表：<基地址>/<包路径>/@v/list 每行一个版本（只认语义化版本，空行与其他忽略），提交号从各版本的 .info 读。
+export async function mirrorTags(ctx: Ref<Ctx>, path: string, withRevs: bool): List<Tag> | Error {
+    const url = ctx.mirror + "/" + path + "/@v/list";
+    const body = (await getBytes(ctx, url, mirrorAuth(ctx, url), 60000, 1048576)) catch (e) { return err("列版本失败：" + e.message); };
+    const text = bytesToStr(body) catch (e) { return err("镜像的版本列表不是 UTF-8"); };
+    const out: List<Tag> = listNew();
+    const seen: Map<string, bool> = mapNew();
+    for (raw in strSplit(text, "\n")) {
+        let v = raw;
+        if (len(v) > 0 && byteAt(v, len(v) - 1) == 13) { v = strSlice(v, 0, len(v) - 1); }
+        if (!semver(v) || mapHas(seen, v)) { continue; }
+        mapSet(seen, v, true);
+        let rev = "";
+        if (withRevs) { rev = (await mirrorRev(ctx, path, v))?; }
+        listPush(out, Tag { tag: v, rev: rev });
+    }
+    return out;
+}
+
+async function mirrorRev(ctx: Ref<Ctx>, path: string, version: string): string | Error {
+    const url = ctx.mirror + "/" + path + "/@v/" + version + ".info";
+    const body = (await getBytes(ctx, url, mirrorAuth(ctx, url), 60000, 65536)) catch (e) { return err("取 .info 失败：" + e.message); };
+    const text = bytesToStr(body) catch "";
+    const key = "\"Rev\":\"";
+    const at = strFind(text, key);
+    if (at < 0) { return err(path + "@" + version + " 的 .info 缺少 Rev"); }
+    const rest = strSlice(text, at + len(key), len(text));
+    const end = strFind(rest, "\"");
+    if (end <= 0) { return err(path + "@" + version + " 的 .info 缺少 Rev"); }
+    return strSlice(rest, 0, end);
+}
+
+export async function listJson(ctx: Ref<Ctx>, path: string): string | Error {
+    let tags: List<Tag> = listNew();
+    if (len(ctx.mirror) > 0) { tags = (await mirrorTags(ctx, path, true))?; } else { tags = (await listTags(ctx, parseRepo(path)?))?; }
+    let out = "{\"tags\":[";
+    let first = true;
+    for (t in tags) {
+        if (!first) { out = out + ","; }
+        out = out + "{\"tag\":" + quote(t.tag) + ",\"rev\":" + quote(t.rev) + "}";
+        first = false;
+    }
+    return out + "]}";
+}
+
+// 该版本的提交号：镜像读 .info，托管站读引用发现。
+export async function revOf(ctx: Ref<Ctx>, repo: Repo, path: string, version: string): string | Error {
+    if (len(ctx.mirror) > 0) {
+        let listed = false;
+        for (t in (await mirrorTags(ctx, path, false))?) { if (t.tag == version) { listed = true; } }
+        if (!listed) { return err(path + " 没有标签 " + version + "（镜像 " + ctx.mirror + "）"); }
+        const rev = (await mirrorRev(ctx, path, version))?;
+        return rev;
+    }
+    let rev = "";
+    for (t in (await listTags(ctx, repo))?) { if (t.tag == version) { rev = t.rev; } }
+    if (len(rev) == 0) { return err(path + " 没有标签 " + version); }
+    return rev;
+}
+
+// ---------------------------------------------------------------------------
+// 清单（只取 pkg.tx）
+// ---------------------------------------------------------------------------
+
+function join(dir: string, name: string): string {
+    if (len(dir) == 0) { return name; }
+    const last = byteAt(dir, len(dir) - 1);
+    if (last == 47 || last == 92) { return dir + name; }
+    return dir + "/" + name;
+}
+
+function parentOf(p: string): string {
+    const slash = strLastIndex(p, "/");
+    if (slash > 0) { return strSlice(p, 0, slash); }
+    return "";
+}
+
+// 归档的顶层目录（托管站生成的 <仓库>-<标签>/ 之类）须唯一；返回“顶层/[子目录/]”前缀。
+function archivePrefix(entries: List<ZipEntry>, sub: string): string | Error {
+    let top = "";
+    for (e in entries) {
+        const slash = strFind(e.name, "/");
+        if (slash <= 0) { return err("归档里有不在顶层目录下的条目：" + e.name); }
+        const head = strSlice(e.name, 0, slash + 1);
+        if (len(top) == 0) { top = head; } else if (head != top) { return err("归档的顶层目录不唯一"); }
+    }
+    if (len(sub) > 0) { return top + sub + "/"; }
+    return top;
+}
+
+function zipItems(body: Bytes): List<ZipEntry> | Error { return zipRead(body, zipDefaultLimits()); }
+
+/// 只取 path@version 的 pkg.tx，原样写到 out：{"version","rev"}。
+export async function manifestOf(ctx: Ref<Ctx>, path: string, version: string, out: string): string | Error {
+    const repo = parseRepoFor(path, len(ctx.mirror) > 0)?;
+    if (!semver(version)) { return err("版本须为语义化版本标签（如 v1.2.3）：" + version); }
+    const rev = (await revOf(ctx, repo, path, version))?;
+    let body = bytesNew(0);
+    if (len(ctx.mirror) > 0) {
+        const url = ctx.mirror + "/" + path + "/@v/" + version + ".pkg";
+        const zipUrl = ctx.mirror + "/" + path + "/@v/" + version + ".zip";
+        if (isFileBase(url) && !fsExists(strSlice(url, 5, len(url))) && fsExists(strSlice(zipUrl, 5, len(zipUrl)))) {
+            // 旧缓存的下载区没有 .pkg：从本地归档里读出 pkg.tx（本地文件，不联网）。
+            const items = zipItems(readFileBytes(strSlice(zipUrl, 5, len(zipUrl)))?)?;
+            const want = archivePrefix(items, repo.sub)? + "pkg.tx";
+            let found = false;
+            for (e in items) { if (e.name == want) { body = e.data; found = true; } }
+            if (!found) { return err(path + "@" + version + " 的归档里没有 pkg.tx（不是太虚包）"); }
+        } else {
+            body = (await getBytes(ctx, url, mirrorAuth(ctx, url), 60000, 1048576)) catch (e) {
+                if (strFind(e.message, "返回 404") >= 0) { return err("镜像 " + ctx.mirror + " 没有 " + path + "@" + version + " 的 .pkg（镜像须按取包协议甲提供清单）"); }
+                return e;
+            };
+        }
+    } else {
+        const req = manifestRequest(ctx, repo, version)?;
+        body = (await getBytes(ctx, req.url, req.headers, 60000, 1048576)) catch (e) {
+            if (strFind(e.message, "返回 404") >= 0 || strFind(e.message, "读不了 file:") == 0) {
+                return err(path + "@" + version + " 没有 pkg.tx（不是太虚包，或仓库须令牌才能访问）");
+            }
+            return err("取清单失败：" + e.message);
+        };
+    }
+    const parent = parentOf(out);
+    if (len(parent) > 0) { makeDirAll(parent)?; }
+    writeFileBytes(out, body)?;
+    return "{\"version\":" + quote(version) + ",\"rev\":" + quote(rev) + "}";
+}
+
+// ---------------------------------------------------------------------------
+// 取代码
+// ---------------------------------------------------------------------------
+
+function sanitize(path: string): string { return replaceAll(path, "/", "_"); }
+
+/// 取 path@version 的归档进暂存目录（见文件头）；归档先下到 <暂存目录的上级>/part/<包>@<版本>.zip.part，可续传。
+export async function getVersionAsync(ctx: Ref<Ctx>, path: string, version: string, stagingDir: string): string | Error {
+    const repo = parseRepoFor(path, len(ctx.mirror) > 0)?;
+    if (!semver(version)) { return err("版本须为语义化版本标签（如 v1.2.3）：" + version); }
+    const rev = (await revOf(ctx, repo, path, version))?;
+    let url = "";
+    let headers: List<HttpHeader> = listNew();
+    if (len(ctx.mirror) > 0) {
+        url = ctx.mirror + "/" + path + "/@v/" + version + ".zip";
+        headers = mirrorAuth(ctx, url);
+    } else {
+        const req = archiveRequest(ctx, repo, version)?;
+        url = req.url;
+        headers = req.headers;
+    }
+    const parent = parentOf(stagingDir);
+    let partDir = "part";
+    if (len(parent) > 0) { partDir = parent + "/part"; }
+    makeDirAll(partDir)?;
+    const part = partDir + "/" + sanitize(path) + "@" + version + ".zip.part";
+    (await downloadFile(ctx, url, headers, part, 67108864, "取 " + path + "@" + version)) catch (e) { return err("下载归档失败：" + e.message); };
+    const body = readFileBytes(part)?;
+    const items = zipItems(body) catch (e) { fsRemove(part) catch (e2) {}; return e; };
+    if (len(parent) > 0) { makeDirAll(parent)?; }
+    fsRename(part, stagingDir + ".zip") catch (e) { writeFileBytes(stagingDir + ".zip", body)?; fsRemove(part) catch (e2) {}; };
+    writeFile(stagingDir + ".info", "{\"Version\":" + quote(version) + ",\"Rev\":" + quote(rev) + "}\n")?;
+    const prefix = archivePrefix(items, repo.sub)?;
+    makeDirAll(stagingDir)?;
+    let files = 0;
+    for (e in items) {
+        if (strFind(e.name, prefix) != 0 || len(e.name) == len(prefix)) { continue; }
+        const rel = strSlice(e.name, len(prefix), len(e.name));
+        const target = join(stagingDir, rel);
+        if (e.directory) { makeDirAll(target)?; continue; }
+        const slash = strLastIndex(rel, "/");
+        if (slash > 0) { makeDirAll(join(stagingDir, strSlice(rel, 0, slash)))?; }
+        writeFileBytes(target, e.data)?;
+        files = files + 1;
+    }
+    if (files == 0) { return err("归档里没有 " + prefix + " 下的文件"); }
+    return "{\"path\":" + quote(path) + ",\"version\":" + quote(version) + ",\"rev\":" + quote(rev) + ",\"files\":" + toStr(files) + "}";
+}
+
+/// 该版本的 .info 内容（serve 回源用）：{"Version","Rev"}。
+export async function fetchInfoText(ctx: Ref<Ctx>, path: string, version: string): string | Error {
+    const repo = parseRepoFor(path, len(ctx.mirror) > 0)?;
+    if (!semver(version)) { return err("版本须为语义化版本标签：" + version); }
+    const rev = (await revOf(ctx, repo, path, version))?;
+    return "{\"Version\":" + quote(version) + ",\"Rev\":" + quote(rev) + "}\n";
+}
+
+/// 把该版本的原始归档下载到 dest（serve 回源用，不解包；可续传）。
+export async function fetchArchiveTo(ctx: Ref<Ctx>, path: string, version: string, dest: string): void | Error {
+    const repo = parseRepoFor(path, len(ctx.mirror) > 0)?;
+    if (!semver(version)) { return err("版本须为语义化版本标签：" + version); }
+    let url = "";
+    let headers: List<HttpHeader> = listNew();
+    if (len(ctx.mirror) > 0) {
+        url = ctx.mirror + "/" + path + "/@v/" + version + ".zip";
+        headers = mirrorAuth(ctx, url);
+    } else {
+        (await revOf(ctx, repo, path, version))?;
+        const req = archiveRequest(ctx, repo, version)?;
+        url = req.url;
+        headers = req.headers;
+    }
+    (await downloadFile(ctx, url, headers, dest, 67108864, "回源 " + path + "@" + version))?;
+    zipItems(readFileBytes(dest)?)?;
+}
+
+export struct Job { path: string, version: string, staging: string, result: string }
+
+async function runJob(ctx: Ref<Ctx>, job: Ref<Job>): int {
+    const r = (await getVersionAsync(ctx, job.path, job.version, job.staging)) catch (e) {
+        job.result = "{\"path\":" + quote(job.path) + ",\"version\":" + quote(job.version) + ",\"error\":" + quote(redact(ctx, e.message)) + "}";
+        return 1;
+    };
+    job.result = r;
+    return 0;
+}
+
+async function runManifestJob(ctx: Ref<Ctx>, job: Ref<Job>): int {
+    const r = (await manifestOf(ctx, job.path, job.version, job.staging)) catch (e) {
+        job.result = "{\"path\":" + quote(job.path) + ",\"version\":" + quote(job.version) + ",\"error\":" + quote(redact(ctx, e.message)) + "}";
+        return 1;
+    };
+    job.result = "{\"path\":" + quote(job.path) + "," + strSlice(r, 1, len(r));
+    return 0;
+}
+
+/// 读任务文件（每行“包路径 版本 暂存目录”；manifest-many 时第三列是清单的输出文件）。
+export function readJobs(text: string): List<Ref<Job>> | Error {
+    const out: List<Ref<Job>> = listNew();
+    for (raw in strSplit(text, "\n")) {
+        const line = trimText(raw);
+        if (len(line) == 0) { continue; }
+        const w = words(line);
+        if (listLen(w) != 3) { return err("任务文件的行须为“包路径 版本 暂存目录”：" + line); }
+        listPush(out, new Job { path: listGet(w, 0), version: listGet(w, 1), staging: listGet(w, 2), result: "" });
+    }
+    return out;
+}
+
+/// 并发取一批（至多 ctx.jobs 个同时下载），结果按任务的顺序：{"results":[…]}；manifests 为真时只取清单（manifest-many）。
+export async function getMany(ctx: Ref<Ctx>, jobs: List<Ref<Job>>): string | Error { return await runMany(ctx, jobs, false); }
+
+export async function manifestMany(ctx: Ref<Ctx>, jobs: List<Ref<Job>>): string | Error { return await runMany(ctx, jobs, true); }
+
+async function runMany(ctx: Ref<Ctx>, jobs: List<Ref<Job>>, manifests: bool): string | Error {
+    let active: List<Future<int>> = listNew();
+    let next = 0;
+    while (next < listLen(jobs) || listLen(active) > 0) {
+        while (listLen(active) < ctx.jobs && next < listLen(jobs)) {
+            if (manifests) { listPush(active, runManifestJob(ctx, listGet(jobs, next))); }
+            else { listPush(active, runJob(ctx, listGet(jobs, next))); }
+            next = next + 1;
+        }
+        const k = taskAwaitAny(active)?;
+        const done = listGet(active, k);
+        (await done) catch 0;
+        const rest: List<Future<int>> = listNew();
+        let i = 0;
+        while (i < listLen(active)) {
+            if (i != k) { listPush(rest, listGet(active, i)); }
+            i = i + 1;
+        }
+        active = rest;
+    }
+    let out = "{\"results\":[";
+    let first = true;
+    for (j in jobs) {
+        if (!first) { out = out + ","; }
+        out = out + j.result;
+        first = false;
+    }
+    return out + "]}";
+}
+
+function strLastIndex(s: string, sub: string): int {
+    let i = len(s) - len(sub);
+    while (i >= 0) {
+        if (strSlice(s, i, i + len(sub)) == sub) { return i; }
+        i = i - 1;
+    }
+    return -1;
+}
+
+/// 把暂存目录改名为目标目录（目标已存在即报错，缓存里的包移入后不再改动），归档与 .info 移进下载区、写出 .pkg 并更新 list。
+export function commitDir(staging: string, target: string, downloadDir: string, version: string): string | Error {
+    if (fsExists(target)) { return err("目标已存在：" + target); }
+    const slash = strLastIndex(target, "/");
+    if (slash > 0) { makeDirAll(strSlice(target, 0, slash))?; }
+    const manifest = readFileBytes(join(staging, "pkg.tx")) catch bytesNew(0);
+    fsRename(staging, target)?;
+    if (len(downloadDir) > 0) {
+        makeDirAll(downloadDir)?;
+        replaceFile(staging + ".zip", join(downloadDir, version + ".zip"))?;
+        replaceFile(staging + ".info", join(downloadDir, version + ".info"))?;
+        const pkgFile = join(downloadDir, version + ".pkg");
+        if (bytesLen(manifest) > 0 && !fsExists(pkgFile)) { writeFileBytes(pkgFile, manifest)?; }
+        addToList(join(downloadDir, "list"), version)?;
+    }
+    return "{\"ok\":true}";
+}
+
+// 移动文件，目标已有就先删（下载区里同一版本的旧文件属同一身份，哈希已由编译器核对）。
+function replaceFile(from: string, to: string): void | Error {
+    if (!fsExists(from)) { return done(); }
+    if (fsExists(to)) { fsRemove(to)?; }
+    fsRename(from, to)?;
+    return done();
+}
+
+/// 删掉暂存目录及其旁边的 .zip／.info。
+export function discardStaging(staging: string): void | Error {
+    removeTree(staging)?;
+    if (fsExists(staging + ".zip")) { fsRemove(staging + ".zip")?; }
+    if (fsExists(staging + ".info")) { fsRemove(staging + ".info")?; }
+    return done();
+}
+
+/// 递归删除目录（条目按 statIsDir 分目录与文件）。
+export function removeTree(path: string): void | Error {
+    if (!fsExists(path)) { return done(); }
+    if (statIsDir(path)?) {
+        for (name in readDir(path)?) { removeTree(join(path, name))?; }
+    }
+    fsRemove(path)?;
+    return done();
+}
+
+function done(): void {}
+
+// 下载区的 list：没有这个版本就追加一行（缓存的下载区因此可直接当镜像）。
+export function addToList(file: string, version: string): void | Error {
+    const old = readFile(file) catch "";
+    for (line in strSplit(old, "\n")) { if (line == version) { return done(); } }
+    let text = old;
+    if (len(text) > 0 && byteAt(text, len(text) - 1) != 10) { text = text + "\n"; }
+    writeFile(file, text + version + "\n")?;
+    return done();
+}

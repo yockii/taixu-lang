@@ -1,0 +1,270 @@
+// std/http_server：服务端与客户端跑在同一个线程里（拉取式 accept 循环＋每个请求 detach 一个处理任务）。覆盖路由（参数、通配、404、
+// 405）、HEAD、chunked 请求正文、keep-alive 与连发的请求、HTTP/1.0、100-continue、头与正文上限、格式错误、三种超时、优雅关闭与并发
+// 请求。只用 127.0.0.1，端口取 0（系统分配）；回应里的 Date 随时间变，断言只看状态码、指定的头与正文。
+// 运行：taixu test tests/http-server.tx
+import { HttpServer, HttpServerOptions, HttpRequest, HttpResponse, HttpRouter, httpListen, httpServerDefaults, httpServerPort, httpAccept,
+    httpRespond, httpShutdown, httpRouter, httpRoute, httpMatch, httpDate } from "std/http_server";
+import { HttpHeader, httpHeaderText } from "std/http_wire";
+import { fetchAsync, fetchDefaults } from "std/fetch";
+import { connectTcp, read, writeAll, close } from "std/net";
+import { deadlineAfterMs } from "std/deadline";
+
+function routes(): Ref<HttpRouter> {
+    const r = httpRouter();
+    httpRoute(r, "GET", "/hello", "hello") catch (e) { panic(e.message); };
+    httpRoute(r, "GET", "/users/{id}", "user") catch (e) { panic(e.message); };
+    httpRoute(r, "GET", "/static/*", "static") catch (e) { panic(e.message); };
+    httpRoute(r, "POST", "/echo", "echo") catch (e) { panic(e.message); };
+    httpRoute(r, "PUT", "/echo", "echo") catch (e) { panic(e.message); };
+    httpRoute(r, "GET", "/slow/{ms}", "slow") catch (e) { panic(e.message); };
+    httpRoute(r, "GET", "/empty", "empty") catch (e) { panic(e.message); };
+    return r;
+}
+
+function msOf(text: string): int {
+    let n = 0;
+    for (c in text) { n = n * 10 + (c - '0'); }
+    return n;
+}
+
+async function handle(r: Ref<HttpRouter>, req: HttpRequest): void | Error {
+    const m = httpMatch(r, req);
+    let status = 200;
+    let text = "";
+    const headers: List<HttpHeader> = listNew();
+    if (m.name == "hello") { text = "hello"; }
+    else if (m.name == "user") { text = "user " + (mapGet(m.params, "id") ?? ""); }
+    else if (m.name == "static") { text = "static " + (mapGet(m.params, "*") ?? ""); }
+    else if (m.name == "echo") { text = req.method + " " + (bytesToStr(req.body) catch "?") + " q=" + req.query; }
+    else if (m.name == "slow") {
+        (await sleepMs(msOf(mapGet(m.params, "ms") ?? "0")))?;
+        text = "slow";
+    } else if (m.name == "empty") { status = 204; }
+    else if (listLen(m.allow) > 0) {
+        status = 405;
+        let allow = "";
+        for (a in m.allow) {
+            if (len(allow) > 0) { allow = allow + ", "; }
+            allow = allow + a;
+        }
+        listPush(headers, HttpHeader { name: "Allow", value: bytesFromStr(allow) });
+    } else { status = 404; text = "not found"; }
+    listPush(headers, HttpHeader { name: "Content-Type", value: bytesFromStr("text/plain") });
+    (await httpRespond(req, HttpResponse { status: status, headers: headers, body: bytesFromStr(text) }))?;
+}
+
+// accept 循环：每个请求 detach 一个处理任务；服务端关闭后返回处理过的请求数。
+async function serveLoop(srv: Ref<HttpServer>, r: Ref<HttpRouter>): int {
+    let n = 0;
+    while (true) {
+        const req = (await httpAccept(srv)) catch (e) { return n; };
+        n = n + 1;
+        detach handle(r, req);
+    }
+    return n;
+}
+
+// 原样发 text，读到服务端关闭（或 waitMs 到时）为止。
+async function raw(port: int, text: string, waitMs: int): string {
+    const c = (await connectTcp("127.0.0.1:" + toStr(port), 0)) catch (e) { return "<connect " + e.message + ">"; };
+    if (len(text) > 0) { (await writeAll(c, bytesFromStr(text), 0)) catch (e) { close(c); return "<write " + e.message + ">"; }; }
+    const deadline = deadlineAfterMs(waitMs) catch 0;
+    let out = "";
+    while (true) {
+        const part = (await read(c, 65536, deadline)) catch (e) { close(c); return out + "<" + e.message + ">"; };
+        if (bytesLen(part) == 0) { break; }
+        out = out + (bytesToStr(part) catch "?");
+    }
+    close(c);
+    return out;
+}
+
+// 回应里的各个状态码，按先后用逗号连起来。
+function codes(out: string): string {
+    let s = "";
+    let first = true;
+    for (part in strSplit(out, "HTTP/1.1 ")) {
+        if (first) { first = false; continue; }
+        if (len(s) > 0) { s = s + ","; }
+        s = s + strSlice(part, 0, 3);
+    }
+    return s;
+}
+
+function endsWith(s: string, tail: string): bool {
+    return len(s) >= len(tail) && strSlice(s, len(s) - len(tail), len(s)) == tail;
+}
+
+async function get(url: string): string {
+    const r = (await fetchAsync(url, fetchDefaults())) catch (e) { return "error: " + e.message; };
+    return toStr(r.status) + " " + (bytesToStr(r.body) catch "?");
+}
+
+test "http_server：路由、HEAD、405、204 与 chunked 请求正文" {
+    const srv = (await httpListen("127.0.0.1:0", httpServerDefaults())) catch (e) { panic(e.message); };
+    const port = httpServerPort(srv);
+    const loop = serveLoop(srv, routes());
+    const base = "http://127.0.0.1:" + toStr(port);
+    assert(((await get(base + "/hello")) catch "") == "200 hello", "GET via fetchAsync");
+    assert(((await get(base + "/users/42")) catch "") == "200 user 42", "path parameter");
+    assert(((await get(base + "/static/a/b%20c.txt")) catch "") == "200 static a/b c.txt", "wildcard with decoded path");
+    assert(((await get(base + "/nope")) catch "") == "404 not found", "no route");
+    const head = (await raw(port, "HEAD /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", 5000)) catch "";
+    assert(codes(head) == "200" && strFind(head, "Content-Length: 5\r\n") > 0 && endsWith(head, "\r\n\r\n"), "HEAD: length but no body");
+    const del = (await raw(port, "DELETE /echo HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", 5000)) catch "";
+    assert(codes(del) == "405" && strFind(del, "Allow: POST, PUT\r\n") > 0, "405 with Allow");
+    const abs = (await raw(port, "POST http://example.test?k=v HTTP/1.1\r\nHost: example.test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", 5000)) catch "";
+    assert(codes(abs) == "404", "absolute-form target without a path is /");
+    const absEcho = (await raw(port, "POST http://example.test/echo?k=v HTTP/1.1\r\nHost: example.test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", 5000))
+    catch "";
+    assert(codes(absEcho) == "200" && endsWith(absEcho, "POST  q=k=v"), "absolute-form target");
+    const empty = (await raw(port, "GET /empty HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", 5000)) catch "";
+    assert(codes(empty) == "204" && strFind(empty, "Content-Length") < 0, "204 has no Content-Length");
+    const post = (await raw(port, "POST /echo?x=1 HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            + "5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n", 5000)) catch "";
+    assert(codes(post) == "200" && endsWith(post, "POST hello world q=x=1") && strFind(post, "Connection: close\r\n") > 0, "chunked request body");
+    assert(strFind(post, "\r\nDate: ") > 0 && strFind(post, " GMT\r\n") > 0, "Date header");
+    (await httpShutdown(srv, 0)) catch (e) { panic(e.message); };
+    assert(((await loop) catch -1) == 10, "accept loop saw every request and ended after shutdown");
+}
+
+test "http_server：keep-alive、连发的请求、HTTP/1.0 与 100-continue" {
+    const srv = (await httpListen("127.0.0.1:0", httpServerDefaults())) catch (e) { panic(e.message); };
+    const port = httpServerPort(srv);
+    const loop = serveLoop(srv, routes());
+    // 两个请求一次发出：服务端按序回应，第二个带 Connection: close 后关闭。
+    const two = (await raw(port, "GET /hello HTTP/1.1\r\nHost: x\r\n\r\nGET /users/7 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", 5000)) catch "";
+    assert(codes(two) == "200,200" && strFind(two, "hello") > 0 && endsWith(two, "user 7"), "pipelined requests answered in order");
+    // HTTP/1.0 不带 keep-alive：回应一个就关闭，第二个不处理。
+    const old = (await raw(port, "GET /hello HTTP/1.0\r\n\r\nGET /hello HTTP/1.0\r\n\r\n", 5000)) catch "";
+    assert(codes(old) == "200" && strFind(old, "Connection: close\r\n") > 0, "HTTP/1.0 closes after one");
+    const cont = (await raw(port, "PUT /echo HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc", 5000)) catch "";
+    assert(codes(cont) == "100,200" && endsWith(cont, "PUT abc q="), "100-continue then the response");
+    (await httpShutdown(srv, 0)) catch (e) { panic(e.message); };
+    assert(((await loop) catch -1) == 4, "requests handed to the caller");
+}
+
+test "http_server：头与正文上限、格式错误" {
+    let o = httpServerDefaults();
+    o.maxHeaderBytes = 256;
+    o.maxBodyBytes = 10;
+    const srv = (await httpListen("127.0.0.1:0", o)) catch (e) { panic(e.message); };
+    const port = httpServerPort(srv);
+    const loop = serveLoop(srv, routes());
+    let big = "";
+    while (len(big) < 300) { big = big + "aaaaaaaaaa"; }
+    const h = (await raw(port, "GET /hello HTTP/1.1\r\nHost: x\r\nX-Big: " + big + "\r\n\r\n", 5000)) catch "";
+    assert(codes(h) == "431" && strFind(h, "Connection: close\r\n") > 0, "header over the limit");
+    const b = (await raw(port, "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\n0123456789", 5000)) catch "";
+    assert(codes(b) == "413", "declared body over the limit");
+    const c = (await raw(port, "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n20\r\n0123456789", 5000)) catch "";
+    assert(codes(c) == "413", "chunk over the limit");
+    const bad = (await raw(port, "BLAH\r\n\r\n", 5000)) catch "";
+    assert(codes(bad) == "400", "malformed request line");
+    const esc = (await raw(port, "GET /a%zz HTTP/1.1\r\nHost: x\r\n\r\n", 5000)) catch "";
+    assert(codes(esc) == "400", "bad percent escape");
+    const ok = (await raw(port, "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\nConnection: close\r\n\r\nabcd", 5000)) catch "";
+    assert(codes(ok) == "200" && endsWith(ok, "POST abcd q="), "within the limits");
+    (await httpShutdown(srv, 0)) catch (e) { panic(e.message); };
+    assert(((await loop) catch -1) == 1, "only the valid request reached the caller");
+}
+
+test "http_server：读请求超时与空闲超时" {
+    let o = httpServerDefaults();
+    o.readHeaderTimeoutMs = 150;
+    o.idleTimeoutMs = 150;
+    const srv = (await httpListen("127.0.0.1:0", o)) catch (e) { panic(e.message); };
+    const port = httpServerPort(srv);
+    const loop = serveLoop(srv, routes());
+    // 只发了一半的请求：回 408 后关闭。
+    const partial = (await raw(port, "GET /hello HTTP/1.1\r\nHost: x\r\n", 5000)) catch "";
+    assert(codes(partial) == "408", "read timeout answers 408");
+    // 一个字节都没发：直接关闭。
+    const silent = (await raw(port, "", 5000)) catch "";
+    assert(silent == "", "silent connection closed without a response");
+    // keep-alive 的一个请求回应后空闲：到时关闭。
+    const idle = (await raw(port, "GET /hello HTTP/1.1\r\nHost: x\r\n\r\n", 5000)) catch "";
+    assert(codes(idle) == "200" && endsWith(idle, "hello"), "idle connection closed after the response");
+    (await httpShutdown(srv, 0)) catch (e) { panic(e.message); };
+    assert(((await loop) catch -1) == 1, "one request reached the caller");
+}
+
+test "http_server：并发请求与优雅关闭" {
+    const srv = (await httpListen("127.0.0.1:0", httpServerDefaults())) catch (e) { panic(e.message); };
+    const port = httpServerPort(srv);
+    const loop = serveLoop(srv, routes());
+    const base = "http://127.0.0.1:" + toStr(port);
+    // 慢的先发，快的后发：快的先完成，说明处理任务互不阻塞。
+    const slow = get(base + "/slow/300");
+    const fast = get(base + "/slow/1");
+    assert(((await fast) catch "") == "200 slow", "fast request");
+    // 慢请求还在处理时关闭：等它回应完再结束。
+    (await sleepMs(50)) catch (e) { panic(e.message); };
+    (await httpShutdown(srv, deadlineAfterMs(5000) catch 0)) catch (e) { panic(e.message); };
+    assert(((await slow) catch "") == "200 slow", "in-flight request finished during shutdown");
+    assert(((await loop) catch -1) == 2, "accept loop ended");
+}
+
+// 回应 32 MiB，客户端不读：套接字缓冲写满后到写超时，httpRespond 得错误并关闭连接。
+async function bigResponse(srv: Ref<HttpServer>): string {
+    const req = (await httpAccept(srv)) catch (e) { return "accept failed"; };
+    (await httpRespond(req, HttpResponse { status: 200, headers: listNew(), body: bytesNew(33554432) })) catch (e) { return "write failed"; };
+    return "written";
+}
+
+async function stalledClient(port: int): string {
+    const c = (await connectTcp("127.0.0.1:" + toStr(port), 0)) catch (e) { return "connect failed"; };
+    (await writeAll(c, bytesFromStr("GET /big HTTP/1.1\r\nHost: x\r\n\r\n"), 0)) catch (e) { close(c); return "write failed"; };
+    (await sleepMs(1500)) catch (e) {};
+    close(c);
+    return "done";
+}
+
+test "http_server：写超时" {
+    let o = httpServerDefaults();
+    o.writeTimeoutMs = 200;
+    const srv = (await httpListen("127.0.0.1:0", o)) catch (e) { panic(e.message); };
+    const port = httpServerPort(srv);
+    const server = bigResponse(srv);
+    const client = stalledClient(port);
+    assert(((await server) catch "") == "write failed", "write timeout ends the response");
+    assert(((await client) catch "") == "done", "client");
+    (await httpShutdown(srv, 0)) catch (e) { panic(e.message); };
+}
+
+// 直接拿一个请求做回应检查：分帧头由服务端生成、状态码范围、只能回应一次。
+async function respondChecks(srv: Ref<HttpServer>): string {
+    const req = (await httpAccept(srv)) catch (e) { return "accept failed"; };
+    let s = "";
+    const framing: List<HttpHeader> = listNew();
+    listPush(framing, HttpHeader { name: "Content-Length", value: bytesFromStr("1") });
+    (await httpRespond(req, HttpResponse { status: 200, headers: framing, body: bytesFromStr("x") })) catch (e) { s = s + "framing "; };
+    (await httpRespond(req, HttpResponse { status: 101, headers: listNew(), body: bytesNew(0) })) catch (e) { s = s + "status "; };
+    const ua = httpHeaderText(req.head, "User-Agent") catch (e) { return "header failed"; };
+    (await httpRespond(req, HttpResponse { status: 200, headers: listNew(), body: bytesFromStr("ua=" + ua.value) })) catch (e) { return s + "first failed"; };
+    (await httpRespond(req, HttpResponse { status: 200, headers: listNew(), body: bytesNew(0) })) catch (e) { s = s + "twice"; };
+    return s;
+}
+
+function routeFails(r: Ref<HttpRouter>, method: string, pattern: string, name: string): bool {
+    httpRoute(r, method, pattern, name) catch (e) { return true; };
+    return false;
+}
+
+test "http_server：回应只能一次、分帧头由服务端生成、路由登记检查、日期格式" {
+    const srv = (await httpListen("127.0.0.1:0", httpServerDefaults())) catch (e) { panic(e.message); };
+    const port = httpServerPort(srv);
+    const checks = respondChecks(srv);
+    const out = (await raw(port, "GET /x HTTP/1.1\r\nHost: x\r\nUser-Agent: probe\r\nConnection: close\r\n\r\n", 5000)) catch "";
+    assert(codes(out) == "200" && endsWith(out, "ua=probe"), "the valid response went out");
+    assert(((await checks) catch "") == "framing status twice", "invalid responses rejected, second response rejected");
+    (await httpShutdown(srv, 0)) catch (e) { panic(e.message); };
+    assert(httpDate(784111777000) == "Sun, 06 Nov 1994 08:49:37 GMT", "IMF-fixdate");
+    assert(httpDate(0) == "Thu, 01 Jan 1970 00:00:00 GMT", "epoch");
+    const r = httpRouter();
+    assert(routeFails(r, "GET", "nope", "x"), "pattern must start with /");
+    assert(routeFails(r, "GET", "/a/*/b", "x"), "wildcard only at the end");
+    assert(routeFails(r, "G T", "/a", "x"), "method must be a token");
+    assert(routeFails(r, "GET", "/a", ""), "name required");
+    assert(!routeFails(r, "*", "/a/{id}", "any"), "any method");
+}

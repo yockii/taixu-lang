@@ -1,0 +1,1028 @@
+// NRT 的 I/O 等待（异步套接字实施 S3：Linux）。
+// __rtIoWait(h, interest, deadline): Future<int>——就绪式：h 为系统句柄（Linux 的文件描述符），interest 为 1 读、2 写（可或），
+// deadline 为单调钟绝对纳秒（0 不设）。每次调用建一个新的 Future（同 sleepMs 的 Future：没有属主任务，运行时自持引用），挂到本线程
+// 轮询器的这一句柄的等待链（句柄表与等待节点见“共用”一节）；就绪、截止或出错时以结果码终结：0 就绪（可能虚假唤醒，调用方一律重试）、1 截止时间到、2 句柄已关闭、3 句柄无效、
+// 4 平台不支持或轮询器建不起来。
+//
+// 轮询器每线程一个，第一次等待时建：epoll（EPOLL_CLOEXEC）＋ eventfd（跨线程唤醒，先登记进 epoll）＋ 一块事件缓冲；状态在线程块里。
+// 同一句柄的全部等待共用一份 epoll 登记（水平触发），兴趣为表里该句柄各等待兴趣之并；就绪时该兴趣的等待者按登记序终结，之后按剩下的
+// 兴趣改登记（没有了就撤掉）。截止时间进定时器堆（条目带等待节点），先到期的一方终结、另一方撤掉。
+//
+// 不用 I/O 的程序产物不变：调度泵只经线程块里的 __tx_io_hook 间接调用本模块的分派例程，钩子由 __rtIoWait 第一次调用时填上；
+// 程序不用 __rtIoWait 时本模块不被链入（按需链入）。分派例程 __tx_io_dispatch(mode, x)：
+//   0 轮询，x 为超时纳秒（-1 无限、0 不等）；1 截止，x 为截止条目出堆的等待节点，以码 1 终结、返回 1；
+//   2 是否有活的等待（有观察者的 Future）→ 1／0；3 拆除（取消完剩余任务之后）：放掉全部等待、关轮询器；
+//   4 句柄 x 即将关闭或交出（SysHandle，nrt_sysh.tx）：它的全部等待以码 2 终结（按登记序）并撤掉登记。
+// 虚拟句柄（通道设计稿第十节）：句柄带 VBIT（2^62）的是通道的异步等待（nrt_chan.tx 的 __rtChanWait，值为“通道块地址｜VBIT”），
+// 登记、截止、终结、活的判定与拆除同上；兴趣变化不经系统轮询器，改经进程级钩子 __tx_chan_io_hook（__tx_chan_io(模式, 句柄, 旧, 新)：
+// 0 兴趣变化、2 扫描本线程的通道等待）。跨线程唤醒到达（eventfd 可读、EVFILT_USER、空完成包）时，处理完这一批事件再经钩子扫描。
+// 登记虚拟句柄的等待前，先以码 0 终结同一句柄上已没有观察者的旧等待（外层 timeout 取消后留下的孤儿），不让它们积累。
+// macOS（S5）用 kqueue：同一句柄的读、写各是一条过滤器（EVFILT_READ／EVFILT_WRITE，水平触发），按兴趣并的变化逐条 EV_ADD／EV_DELETE；
+// 等待表、终结、截止、拆除与 Linux 共用。跨线程唤醒（EVFILT_USER）与 Linux 的 eventfd 一样留到有使用方时再加——macOS 上暂不登记。
+// Windows（S6）用 IOCP＋AFD 轮询（同 wepoll、mio 的取法，W1）：每线程一个完成端口与一个 \Device\Afd 句柄；每个套接字
+// 一条记录（轮询器所有），向 AFD 提交一次 IOCTL_AFD_POLL，完成包到了即一次性的就绪通知，处理完按剩下的兴趣重新提交。兴趣变化时
+// 取消在途的那一次（完成包随后带 STATUS_CANCELLED 到达，再按当时的兴趣重提）。记录只在完成包到达之后才释放（内核会写它的
+// IO_STATUS_BLOCK）；拆除时仍在途的记录取消后不释放（进程或线程随后结束，代价是每个至多百余字节）。
+// ntdll 的三个函数与 ws2_32 的 WSAIoctl 不静态导入（内核对象也会被整块链进 C 写的检测驱动，那里不带这两个库）：建轮询器时经
+// GetModuleHandleA／GetProcAddress 取一次，存在完成项缓冲之后。
+import { StructuredBuffer } from "./assemble";
+import { RtFn, RtOp, L, I, A, G } from "./rtfn_base";
+import { rtBegin, rtSet, rtSetGlobal, rtOp, rtShift, rtDivMod, rtLoad, rtAddrOf, rtStore, rtLabel, rtJump, rtIf, rtCall0, rtCall1, rtCall2, rtCall3, rtCall4, rtCallList, rtSyscall, rtRet, rtRetVoid } from "./rtfn";
+import { ARITY, check, trapText, trapAt, arity, argTag, nrtTarget } from "./nrt_base";
+import { tLinux, tMacos, tIsa, ISA_X86_64 } from "./target";
+import { asBufferSection, asBufferLabel, asBufferByte, asBufferAlign } from "./assemble";
+import { uxSys, uxMac } from "./unix_sys";
+
+const FUT_STATE: int = 28;
+const FUT_OBS_LEN: int = 40;
+const NO_OWNER: int = 4294967295;
+const TAG_INT: int = 1;
+const TAG_FUTURE: int = 16;
+const EVENTS: int = 64;
+// epoll：EPOLLIN 1、EPOLLOUT 4、EPOLLERR 8、EPOLLHUP 16、EPOLLRDHUP 0x2000；ctl ADD 1、DEL 2、MOD 3。
+const EP_IN: int = 8193;
+const EP_OUT: int = 4;
+const READY_READ: int = 8217;
+const READY_WRITE: int = 28;
+
+// kqueue（macOS）：struct kevent 32 字节 {ident@0, filter i16@8, flags u16@10, fflags u32@12, data@16, udata@24}；事件缓冲之后是一条
+// 变更（32 字节）与一个 timespec（16 字节）。EVFILT_READ −1、EVFILT_WRITE −2；EV_ADD 1、EV_DELETE 2、EV_ERROR 0x4000。
+const KEV_BYTES: int = 32;
+const KQ_BUF_BYTES: int = 2112; // EVENTS×32＋32＋32
+const KQ_CHANGE: int = 2048;
+const EVFILT_READ16: int = 65535;
+const EVFILT_WRITE16: int = 65534;
+const EV_ADD: int = 1;
+const EV_DELETE: int = 2;
+const EV_ERROR: int = 16384;
+// 跨线程唤醒（macOS）：一条 EVFILT_USER（−10）过滤器，建轮询器时 EV_ADD｜EV_CLEAR 登记（nrt_chan.tx 的唤醒以 NOTE_TRIGGER 触发）。
+const EVFILT_USER16: int = 65526;
+export const WAKE_IDENT: int = 7;
+// 虚拟句柄的标志位（2^62）。
+export const VBIT: int = 4611686018427387904;
+
+function evSize(): int { if (tIsa(nrtTarget()) == ISA_X86_64) { return 12; } return 16; }
+function evData(): int { if (tIsa(nrtTarget()) == ISA_X86_64) { return 4; } return 8; }
+
+function sys(f: Ref<RtFn>, result: string, nr: int, args: List<Ref<RtOp>>): void { rtSyscall(f, result, nr, args); }
+
+function ops(xs: List<Ref<RtOp>>): List<Ref<RtOp>> { return xs; }
+function ops4(a: Ref<RtOp>, b2: Ref<RtOp>, c: Ref<RtOp>, d: Ref<RtOp>): List<Ref<RtOp>> {
+    const xs: List<Ref<RtOp>> = listNew(); listPush(xs, a); listPush(xs, b2); listPush(xs, c); listPush(xs, d); return xs;
+}
+
+export const NRT_IO_EXPORTS: string = "__tx_io_dispatch";
+
+export function emitNrtIo(b: Ref<StructuredBuffer>): void {
+    const linux = tLinux(nrtTarget());
+    const mac = tMacos(nrtTarget());
+    const unix = linux || mac;
+    // __rtIoWait(h, interest, deadline) → Future<int>
+    let f = rtBegin(b, "__tx_bi_rt_io_wait", "win fn pc a nargs", "s t h want dl fut c", 5, "bootstrap/selfhost/nrt_io.tx");
+    arity(b, f, 3);
+    argTag(f, 0, "s", "t", TAG_INT, "type"); rtLoad(f, "h", L("s"), 8, 8);
+    argTag(f, 1, "s", "t", TAG_INT, "type"); rtLoad(f, "want", L("s"), 8, 8);
+    argTag(f, 2, "s", "t", TAG_INT, "type"); rtLoad(f, "dl", L("s"), 8, 8);
+    rtCall2(f, "fut", "__tx_task_new_future", I(NO_OWNER), I(0));
+    rtCall4(f, "c", "__tx_io_register", L("h"), L("want"), L("fut"), L("dl"));
+    rtIf(f, L("c"), "ge", I(0), "now");
+    rtSetGlobal(f, "__tx_io_hook", A("__tx_io_dispatch"));
+    rtJump(f, "set");
+    rtLabel(f, "now");
+    rtCall4(f, "", "__tx_task_resolve", L("fut"), I(1), I(TAG_INT), L("c"));
+    rtLabel(f, "set");
+    rtCall4(f, "", "__tx_nrt_set_new", L("win"), L("a"), I(TAG_FUTURE), L("fut")); rtRetVoid(f);
+    rtLabel(f, "arity"); trapText(b, f, 4010, ARITY);
+    trapAt(b, f, "type", 4010, "__rtIoWait 的实参须为 int");
+    rtRetVoid(f); check(f);
+    if (mac) { emitKqueue(b); } else if (linux) { emitEpoll(b); } else { emitIocp(b); }
+    emitCommon(b, !unix);
+}
+
+// macOS：kqueue 轮询器、按过滤器登记、取事件。
+function emitKqueue(b: Ref<StructuredBuffer>): void {
+    const t = nrtTarget();
+    // __tx_io_poller() → 1 已就绪，0 建不起来。
+    let f = rtBegin(b, "__tx_io_poller", "", "kq buf e", 6, "bootstrap/selfhost/nrt_io.tx");
+    rtSet(f, "kq", G("__tx_io_ep"));
+    rtIf(f, L("kq"), "ne", I(0), "ok");
+    const none: List<Ref<RtOp>> = listNew();
+    uxMac(f, "kq", "kqueue", none);
+    rtIf(f, L("kq"), "lt", I(0), "fail");
+    // FD_CLOEXEC（F_SETFD 2）：子进程不继承轮询器。
+    uxSys(f, t, "", 72, ops([L("kq"), I(2), I(1)]));
+    rtCall2(f, "buf", "__tx_native_mem_alloc", I(KQ_BUF_BYTES), I(8));
+    rtOp(f, "e", L("kq"), "add", I(1)); rtSetGlobal(f, "__tx_io_ep", L("e"));
+    rtSetGlobal(f, "__tx_io_buf", L("buf"));
+    rtCall3(f, "", "__tx_io_kev", I(WAKE_IDENT), I(EVFILT_USER16), I(33));
+    rtLabel(f, "ok"); rtRet(f, I(1));
+    rtLabel(f, "fail"); rtRet(f, I(0)); check(f);
+
+    // __tx_io_kev(h, filter16, flags) → kevent 的结果（0 成功，负的 −errno）：提交一条变更。
+    f = rtBegin(b, "__tx_io_kev", "h filt fl", "kq e x r", 6, "bootstrap/selfhost/nrt_io.tx");
+    rtSet(f, "kq", G("__tx_io_ep")); rtOp(f, "kq", L("kq"), "sub", I(1));
+    rtSet(f, "e", G("__tx_io_buf")); rtOp(f, "e", L("e"), "add", I(KQ_CHANGE));
+    rtStore(f, L("e"), 0, L("h"), 8);
+    rtShift(f, "x", L("fl"), "shl", 16); rtOp(f, "x", L("x"), "or", L("filt"));
+    rtStore(f, L("e"), 8, L("x"), 4);
+    rtStore(f, L("e"), 12, I(0), 4);
+    rtStore(f, L("e"), 16, I(0), 8);
+    rtStore(f, L("e"), 24, I(0), 8);
+    uxMac(f, "r", "kevent", ops([L("kq"), L("e"), I(1), I(0), I(0), I(0)]));
+    rtRet(f, L("r")); check(f);
+
+    // __tx_io_ctl(h, old, new) → 0 成功或负的错误码：读、写两条过滤器各按兴趣位的变化加或删。删除失败（关闭时内核已自动撤掉）
+    // 不算错；加写失败时撤掉本次刚加的读，不留下没有等待者的登记（水平触发会让轮询空转）。
+    f = rtBegin(b, "__tx_io_ctl", "h old neu", "x y r added", 6, "bootstrap/selfhost/nrt_io.tx");
+    rtSet(f, "added", I(0));
+    rtOp(f, "x", L("old"), "and", I(1)); rtOp(f, "y", L("neu"), "and", I(1));
+    rtIf(f, L("x"), "eq", L("y"), "w");
+    rtIf(f, L("y"), "eq", I(0), "rdel");
+    rtCall3(f, "r", "__tx_io_kev", L("h"), I(EVFILT_READ16), I(EV_ADD));
+    rtIf(f, L("r"), "lt", I(0), "ret");
+    rtSet(f, "added", I(1));
+    rtJump(f, "w");
+    rtLabel(f, "rdel");
+    rtCall3(f, "", "__tx_io_kev", L("h"), I(EVFILT_READ16), I(EV_DELETE));
+    rtLabel(f, "w");
+    rtOp(f, "x", L("old"), "and", I(2)); rtOp(f, "y", L("neu"), "and", I(2));
+    rtIf(f, L("x"), "eq", L("y"), "ok");
+    rtIf(f, L("y"), "eq", I(0), "wdel");
+    rtCall3(f, "r", "__tx_io_kev", L("h"), I(EVFILT_WRITE16), I(EV_ADD));
+    rtIf(f, L("r"), "ge", I(0), "ok");
+    rtIf(f, L("added"), "eq", I(0), "ret");
+    rtCall3(f, "", "__tx_io_kev", L("h"), I(EVFILT_READ16), I(EV_DELETE));
+    rtJump(f, "ret");
+    rtLabel(f, "wdel");
+    rtCall3(f, "", "__tx_io_kev", L("h"), I(EVFILT_WRITE16), I(EV_DELETE));
+    rtLabel(f, "ok"); rtRet(f, I(0));
+    rtLabel(f, "ret"); rtRet(f, L("r")); check(f);
+
+    // __tx_io_poll(timeout)：timeout 纳秒（-1 无限，0 不等）；处理一批事件（读过滤器就绪为可读，写过滤器为可写，EV_ERROR 两者都算）。
+    // sec、nsec 两个局部按声明顺序相邻，取 sec 的地址即 timespec。
+    f = rtBegin(b, "__tx_io_poll", "timeout", "sec nsec tp kq buf n i e x filt fd ready woke", 6, "bootstrap/selfhost/nrt_io.tx");
+    rtSet(f, "tp", I(0)); rtSet(f, "woke", I(0));
+    rtIf(f, L("timeout"), "lt", I(0), "wait");
+    rtDivMod(f, "sec", "nsec", L("timeout"), I(1000000000));
+    rtAddrOf(f, "tp", "sec");
+    rtLabel(f, "wait");
+    rtSet(f, "kq", G("__tx_io_ep")); rtOp(f, "kq", L("kq"), "sub", I(1));
+    rtSet(f, "buf", G("__tx_io_buf"));
+    uxMac(f, "n", "kevent", ops([L("kq"), I(0), I(0), L("buf"), I(EVENTS), L("tp")]));
+    rtIf(f, L("n"), "le", I(0), "done");
+    rtSet(f, "i", I(0));
+    rtLabel(f, "loop");
+    rtIf(f, L("i"), "ge", L("n"), "done");
+    rtOp(f, "e", L("i"), "imul", I(KEV_BYTES)); rtOp(f, "e", L("e"), "add", G("__tx_io_buf"));
+    rtLoad(f, "fd", L("e"), 0, 8); rtLoad(f, "x", L("e"), 8, 4);
+    rtOp(f, "filt", L("x"), "and", I(65535));
+    rtIf(f, L("filt"), "ne", I(EVFILT_USER16), "io");
+    rtSet(f, "woke", I(1)); rtJump(f, "next");
+    rtLabel(f, "io");
+    rtSet(f, "ready", I(0));
+    rtIf(f, L("filt"), "ne", I(EVFILT_READ16), "wr"); rtSet(f, "ready", I(1));
+    rtLabel(f, "wr");
+    rtIf(f, L("filt"), "ne", I(EVFILT_WRITE16), "err"); rtSet(f, "ready", I(2));
+    rtLabel(f, "err");
+    rtShift(f, "x", L("x"), "shr", 16); rtOp(f, "x", L("x"), "and", I(EV_ERROR));
+    rtIf(f, L("x"), "eq", I(0), "wake"); rtSet(f, "ready", I(3));
+    rtLabel(f, "wake");
+    rtIf(f, L("ready"), "eq", I(0), "next");
+    rtCall2(f, "", "__tx_io_wake", L("fd"), L("ready"));
+    rtLabel(f, "next"); rtOp(f, "i", L("i"), "add", I(1)); rtJump(f, "loop");
+    rtLabel(f, "done");
+    rtIf(f, L("woke"), "eq", I(0), "out");
+    rtCall0(f, "", "__tx_io_vscan");
+    rtLabel(f, "out"); rtRetVoid(f); check(f);
+}
+
+// Linux：epoll 轮询器、登记、取事件。
+function emitEpoll(b: Ref<StructuredBuffer>): void {
+    // __tx_io_poller() → 1 已就绪，0 建不起来（epoll／eventfd 失败）。
+    let f = rtBegin(b, "__tx_io_poller", "", "ep ev buf r e", 6, "bootstrap/selfhost/nrt_io.tx");
+    rtSet(f, "ep", G("__tx_io_ep"));
+    rtIf(f, L("ep"), "ne", I(0), "ok");
+    sys(f, "ep", 291, ops([I(524288)]));
+    rtIf(f, L("ep"), "lt", I(0), "fail");
+    sys(f, "ev", 290, ops([I(0), I(526336)]));
+    rtIf(f, L("ev"), "lt", I(0), "closeep");
+    rtCall2(f, "buf", "__tx_native_mem_alloc", I(EVENTS * 16), I(8));
+    rtStore(f, L("buf"), 0, I(1), 4); rtStore(f, L("buf"), evData(), L("ev"), 8);
+    sys(f, "r", 233, ops([L("ep"), I(1), L("ev"), L("buf")]));
+    rtOp(f, "e", L("ep"), "add", I(1)); rtSetGlobal(f, "__tx_io_ep", L("e"));
+    rtOp(f, "e", L("ev"), "add", I(1)); rtSetGlobal(f, "__tx_io_ev", L("e"));
+    rtSetGlobal(f, "__tx_io_buf", L("buf"));
+    rtLabel(f, "ok"); rtRet(f, I(1));
+    rtLabel(f, "closeep"); sys(f, "", 3, ops([L("ep")]));
+    rtLabel(f, "fail"); rtRet(f, I(0)); check(f);
+    emitEpollCtl(b);
+    emitEpollPoll(b);
+}
+
+// 三个平台共用：句柄表、等待节点、登记、终结、唤醒、活的判定、截止、拆除与分派。
+// 句柄表 __tx_io_slots {ptr, count, cap}：开放寻址（线性探测、删除时后移），容量为 2 的幂、装填过半即翻倍，每格放句柄记录的地址
+// （0 为空）。句柄记录（SLOT_BYTES）：句柄@0、各等待兴趣之并@8、等待链头@16、链尾@24（按登记序）、Windows 的 AFD 记录@32。
+// 等待节点（NODE_BYTES）：在定时器堆里的下标@0（截止条目移动时由 nrt_async.tx 写回）、句柄@8、兴趣@16、Future@24、截止@32、
+// 句柄记录@40、句柄链的后继@48与前驱@56、全局链（__tx_io_waits {头, 尾}，登记序）的后继@64与前驱@72。
+// 每个事件只碰它那个句柄的记录与等待链；全局链只在活的判定（遇到第一个有观察者的即停）与拆除时走。
+const SLOT_BYTES: int = 40;
+const NODE_BYTES: int = 80;
+const HASH_MUL: int = -7046029254386353131; // 0x9E3779B97F4A7C15（Fibonacci 散列）
+
+function emitCommon(b: Ref<StructuredBuffer>, win: bool): void {
+    const t = nrtTarget();
+    // __tx_io_hidx(h, m) → 句柄 h 在容量掩码 m 下的起始格。
+    let f = rtBegin(b, "__tx_io_hidx", "h m", "x", 0, "bootstrap/selfhost/nrt_io.tx");
+    rtOp(f, "x", L("h"), "imul", I(HASH_MUL)); rtShift(f, "x", L("x"), "shr", 32); rtOp(f, "x", L("x"), "and", L("m"));
+    rtRet(f, L("x")); check(f);
+
+    // __tx_io_slot(h) → 句柄 h 的记录（没有为 0）。
+    f = rtBegin(b, "__tx_io_slot", "h", "p m tab i e s x", 2, "bootstrap/selfhost/nrt_io.tx");
+    rtSet(f, "p", A("__tx_io_slots")); rtLoad(f, "m", L("p"), 16, 8);
+    rtIf(f, L("m"), "eq", I(0), "none");
+    rtOp(f, "m", L("m"), "sub", I(1)); rtLoad(f, "tab", L("p"), 0, 8);
+    rtCall2(f, "i", "__tx_io_hidx", L("h"), L("m"));
+    rtLabel(f, "probe");
+    rtShift(f, "e", L("i"), "shl", 3); rtOp(f, "e", L("e"), "add", L("tab")); rtLoad(f, "s", L("e"), 0, 8);
+    rtIf(f, L("s"), "eq", I(0), "none");
+    rtLoad(f, "x", L("s"), 0, 8);
+    rtIf(f, L("x"), "eq", L("h"), "hit");
+    rtOp(f, "i", L("i"), "add", I(1)); rtOp(f, "i", L("i"), "and", L("m")); rtJump(f, "probe");
+    rtLabel(f, "hit"); rtRet(f, L("s"));
+    rtLabel(f, "none"); rtRet(f, I(0)); check(f);
+
+    // __tx_io_slot_put(s)：把记录 s 放进表里第一个空格（调用方保证不在表里、有空位）。
+    f = rtBegin(b, "__tx_io_slot_put", "s", "p m tab i e x", 2, "bootstrap/selfhost/nrt_io.tx");
+    rtSet(f, "p", A("__tx_io_slots")); rtLoad(f, "m", L("p"), 16, 8); rtOp(f, "m", L("m"), "sub", I(1)); rtLoad(f, "tab", L("p"), 0, 8);
+    rtLoad(f, "x", L("s"), 0, 8);
+    rtCall2(f, "i", "__tx_io_hidx", L("x"), L("m"));
+    rtLabel(f, "probe");
+    rtShift(f, "e", L("i"), "shl", 3); rtOp(f, "e", L("e"), "add", L("tab")); rtLoad(f, "x", L("e"), 0, 8);
+    rtIf(f, L("x"), "eq", I(0), "put");
+    rtOp(f, "i", L("i"), "add", I(1)); rtOp(f, "i", L("i"), "and", L("m")); rtJump(f, "probe");
+    rtLabel(f, "put"); rtStore(f, L("e"), 0, L("s"), 8);
+    rtRetVoid(f); check(f);
+
+    // __tx_io_slot_new(h) → 新记录（进表）：装填将过半时容量翻倍（起始 64）、旧表的记录逐个重放。
+    f = rtBegin(b, "__tx_io_slot_new", "h", "p n cap old ocap tab i e s x", 2, "bootstrap/selfhost/nrt_io.tx");
+    rtSet(f, "p", A("__tx_io_slots")); rtLoad(f, "n", L("p"), 8, 8); rtLoad(f, "cap", L("p"), 16, 8);
+    rtOp(f, "x", L("n"), "add", I(1)); rtShift(f, "x", L("x"), "shl", 1);
+    rtIf(f, L("x"), "le", L("cap"), "alloc");
+    rtLoad(f, "old", L("p"), 0, 8); rtSet(f, "ocap", L("cap"));
+    rtShift(f, "cap", L("cap"), "shl", 1);
+    rtIf(f, L("cap"), "ge", I(64), "grow"); rtSet(f, "cap", I(64));
+    rtLabel(f, "grow");
+    rtShift(f, "x", L("cap"), "shl", 3);
+    rtCall2(f, "tab", "__tx_native_mem_alloc", L("x"), I(8));
+    rtSet(f, "i", I(0));
+    rtLabel(f, "zero");
+    rtIf(f, L("i"), "ge", L("x"), "zeroed");
+    rtOp(f, "e", L("tab"), "add", L("i")); rtStore(f, L("e"), 0, I(0), 8);
+    rtOp(f, "i", L("i"), "add", I(8)); rtJump(f, "zero");
+    rtLabel(f, "zeroed");
+    rtSet(f, "p", A("__tx_io_slots")); rtStore(f, L("p"), 0, L("tab"), 8); rtStore(f, L("p"), 16, L("cap"), 8);
+    rtIf(f, L("old"), "eq", I(0), "alloc");
+    rtSet(f, "i", I(0));
+    rtLabel(f, "move");
+    rtIf(f, L("i"), "ge", L("ocap"), "moved");
+    rtShift(f, "e", L("i"), "shl", 3); rtOp(f, "e", L("e"), "add", L("old")); rtLoad(f, "s", L("e"), 0, 8);
+    rtIf(f, L("s"), "eq", I(0), "next");
+    rtCall1(f, "", "__tx_io_slot_put", L("s"));
+    rtLabel(f, "next"); rtOp(f, "i", L("i"), "add", I(1)); rtJump(f, "move");
+    rtLabel(f, "moved");
+    rtCall1(f, "", "__tx_native_mem_free", L("old"));
+    rtLabel(f, "alloc");
+    rtCall2(f, "s", "__tx_native_mem_alloc", I(SLOT_BYTES), I(8));
+    let at = 0;
+    while (at < SLOT_BYTES) { rtStore(f, L("s"), at, I(0), 8); at = at + 8; }
+    rtStore(f, L("s"), 0, L("h"), 8);
+    rtCall1(f, "", "__tx_io_slot_put", L("s"));
+    rtSet(f, "p", A("__tx_io_slots")); rtLoad(f, "n", L("p"), 8, 8); rtOp(f, "n", L("n"), "add", I(1)); rtStore(f, L("p"), 8, L("n"), 8);
+    rtRet(f, L("s")); check(f);
+
+    // __tx_io_tidy(s)：记录 s 已没有等待、也没有 AFD 记录时摘出表并释放（删除后把后面同一探测串里的记录前移，表里不留墓碑）。
+    f = rtBegin(b, "__tx_io_tidy", "s", "p m tab i j k e x y", 2, "bootstrap/selfhost/nrt_io.tx");
+    rtLoad(f, "x", L("s"), 16, 8); rtIf(f, L("x"), "ne", I(0), "keep");
+    rtLoad(f, "x", L("s"), 32, 8); rtIf(f, L("x"), "ne", I(0), "keep");
+    rtSet(f, "p", A("__tx_io_slots")); rtLoad(f, "m", L("p"), 16, 8); rtOp(f, "m", L("m"), "sub", I(1)); rtLoad(f, "tab", L("p"), 0, 8);
+    rtLoad(f, "x", L("s"), 0, 8);
+    rtCall2(f, "i", "__tx_io_hidx", L("x"), L("m"));
+    rtLabel(f, "find");
+    rtShift(f, "e", L("i"), "shl", 3); rtOp(f, "e", L("e"), "add", L("tab")); rtLoad(f, "x", L("e"), 0, 8);
+    rtIf(f, L("x"), "eq", L("s"), "found");
+    rtOp(f, "i", L("i"), "add", I(1)); rtOp(f, "i", L("i"), "and", L("m")); rtJump(f, "find");
+    rtLabel(f, "found");
+    rtSet(f, "j", L("i"));
+    rtLabel(f, "shift");
+    rtOp(f, "j", L("j"), "add", I(1)); rtOp(f, "j", L("j"), "and", L("m"));
+    rtShift(f, "e", L("j"), "shl", 3); rtOp(f, "e", L("e"), "add", L("tab")); rtLoad(f, "y", L("e"), 0, 8);
+    rtIf(f, L("y"), "eq", I(0), "clear");
+    rtLoad(f, "x", L("y"), 0, 8);
+    rtCall2(f, "k", "__tx_io_hidx", L("x"), L("m"));
+    // y 的起始格 k 在 (i, j] 之内（按环）则 y 留在原处，否则移到空出的 i。
+    rtIf(f, L("i"), "gt", L("j"), "wrap");
+    rtIf(f, L("k"), "le", L("i"), "move");
+    rtIf(f, L("k"), "gt", L("j"), "move");
+    rtJump(f, "shift");
+    rtLabel(f, "wrap");
+    rtIf(f, L("k"), "gt", L("i"), "shift");
+    rtIf(f, L("k"), "le", L("j"), "shift");
+    rtLabel(f, "move");
+    rtShift(f, "x", L("i"), "shl", 3); rtOp(f, "x", L("x"), "add", L("tab")); rtStore(f, L("x"), 0, L("y"), 8);
+    rtSet(f, "i", L("j")); rtJump(f, "shift");
+    rtLabel(f, "clear");
+    rtShift(f, "x", L("i"), "shl", 3); rtOp(f, "x", L("x"), "add", L("tab")); rtStore(f, L("x"), 0, I(0), 8);
+    rtLoad(f, "x", L("p"), 8, 8); rtOp(f, "x", L("x"), "sub", I(1)); rtStore(f, L("p"), 8, L("x"), 8);
+    rtCall1(f, "", "__tx_native_mem_free", L("s"));
+    rtLabel(f, "keep"); rtRetVoid(f); check(f);
+
+    // __tx_io_remask(s) → 记录 s 的等待链上各兴趣之并（同时记进记录）。
+    f = rtBegin(b, "__tx_io_remask", "s", "nd m x", 0, "bootstrap/selfhost/nrt_io.tx");
+    rtSet(f, "m", I(0)); rtLoad(f, "nd", L("s"), 16, 8);
+    rtLabel(f, "loop");
+    rtIf(f, L("nd"), "eq", I(0), "done");
+    rtLoad(f, "x", L("nd"), 16, 8); rtOp(f, "m", L("m"), "or", L("x"));
+    rtLoad(f, "nd", L("nd"), 48, 8); rtJump(f, "loop");
+    rtLabel(f, "done"); rtStore(f, L("s"), 8, L("m"), 8); rtRet(f, L("m")); check(f);
+
+    // __tx_io_mask(h) → 句柄 h 各等待兴趣之并（没有记录为 0）。
+    f = rtBegin(b, "__tx_io_mask", "h", "s", 1, "bootstrap/selfhost/nrt_io.tx");
+    rtCall1(f, "s", "__tx_io_slot", L("h"));
+    rtIf(f, L("s"), "eq", I(0), "none");
+    rtLoad(f, "s", L("s"), 8, 8); rtRet(f, L("s"));
+    rtLabel(f, "none"); rtRet(f, I(0)); check(f);
+
+    // __tx_io_ctlv(h, old, new)：虚拟句柄经 __tx_chan_io_hook 改通道的异步等待名单，其余照常改系统轮询器的登记。
+    f = rtBegin(b, "__tx_io_ctlv", "h old neu", "x p r", 4, "bootstrap/selfhost/nrt_io.tx");
+    rtOp(f, "x", L("h"), "and", I(VBIT));
+    rtIf(f, L("x"), "eq", I(0), "real");
+    rtSet(f, "p", A("__tx_chan_io_hook")); rtLoad(f, "p", L("p"), 0, 8);
+    rtIf(f, L("p"), "eq", I(0), "bad");
+    rtCallList(f, "r", "*p", ops4(I(0), L("h"), L("old"), L("neu")));
+    rtRet(f, L("r"));
+    rtLabel(f, "bad"); rtRet(f, I(-9));
+    rtLabel(f, "real");
+    rtCall3(f, "r", "__tx_io_ctl", L("h"), L("old"), L("neu"));
+    rtRet(f, L("r")); check(f);
+
+    // __tx_io_vscan()：跨线程唤醒到达后扫描本线程的通道等待（经钩子，模式 2）。
+    f = rtBegin(b, "__tx_io_vscan", "", "p", 4, "bootstrap/selfhost/nrt_io.tx");
+    rtSet(f, "p", A("__tx_chan_io_hook")); rtLoad(f, "p", L("p"), 0, 8);
+    rtIf(f, L("p"), "eq", I(0), "out");
+    rtCallList(f, "", "*p", ops4(I(2), I(0), I(0), I(0)));
+    rtLabel(f, "out"); rtRetVoid(f); check(f);
+
+    // __tx_io_register(h, want, fut, dl) → −1 已登记（等待节点持一份引用、截止进定时器堆）；≥0 为立即终结的结果码。
+    f = rtBegin(b, "__tx_io_register", "h want fut dl", "ok s old neu nd x g r nx en", 4, "bootstrap/selfhost/nrt_io.tx");
+    rtOp(f, "want", L("want"), "and", I(3));
+    rtIf(f, L("want"), "eq", I(0), "invalid");
+    rtIf(f, L("h"), "lt", I(0), "invalid");
+    rtCall0(f, "ok", "__tx_io_poller");
+    rtIf(f, L("ok"), "eq", I(0), "unsupported");
+    // 虚拟句柄：先以码 0 终结同一句柄上没有观察者、也不是同步入口在等的旧等待（终结最后一个会释放记录，所以先取后继，最后重查记录）。
+    rtOp(f, "x", L("h"), "and", I(VBIT));
+    rtIf(f, L("x"), "eq", I(0), "lookup");
+    rtSet(f, "en", G("__tx_io_entry"));
+    rtIf(f, L("en"), "eq", I(-1), "lookup");
+    rtCall1(f, "s", "__tx_io_slot", L("h"));
+    rtIf(f, L("s"), "eq", I(0), "lookup");
+    rtLoad(f, "nd", L("s"), 16, 8);
+    rtLabel(f, "reap");
+    rtIf(f, L("nd"), "eq", I(0), "lookup");
+    rtLoad(f, "nx", L("nd"), 48, 8);
+    rtLoad(f, "g", L("nd"), 24, 8);
+    rtIf(f, L("g"), "eq", L("en"), "keep");
+    rtCall1(f, "x", "__tx_native_object_address_v1", L("g"));
+    rtLoad(f, "x", L("x"), FUT_OBS_LEN, 8);
+    rtIf(f, L("x"), "ne", I(0), "keep");
+    rtCall3(f, "", "__tx_io_finish", L("nd"), I(0), I(0));
+    rtLabel(f, "keep");
+    rtSet(f, "nd", L("nx")); rtJump(f, "reap");
+    rtLabel(f, "lookup");
+    rtCall1(f, "s", "__tx_io_slot", L("h"));
+    rtIf(f, L("s"), "ne", I(0), "have");
+    rtCall1(f, "s", "__tx_io_slot_new", L("h"));
+    rtLabel(f, "have");
+    rtLoad(f, "old", L("s"), 8, 8);
+    rtOp(f, "neu", L("old"), "or", L("want"));
+    rtCall3(f, "r", "__tx_io_ctlv", L("h"), L("old"), L("neu"));
+    rtIf(f, L("r"), "eq", I(0), "add");
+    rtCall1(f, "", "__tx_io_tidy", L("s"));
+    // 普通文件不支持 epoll（EPERM）：总是就绪；其余（EBADF 等）为句柄无效。
+    rtIf(f, L("r"), "eq", I(-1), "ready");
+    rtJump(f, "invalid");
+    rtLabel(f, "add");
+    rtCall2(f, "nd", "__tx_native_mem_alloc", I(NODE_BYTES), I(8));
+    rtStore(f, L("nd"), 0, I(-1), 8); rtStore(f, L("nd"), 8, L("h"), 8); rtStore(f, L("nd"), 16, L("want"), 8);
+    rtStore(f, L("nd"), 24, L("fut"), 8); rtStore(f, L("nd"), 32, L("dl"), 8); rtStore(f, L("nd"), 40, L("s"), 8);
+    // 接到句柄链尾。
+    rtLoad(f, "x", L("s"), 24, 8);
+    rtStore(f, L("nd"), 48, I(0), 8); rtStore(f, L("nd"), 56, L("x"), 8);
+    rtIf(f, L("x"), "eq", I(0), "first");
+    rtStore(f, L("x"), 48, L("nd"), 8); rtJump(f, "tail");
+    rtLabel(f, "first"); rtStore(f, L("s"), 16, L("nd"), 8);
+    rtLabel(f, "tail"); rtStore(f, L("s"), 24, L("nd"), 8);
+    rtStore(f, L("s"), 8, L("neu"), 8);
+    // 接到全局链尾。
+    rtSet(f, "g", A("__tx_io_waits")); rtLoad(f, "x", L("g"), 8, 8);
+    rtStore(f, L("nd"), 64, I(0), 8); rtStore(f, L("nd"), 72, L("x"), 8);
+    rtIf(f, L("x"), "eq", I(0), "gfirst");
+    rtStore(f, L("x"), 64, L("nd"), 8); rtJump(f, "gtail");
+    rtLabel(f, "gfirst"); rtStore(f, L("g"), 0, L("nd"), 8);
+    rtLabel(f, "gtail"); rtStore(f, L("g"), 8, L("nd"), 8);
+    rtCall1(f, "", "__tx_task_ref", L("fut"));
+    rtIf(f, L("dl"), "le", I(0), "done");
+    rtCall1(f, "", "__tx_task_ref", L("fut"));
+    rtCall3(f, "", "__tx_task_timer_add", L("dl"), L("fut"), L("nd"));
+    rtLabel(f, "done"); rtRet(f, I(-1));
+    rtLabel(f, "ready"); rtRet(f, I(0));
+    rtLabel(f, "invalid"); rtRet(f, I(3));
+    rtLabel(f, "unsupported"); rtRet(f, I(4)); check(f);
+
+    // __tx_io_finish(nd, code, fromTimer)：摘掉等待 nd（句柄链与全局链），按剩下的兴趣改这一句柄的登记；不是由定时器触发且设了
+    // 截止时按堆下标撤掉它的定时器条目并放掉定时器的引用；记录空了即释放；最后以 code 终结它的 Future（未终结时）、放掉节点的引用。
+    f = rtBegin(b, "__tx_io_finish", "nd code timer", "s h fut dl old neu nx pv g q o", 4, "bootstrap/selfhost/nrt_io.tx");
+    rtLoad(f, "s", L("nd"), 40, 8); rtLoad(f, "h", L("s"), 0, 8);
+    rtLoad(f, "fut", L("nd"), 24, 8); rtLoad(f, "dl", L("nd"), 32, 8);
+    rtLoad(f, "old", L("s"), 8, 8);
+    rtLoad(f, "nx", L("nd"), 48, 8); rtLoad(f, "pv", L("nd"), 56, 8);
+    rtIf(f, L("pv"), "eq", I(0), "shead");
+    rtStore(f, L("pv"), 48, L("nx"), 8); rtJump(f, "snext");
+    rtLabel(f, "shead"); rtStore(f, L("s"), 16, L("nx"), 8);
+    rtLabel(f, "snext");
+    rtIf(f, L("nx"), "eq", I(0), "stail");
+    rtStore(f, L("nx"), 56, L("pv"), 8); rtJump(f, "global");
+    rtLabel(f, "stail"); rtStore(f, L("s"), 24, L("pv"), 8);
+    rtLabel(f, "global");
+    rtSet(f, "g", A("__tx_io_waits"));
+    rtLoad(f, "nx", L("nd"), 64, 8); rtLoad(f, "pv", L("nd"), 72, 8);
+    rtIf(f, L("pv"), "eq", I(0), "ghead");
+    rtStore(f, L("pv"), 64, L("nx"), 8); rtJump(f, "gnext");
+    rtLabel(f, "ghead"); rtStore(f, L("g"), 0, L("nx"), 8);
+    rtLabel(f, "gnext");
+    rtIf(f, L("nx"), "eq", I(0), "gtail");
+    rtStore(f, L("nx"), 72, L("pv"), 8); rtJump(f, "ctl");
+    rtLabel(f, "gtail"); rtStore(f, L("g"), 8, L("pv"), 8);
+    rtLabel(f, "ctl");
+    // 虚拟句柄的兴趣恒为 1：链空即 0，不必走链重算（孤儿多时免得逐个终结变成二次方）。
+    rtOp(f, "neu", L("h"), "and", I(VBIT));
+    rtIf(f, L("neu"), "eq", I(0), "remask");
+    rtLoad(f, "neu", L("s"), 16, 8);
+    rtIf(f, L("neu"), "eq", I(0), "vset");
+    rtSet(f, "neu", I(1));
+    rtLabel(f, "vset");
+    rtStore(f, L("s"), 8, L("neu"), 8);
+    rtJump(f, "ctlv");
+    rtLabel(f, "remask");
+    rtCall1(f, "neu", "__tx_io_remask", L("s"));
+    rtLabel(f, "ctlv");
+    rtCall3(f, "", "__tx_io_ctlv", L("h"), L("old"), L("neu"));
+    rtIf(f, L("timer"), "ne", I(0), "tidy");
+    rtIf(f, L("dl"), "le", I(0), "tidy");
+    rtLoad(f, "q", L("nd"), 0, 8);
+    rtCall2(f, "q", "__tx_task_timer_drop", L("q"), L("nd"));
+    rtIf(f, L("q"), "eq", I(0), "tidy");
+    rtCall1(f, "", "__tx_task_unref", L("fut"));
+    rtLabel(f, "tidy");
+    rtCall1(f, "", "__tx_io_tidy", L("s"));
+    rtCall1(f, "", "__tx_native_mem_free", L("nd"));
+    rtCall1(f, "o", "__tx_native_object_address_v1", L("fut"));
+    rtLoad(f, "o", L("o"), FUT_STATE, 4);
+    rtIf(f, L("o"), "ne", I(0), "drop");
+    rtCall4(f, "", "__tx_task_resolve", L("fut"), I(1), I(TAG_INT), L("code"));
+    rtLabel(f, "drop");
+    rtCall1(f, "", "__tx_task_unref", L("fut"));
+    rtRetVoid(f); check(f);
+
+    // __tx_io_wake(h, ready)：终结句柄 h 上兴趣与 ready 相交的全部等待（按登记序，码 0）。终结最后一个等待会释放记录，
+    // 所以先取后继再终结，不再回头读记录。
+    f = rtBegin(b, "__tx_io_wake", "h ready", "s nd nx x", 3, "bootstrap/selfhost/nrt_io.tx");
+    rtCall1(f, "s", "__tx_io_slot", L("h"));
+    rtIf(f, L("s"), "eq", I(0), "done");
+    rtLoad(f, "nd", L("s"), 16, 8);
+    rtLabel(f, "loop");
+    rtIf(f, L("nd"), "eq", I(0), "done");
+    rtLoad(f, "nx", L("nd"), 48, 8);
+    rtLoad(f, "x", L("nd"), 16, 8); rtOp(f, "x", L("x"), "and", L("ready"));
+    rtIf(f, L("x"), "eq", I(0), "next");
+    rtCall3(f, "", "__tx_io_finish", L("nd"), I(0), I(0));
+    rtLabel(f, "next"); rtSet(f, "nd", L("nx")); rtJump(f, "loop");
+    rtLabel(f, "done"); rtRetVoid(f); check(f);
+
+    // __tx_io_live() → 1：有等待的 Future 有观察者，或正是同步入口在等的那个（__tx_io_entry；-1 表示入口在等多个，全部算活的）。
+    // 按全局链走，遇到第一个即停（等待几乎都有观察者，通常看一个节点）。
+    f = rtBegin(b, "__tx_io_live", "", "nd x o g en", 1, "bootstrap/selfhost/nrt_io.tx");
+    rtSet(f, "g", A("__tx_io_waits")); rtLoad(f, "nd", L("g"), 0, 8);
+    rtSet(f, "en", G("__tx_io_entry"));
+    rtIf(f, L("nd"), "eq", I(0), "no");
+    rtIf(f, L("en"), "eq", I(-1), "yes");
+    rtLabel(f, "loop");
+    rtIf(f, L("nd"), "eq", I(0), "no");
+    rtLoad(f, "x", L("nd"), 24, 8);
+    rtIf(f, L("x"), "eq", L("en"), "yes");
+    rtCall1(f, "o", "__tx_native_object_address_v1", L("x"));
+    rtLoad(f, "o", L("o"), FUT_OBS_LEN, 8);
+    rtIf(f, L("o"), "ne", I(0), "yes");
+    rtLoad(f, "nd", L("nd"), 64, 8); rtJump(f, "loop");
+    rtLabel(f, "yes"); rtRet(f, I(1));
+    rtLabel(f, "no"); rtRet(f, I(0)); check(f);
+
+    // __tx_io_close()：放掉全部等待节点与它们的引用（它们的定时器条目已由泵出口排空），撤掉平台句柄，释放句柄表与事件缓冲，清钩子。
+    f = rtBegin(b, "__tx_io_close", "", "nd nx x p i m tab hk", 4, "bootstrap/selfhost/nrt_io.tx");
+    rtSet(f, "p", A("__tx_io_waits")); rtLoad(f, "nd", L("p"), 0, 8);
+    rtLabel(f, "loop");
+    rtIf(f, L("nd"), "eq", I(0), "freed");
+    rtLoad(f, "nx", L("nd"), 64, 8);
+    rtLoad(f, "x", L("nd"), 24, 8);
+    rtCall1(f, "", "__tx_task_unref", L("x"));
+    rtCall1(f, "", "__tx_native_mem_free", L("nd"));
+    rtSet(f, "nd", L("nx")); rtJump(f, "loop");
+    rtLabel(f, "freed");
+    rtSet(f, "p", A("__tx_io_waits")); rtStore(f, L("p"), 0, I(0), 8); rtStore(f, L("p"), 8, I(0), 8);
+    // 虚拟句柄（通道的异步等待）：先摘下本线程在各通道上的名单项、放掉通道引用，再关轮询器的句柄（发送方持通道锁唤醒，摘下之后
+    // 不会再有人往这个线程的唤醒器上写）。只改通道与名单，不动句柄表。
+    rtSet(f, "hk", A("__tx_chan_io_hook")); rtLoad(f, "hk", L("hk"), 0, 8);
+    rtIf(f, L("hk"), "eq", I(0), "vdone");
+    rtSet(f, "p", A("__tx_io_slots")); rtLoad(f, "tab", L("p"), 0, 8); rtLoad(f, "m", L("p"), 16, 8);
+    rtIf(f, L("tab"), "eq", I(0), "vdone");
+    rtSet(f, "i", I(0));
+    rtLabel(f, "vloop");
+    rtIf(f, L("i"), "ge", L("m"), "vdone");
+    rtShift(f, "x", L("i"), "shl", 3); rtOp(f, "x", L("x"), "add", L("tab")); rtLoad(f, "x", L("x"), 0, 8);
+    rtIf(f, L("x"), "eq", I(0), "vnext");
+    rtLoad(f, "nd", L("x"), 8, 8);
+    rtIf(f, L("nd"), "eq", I(0), "vnext");
+    rtLoad(f, "nx", L("x"), 0, 8);
+    rtOp(f, "x", L("nx"), "and", I(VBIT));
+    rtIf(f, L("x"), "eq", I(0), "vnext");
+    rtCallList(f, "", "*hk", ops4(I(0), L("nx"), L("nd"), I(0)));
+    rtLabel(f, "vnext"); rtOp(f, "i", L("i"), "add", I(1)); rtJump(f, "vloop");
+    rtLabel(f, "vdone");
+    if (win) {
+        rtCall0(f, "", "__tx_io_win_shut");
+    } else {
+        rtSet(f, "x", G("__tx_io_ep")); rtIf(f, L("x"), "eq", I(0), "ev");
+        rtOp(f, "x", L("x"), "sub", I(1)); uxSys(f, t, "", 3, ops([L("x")]));
+        rtLabel(f, "ev");
+        rtSet(f, "x", G("__tx_io_ev")); rtIf(f, L("x"), "eq", I(0), "slots");
+        rtOp(f, "x", L("x"), "sub", I(1)); uxSys(f, t, "", 3, ops([L("x")]));
+    }
+    rtLabel(f, "slots");
+    rtSet(f, "p", A("__tx_io_slots")); rtLoad(f, "tab", L("p"), 0, 8); rtLoad(f, "m", L("p"), 16, 8);
+    rtIf(f, L("tab"), "eq", I(0), "buf");
+    rtSet(f, "i", I(0));
+    rtLabel(f, "each");
+    rtIf(f, L("i"), "ge", L("m"), "table");
+    rtShift(f, "x", L("i"), "shl", 3); rtOp(f, "x", L("x"), "add", L("tab")); rtLoad(f, "x", L("x"), 0, 8);
+    rtIf(f, L("x"), "eq", I(0), "skip");
+    rtCall1(f, "", "__tx_native_mem_free", L("x"));
+    rtLabel(f, "skip"); rtOp(f, "i", L("i"), "add", I(1)); rtJump(f, "each");
+    rtLabel(f, "table");
+    rtCall1(f, "", "__tx_native_mem_free", L("tab"));
+    rtSet(f, "p", A("__tx_io_slots")); rtStore(f, L("p"), 0, I(0), 8); rtStore(f, L("p"), 8, I(0), 8); rtStore(f, L("p"), 16, I(0), 8);
+    rtLabel(f, "buf");
+    rtSet(f, "x", G("__tx_io_buf")); rtIf(f, L("x"), "eq", I(0), "out");
+    rtCall1(f, "", "__tx_native_mem_free", L("x"));
+    rtLabel(f, "out");
+    rtSetGlobal(f, "__tx_io_ep", I(0)); rtSetGlobal(f, "__tx_io_ev", I(0)); rtSetGlobal(f, "__tx_io_buf", I(0)); rtSetGlobal(f, "__tx_io_hook", I(0));
+    rtRetVoid(f); check(f);
+
+    // __tx_io_forget(h)：终结句柄 h 上的全部等待（按登记序，码 2）；最后一个摘掉时 __tx_io_finish 撤掉登记、释放记录。
+    // 每终结一个就重查记录（终结最后一个会释放它）。
+    f = rtBegin(b, "__tx_io_forget", "h", "s nd", 3, "bootstrap/selfhost/nrt_io.tx");
+    rtLabel(f, "loop");
+    rtCall1(f, "s", "__tx_io_slot", L("h"));
+    rtIf(f, L("s"), "eq", I(0), "done");
+    rtLoad(f, "nd", L("s"), 16, 8);
+    rtIf(f, L("nd"), "eq", I(0), "done");
+    rtCall3(f, "", "__tx_io_finish", L("nd"), I(2), I(0));
+    rtJump(f, "loop");
+    rtLabel(f, "done");
+    // Windows：句柄值可能马上被复用，AFD 记录先摘出（在途的那一次完成后释放），记录随之释放。
+    if (win) {
+        rtCall1(f, "", "__tx_io_win_unlink", L("h"));
+        rtCall1(f, "s", "__tx_io_slot", L("h"));
+        rtIf(f, L("s"), "eq", I(0), "out");
+        rtCall1(f, "", "__tx_io_tidy", L("s"));
+    }
+    rtLabel(f, "out");
+    rtRetVoid(f); check(f);
+
+    // __tx_io_deadline(nd) → 1：截止条目已出堆，以码 1 终结等待 nd（定时器那份引用由收割方放掉）。
+    f = rtBegin(b, "__tx_io_deadline", "nd", "", 3, "bootstrap/selfhost/nrt_io.tx");
+    rtCall3(f, "", "__tx_io_finish", L("nd"), I(1), I(1));
+    rtRet(f, I(1)); check(f);
+
+    // __tx_io_dispatch(mode, x)：泵经 __tx_io_hook 间接调用的入口（见文件头）。
+    f = rtBegin(b, "__tx_io_dispatch", "mode x", "r", 1, "bootstrap/selfhost/nrt_io.tx");
+    rtIf(f, L("mode"), "ne", I(0), "m1");
+    rtCall1(f, "", "__tx_io_poll", L("x")); rtRet(f, I(0));
+    rtLabel(f, "m1");
+    rtIf(f, L("mode"), "ne", I(1), "m2");
+    rtCall1(f, "r", "__tx_io_deadline", L("x")); rtRet(f, L("r"));
+    rtLabel(f, "m2");
+    rtIf(f, L("mode"), "ne", I(2), "m3");
+    rtCall0(f, "r", "__tx_io_live"); rtRet(f, L("r"));
+    rtLabel(f, "m3");
+    rtIf(f, L("mode"), "ne", I(3), "m4");
+    rtCall0(f, "", "__tx_io_close"); rtRet(f, I(0));
+    rtLabel(f, "m4");
+    rtCall1(f, "", "__tx_io_forget", L("x")); rtRet(f, I(0)); check(f);
+}
+
+function emitEpollCtl(b: Ref<StructuredBuffer>): void {
+    // __tx_io_ctl(h, old, new) → 0 成功或负的错误码：按兴趣并的变化 ADD／MOD／DEL 这一句柄的 epoll 登记。
+    const f = rtBegin(b, "__tx_io_ctl", "h old neu", "op bits buf r ep", 6, "bootstrap/selfhost/nrt_io.tx");
+    rtIf(f, L("old"), "eq", L("neu"), "same");
+    rtSet(f, "ep", G("__tx_io_ep")); rtOp(f, "ep", L("ep"), "sub", I(1));
+    rtSet(f, "buf", G("__tx_io_buf"));
+    rtSet(f, "bits", I(0));
+    rtOp(f, "r", L("neu"), "and", I(1)); rtIf(f, L("r"), "eq", I(0), "w"); rtOp(f, "bits", L("bits"), "or", I(EP_IN));
+    rtLabel(f, "w");
+    rtOp(f, "r", L("neu"), "and", I(2)); rtIf(f, L("r"), "eq", I(0), "op"); rtOp(f, "bits", L("bits"), "or", I(EP_OUT));
+    rtLabel(f, "op");
+    rtSet(f, "op", I(3));
+    rtIf(f, L("old"), "ne", I(0), "notadd"); rtSet(f, "op", I(1));
+    rtLabel(f, "notadd");
+    rtIf(f, L("neu"), "ne", I(0), "go"); rtSet(f, "op", I(2));
+    rtLabel(f, "go");
+    rtStore(f, L("buf"), 0, L("bits"), 4); rtStore(f, L("buf"), evData(), L("h"), 8);
+    sys(f, "r", 233, ops([L("ep"), L("op"), L("h"), L("buf")]));
+    // 描述符号被关闭又复用时登记状态与表不符：ADD 遇 EEXIST 改 MOD，MOD 遇 ENOENT 改 ADD；DEL 失败（关闭时内核已自动撤掉）不算错。
+    rtIf(f, L("r"), "ge", I(0), "ret");
+    rtIf(f, L("op"), "eq", I(2), "ok");
+    rtIf(f, L("r"), "ne", I(-17), "noent");
+    rtIf(f, L("op"), "ne", I(1), "ret");
+    sys(f, "r", 233, ops([L("ep"), I(3), L("h"), L("buf")]));
+    rtJump(f, "ret");
+    rtLabel(f, "noent");
+    rtIf(f, L("r"), "ne", I(-2), "ret");
+    rtIf(f, L("op"), "ne", I(3), "ret");
+    sys(f, "r", 233, ops([L("ep"), I(1), L("h"), L("buf")]));
+    rtLabel(f, "ret"); rtRet(f, L("r"));
+    rtLabel(f, "ok"); rtRet(f, I(0));
+    rtLabel(f, "same"); rtRet(f, I(0)); check(f);
+}
+
+function emitEpollPoll(b: Ref<StructuredBuffer>): void {
+    // __tx_io_poll(timeout)：timeout 纳秒（-1 无限，0 不等），毫秒向上取整、上限 2^31-1；处理一批事件。
+    const f = rtBegin(b, "__tx_io_poll", "timeout", "ms r ep buf n i e bits fd ready ev woke", 6, "bootstrap/selfhost/nrt_io.tx");
+    rtSet(f, "ms", I(-1)); rtSet(f, "woke", I(0));
+    rtIf(f, L("timeout"), "lt", I(0), "wait");
+    rtDivMod(f, "ms", "r", L("timeout"), I(1000000));
+    rtIf(f, L("r"), "eq", I(0), "whole"); rtOp(f, "ms", L("ms"), "add", I(1));
+    rtLabel(f, "whole");
+    rtIf(f, L("ms"), "le", I(2147483647), "wait"); rtSet(f, "ms", I(2147483647));
+    rtLabel(f, "wait");
+    rtSet(f, "ep", G("__tx_io_ep")); rtOp(f, "ep", L("ep"), "sub", I(1));
+    rtSet(f, "buf", G("__tx_io_buf"));
+    sys(f, "n", 281, ops([L("ep"), L("buf"), I(EVENTS), L("ms"), I(0), I(8)]));
+    rtIf(f, L("n"), "le", I(0), "done");
+    rtSet(f, "ev", G("__tx_io_ev")); rtOp(f, "ev", L("ev"), "sub", I(1));
+    rtSet(f, "i", I(0));
+    rtLabel(f, "loop");
+    rtIf(f, L("i"), "ge", L("n"), "done");
+    rtOp(f, "e", L("i"), "imul", I(evSize())); rtOp(f, "e", L("e"), "add", G("__tx_io_buf"));
+    rtLoad(f, "bits", L("e"), 0, 4); rtLoad(f, "fd", L("e"), evData(), 8);
+    rtIf(f, L("fd"), "ne", L("ev"), "sock");
+    // 跨线程唤醒：读掉 eventfd 的计数，这一批处理完再扫描通道等待。
+    rtSet(f, "r", G("__tx_io_buf")); rtOp(f, "r", L("r"), "add", I(EVENTS * 16 - 8));
+    sys(f, "", 0, ops([L("ev"), L("r"), I(8)]));
+    rtSet(f, "woke", I(1));
+    rtJump(f, "next");
+    rtLabel(f, "sock");
+    rtSet(f, "ready", I(0));
+    rtOp(f, "r", L("bits"), "and", I(READY_READ)); rtIf(f, L("r"), "eq", I(0), "wr"); rtOp(f, "ready", L("ready"), "or", I(1));
+    rtLabel(f, "wr");
+    rtOp(f, "r", L("bits"), "and", I(READY_WRITE)); rtIf(f, L("r"), "eq", I(0), "wake"); rtOp(f, "ready", L("ready"), "or", I(2));
+    rtLabel(f, "wake");
+    rtCall2(f, "", "__tx_io_wake", L("fd"), L("ready"));
+    rtLabel(f, "next"); rtOp(f, "i", L("i"), "add", I(1)); rtJump(f, "loop");
+    rtLabel(f, "done");
+    rtIf(f, L("woke"), "eq", I(0), "out");
+    rtCall0(f, "", "__tx_io_vscan");
+    rtLabel(f, "out"); rtRetVoid(f); check(f);
+}
+
+// Windows：IOCP＋AFD。__tx_io_ep 放完成端口＋1，__tx_io_ev 放 AFD 句柄＋1，__tx_io_buf 放完成项缓冲（64 条 OVERLAPPED_ENTRY，
+// 每条 32 字节 {key, lpOverlapped, Internal, bytes}，之后 8 字节的取回条数，再之后是 NtDeviceIoControlFile、NtCancelIoFileEx、
+// WSAIoctl 的地址，各 8 字节，最后是在途的 AFD 轮询数@2080——提交成功加一、完成包出队减一，拆除时据此等齐取消的完成包，
+// 见 __tx_io_win_shut）。每个套接字的 AFD 记录挂在它的句柄记录上（@32，见“共用”一节），
+// 记录（REC_BYTES 字节）：套接字@0、基础句柄@8、状态@16（0 空闲、1 在途、2 取消中、3 处理中）、提交时的兴趣@24、
+// IO_STATUS_BLOCK@32、AFD_POLL_INFO@48（Timeout@48、NumberOfHandles@56、Exclusive@60、Handle@64、Events@72、Status@76）、
+// 已摘出表@80（1＝套接字已关闭或交出，完成包到了即释放）、取消用的 IO_STATUS_BLOCK@88。
+const REC_BYTES: int = 104;
+const ST_IDLE: int = 0;
+const ST_PENDING: int = 1;
+const ST_CANCEL: int = 2;
+const ST_BUSY: int = 3;
+const IOCTL_AFD_POLL: int = 73764;
+const STATUS_PENDING: int = 259;
+const AFD_READ: int = 441; // RECEIVE 1｜DISCONNECT 8｜ABORT 0x10｜LOCAL_CLOSE 0x20｜ACCEPT 0x80｜CONNECT_FAIL 0x100
+const AFD_WRITE: int = 308; // SEND 4｜ABORT 0x10｜LOCAL_CLOSE 0x20｜CONNECT_FAIL 0x100
+const AFD_LOCAL_CLOSE: int = 32;
+const SIO_BASE_HANDLE: int = 1207959586;
+const AFD_NAME: string = "\\Device\\Afd\\Taixu";
+const FN_IOCTL: int = 2056;
+const FN_CANCEL: int = 2064;
+const FN_WSAIOCTL: int = 2072;
+const IO_INFLIGHT: int = 2080;
+const IOCP_BUF_BYTES: int = 2088;
+// 拆除时等取消完成包的单次上限（毫秒）：每次至少取回一个包，在途数有限，最坏等一次超时就放弃（不让线程结束挂死）。
+const SHUT_WAIT_MS: int = 1000;
+
+// NUL 结尾的 ASCII 常量（.rdata）。
+function cstrAt(b: Ref<StructuredBuffer>, label: string, value: string): void {
+    asBufferSection(b, 1, 1);
+    asBufferLabel(b, label, 1);
+    let k = 0;
+    while (k < len(value)) { asBufferByte(b, byteAt(value, k) catch 0, 1); k = k + 1; }
+    asBufferByte(b, 0, 1);
+    asBufferSection(b, 0, 1);
+}
+
+function emitIocp(b: Ref<StructuredBuffer>): void {
+    // AFD 设备名（UTF-16LE，不带结尾 NUL；UNICODE_STRING 按长度取）。缓冲须按 WCHAR 对齐，放在奇数地址上 NtCreateFile 即失败
+    // （之前的只读数据长度一变就可能落到奇数地址，轮询器建不起来、I/O 等待全得“不支持”），这里按 8 字节对齐。
+    asBufferSection(b, 1, 1);
+    asBufferAlign(b, 3, 1);
+    asBufferLabel(b, "__tx_io_afd_name", 1);
+    let k = 0;
+    while (k < len(AFD_NAME)) { asBufferByte(b, byteAt(AFD_NAME, k) catch 0, 1); asBufferByte(b, 0, 1); k = k + 1; }
+    asBufferSection(b, 0, 1);
+    const nameBytes = len(AFD_NAME) * 2;
+    cstrAt(b, "__tx_io_ntdll", "ntdll.dll");
+    cstrAt(b, "__tx_io_ws2", "ws2_32.dll");
+    cstrAt(b, "__tx_io_nt_create", "NtCreateFile");
+    cstrAt(b, "__tx_io_nt_ioctl", "NtDeviceIoControlFile");
+    cstrAt(b, "__tx_io_nt_cancel", "NtCancelIoFileEx");
+    cstrAt(b, "__tx_io_wsaioctl", "WSAIoctl");
+
+    // __tx_io_poller() → 1 已就绪，0 建不起来（完成端口或 AFD 打不开）。UNICODE_STRING（16 字节）、OBJECT_ATTRIBUTES（48 字节）、
+    // IO_STATUS_BLOCK（16 字节）与输出句柄放在连续的局部 u0.. 里。
+    let f = rtBegin(b, "__tx_io_poller", "", "port afd buf r p us u1 oa o1 o2 o3 o4 o5 sb s1 h m fc fi fx fw", 11, "bootstrap/selfhost/nrt_io.tx");
+    rtSet(f, "port", G("__tx_io_ep"));
+    rtIf(f, L("port"), "ne", I(0), "ok");
+    rtCall1(f, "m", "GetModuleHandleA", A("__tx_io_ntdll"));
+    rtIf(f, L("m"), "eq", I(0), "fail");
+    rtCall2(f, "fc", "GetProcAddress", L("m"), A("__tx_io_nt_create"));
+    rtCall2(f, "fi", "GetProcAddress", L("m"), A("__tx_io_nt_ioctl"));
+    rtCall2(f, "fx", "GetProcAddress", L("m"), A("__tx_io_nt_cancel"));
+    rtIf(f, L("fc"), "eq", I(0), "fail");
+    rtIf(f, L("fi"), "eq", I(0), "fail");
+    rtIf(f, L("fx"), "eq", I(0), "fail");
+    rtSet(f, "fw", I(0));
+    rtCall1(f, "m", "GetModuleHandleA", A("__tx_io_ws2"));
+    rtIf(f, L("m"), "eq", I(0), "port");
+    rtCall2(f, "fw", "GetProcAddress", L("m"), A("__tx_io_wsaioctl"));
+    rtLabel(f, "port");
+    rtCall4(f, "port", "CreateIoCompletionPort", I(-1), I(0), I(0), I(0));
+    rtIf(f, L("port"), "eq", I(0), "fail");
+    rtSet(f, "us", I(nameBytes + nameBytes * 65536)); rtSet(f, "u1", A("__tx_io_afd_name"));
+    rtSet(f, "oa", I(48)); rtSet(f, "o1", I(0)); rtAddrOf(f, "o2", "us"); rtSet(f, "o3", I(0)); rtSet(f, "o4", I(0)); rtSet(f, "o5", I(0));
+    rtSet(f, "h", I(0));
+    rtAddrOf(f, "p", "h"); rtAddrOf(f, "r", "oa"); rtAddrOf(f, "afd", "sb");
+    // NtCreateFile(&h, SYNCHRONIZE, &oa, &iosb, NULL, 0, FILE_SHARE_READ｜FILE_SHARE_WRITE, FILE_OPEN, 0, NULL, 0)
+    rtCallList(f, "r", "*fc", ops([L("p"), I(1048576), L("r"), L("afd"), I(0), I(0), I(3), I(1), I(0), I(0), I(0)]));
+    rtOp(f, "r", L("r"), "and", I(4294967295));
+    rtIf(f, L("r"), "ne", I(0), "closeport");
+    rtSet(f, "afd", L("h"));
+    rtCall4(f, "r", "CreateIoCompletionPort", L("afd"), L("port"), I(0), I(0));
+    rtIf(f, L("r"), "eq", I(0), "closeafd");
+    rtCall2(f, "buf", "__tx_native_mem_alloc", I(IOCP_BUF_BYTES), I(8));
+    rtStore(f, L("buf"), FN_IOCTL, L("fi"), 8); rtStore(f, L("buf"), FN_CANCEL, L("fx"), 8); rtStore(f, L("buf"), FN_WSAIOCTL, L("fw"), 8);
+    rtOp(f, "r", L("port"), "add", I(1)); rtSetGlobal(f, "__tx_io_ep", L("r"));
+    rtOp(f, "r", L("afd"), "add", I(1)); rtSetGlobal(f, "__tx_io_ev", L("r"));
+    rtSetGlobal(f, "__tx_io_buf", L("buf"));
+    rtLabel(f, "ok"); rtRet(f, I(1));
+    rtLabel(f, "closeafd"); rtCall1(f, "", "CloseHandle", L("afd"));
+    rtLabel(f, "closeport"); rtCall1(f, "", "CloseHandle", L("port"));
+    rtLabel(f, "fail"); rtRet(f, I(0)); check(f);
+
+    // __tx_io_win_find(h) → 套接字 h 的记录（不在表里为 0）。
+    f = rtBegin(b, "__tx_io_win_find", "h", "s", 1, "bootstrap/selfhost/nrt_io.tx");
+    rtCall1(f, "s", "__tx_io_slot", L("h"));
+    rtIf(f, L("s"), "eq", I(0), "none");
+    rtLoad(f, "s", L("s"), 32, 8); rtRet(f, L("s"));
+    rtLabel(f, "none"); rtRet(f, I(0)); check(f);
+
+    // __tx_io_win_new(h) → 新记录（挂到句柄 h 的记录上，调用方保证句柄记录已在）：基础句柄经 WSAIoctl(SIO_BASE_HANDLE) 取
+    // （取不到用套接字本身）。
+    f = rtBegin(b, "__tx_io_win_new", "h", "r base got p n x fw s", 9, "bootstrap/selfhost/nrt_io.tx");
+    rtCall2(f, "r", "__tx_native_mem_alloc", I(REC_BYTES), I(8));
+    let at = 0;
+    while (at < REC_BYTES) { rtStore(f, L("r"), at, I(0), 8); at = at + 8; }
+    rtStore(f, L("r"), 0, L("h"), 8);
+    rtSet(f, "base", L("h")); rtSet(f, "got", I(0));
+    rtSet(f, "fw", G("__tx_io_buf")); rtLoad(f, "fw", L("fw"), FN_WSAIOCTL, 8);
+    rtIf(f, L("fw"), "eq", I(0), "based");
+    rtAddrOf(f, "p", "base"); rtAddrOf(f, "x", "got");
+    rtCallList(f, "n", "*fw", ops([L("h"), I(SIO_BASE_HANDLE), I(0), I(0), L("p"), I(8), L("x"), I(0), I(0)]));
+    rtOp(f, "n", L("n"), "and", I(4294967295));
+    rtIf(f, L("n"), "eq", I(0), "based");
+    rtSet(f, "base", L("h"));
+    rtLabel(f, "based");
+    rtStore(f, L("r"), 8, L("base"), 8);
+    rtCall1(f, "s", "__tx_io_slot", L("h"));
+    rtIf(f, L("s"), "ne", I(0), "link");
+    rtCall1(f, "s", "__tx_io_slot_new", L("h"));
+    rtLabel(f, "link");
+    rtStore(f, L("s"), 32, L("r"), 8);
+    rtRet(f, L("r")); check(f);
+
+    // __tx_io_win_unlink(h)：把套接字 h 的 AFD 记录从句柄记录上摘下（句柄记录的去留由调用方 __tx_io_tidy 决定）；空闲的立即
+    // 释放，在途的取消、等完成包到了再释放。
+    f = rtBegin(b, "__tx_io_win_unlink", "h", "s r st", 3, "bootstrap/selfhost/nrt_io.tx");
+    rtCall1(f, "s", "__tx_io_slot", L("h"));
+    rtIf(f, L("s"), "eq", I(0), "out");
+    rtLoad(f, "r", L("s"), 32, 8);
+    rtIf(f, L("r"), "eq", I(0), "out");
+    rtStore(f, L("s"), 32, I(0), 8);
+    rtStore(f, L("r"), 80, I(1), 8);
+    rtLoad(f, "st", L("r"), 16, 8);
+    rtIf(f, L("st"), "eq", I(ST_IDLE), "free");
+    rtIf(f, L("st"), "ne", I(ST_PENDING), "out");
+    rtCall1(f, "", "__tx_io_win_cancel", L("r"));
+    rtJump(f, "out");
+    rtLabel(f, "free");
+    rtCall1(f, "", "__tx_native_mem_free", L("r"));
+    rtLabel(f, "out"); rtRetVoid(f); check(f);
+
+    // __tx_io_win_arm(r, want) → 0 已提交，负值为提交失败：按兴趣 want 填 AFD_POLL_INFO，向 AFD 提交一次轮询（完成包的
+    // lpOverlapped 即 ApcContext＝记录地址）。
+    f = rtBegin(b, "__tx_io_win_arm", "r want", "ev x afd st fp", 10, "bootstrap/selfhost/nrt_io.tx");
+    rtSet(f, "ev", I(0));
+    rtOp(f, "x", L("want"), "and", I(1)); rtIf(f, L("x"), "eq", I(0), "w"); rtOp(f, "ev", L("ev"), "or", I(AFD_READ));
+    rtLabel(f, "w");
+    rtOp(f, "x", L("want"), "and", I(2)); rtIf(f, L("x"), "eq", I(0), "fill"); rtOp(f, "ev", L("ev"), "or", I(AFD_WRITE));
+    rtLabel(f, "fill");
+    rtStore(f, L("r"), 24, L("want"), 8);
+    rtStore(f, L("r"), 32, I(STATUS_PENDING), 8); rtStore(f, L("r"), 40, I(0), 8);
+    rtStore(f, L("r"), 48, I(9223372036854775807), 8);
+    rtStore(f, L("r"), 56, I(1), 4); rtStore(f, L("r"), 60, I(0), 4);
+    rtLoad(f, "x", L("r"), 8, 8); rtStore(f, L("r"), 64, L("x"), 8);
+    rtStore(f, L("r"), 72, L("ev"), 4); rtStore(f, L("r"), 76, I(0), 4);
+    rtSet(f, "afd", G("__tx_io_ev")); rtOp(f, "afd", L("afd"), "sub", I(1));
+    rtOp(f, "x", L("r"), "add", I(48)); rtOp(f, "ev", L("r"), "add", I(32));
+    rtSet(f, "fp", G("__tx_io_buf")); rtLoad(f, "fp", L("fp"), FN_IOCTL, 8);
+    rtCallList(f, "st", "*fp", ops([L("afd"), I(0), I(0), L("r"), L("ev"), I(IOCTL_AFD_POLL), L("x"), I(32), L("x"), I(32)]));
+    rtOp(f, "st", L("st"), "and", I(4294967295));
+    rtIf(f, L("st"), "eq", I(0), "ok");
+    rtIf(f, L("st"), "eq", I(STATUS_PENDING), "ok");
+    rtRet(f, I(-9));
+    rtLabel(f, "ok");
+    rtStore(f, L("r"), 16, I(ST_PENDING), 8);
+    rtSet(f, "fp", G("__tx_io_buf")); rtLoad(f, "x", L("fp"), IO_INFLIGHT, 8);
+    rtOp(f, "x", L("x"), "add", I(1)); rtStore(f, L("fp"), IO_INFLIGHT, L("x"), 8);
+    rtRet(f, I(0)); check(f);
+
+    // __tx_io_win_cancel(r)：取消在途的那一次轮询（完成包随后到达）。
+    f = rtBegin(b, "__tx_io_win_cancel", "r", "afd x y fp", 3, "bootstrap/selfhost/nrt_io.tx");
+    rtSet(f, "afd", G("__tx_io_ev")); rtOp(f, "afd", L("afd"), "sub", I(1));
+    rtOp(f, "x", L("r"), "add", I(32)); rtOp(f, "y", L("r"), "add", I(88));
+    rtSet(f, "fp", G("__tx_io_buf")); rtLoad(f, "fp", L("fp"), FN_CANCEL, 8);
+    rtCall3(f, "", "*fp", L("afd"), L("x"), L("y"));
+    rtStore(f, L("r"), 16, I(ST_CANCEL), 8);
+    rtRetVoid(f); check(f);
+
+    // __tx_io_ctl(h, old, new) → 0 成功或负的错误码。处理完成包期间（状态 3）不动作，处理完一次重提；空闲时按新兴趣提交；
+    // 在途且兴趣变了（含变为 0）就取消，取消的完成包到了再按当时的兴趣重提。
+    f = rtBegin(b, "__tx_io_ctl", "h old neu", "r st x", 2, "bootstrap/selfhost/nrt_io.tx");
+    rtCall1(f, "r", "__tx_io_win_find", L("h"));
+    rtIf(f, L("r"), "ne", I(0), "have");
+    rtIf(f, L("neu"), "eq", I(0), "ok");
+    rtCall1(f, "r", "__tx_io_win_new", L("h"));
+    rtLabel(f, "have");
+    rtLoad(f, "st", L("r"), 16, 8);
+    rtIf(f, L("st"), "eq", I(ST_BUSY), "ok");
+    rtIf(f, L("st"), "eq", I(ST_CANCEL), "ok");
+    rtIf(f, L("st"), "eq", I(ST_PENDING), "pending");
+    rtIf(f, L("neu"), "eq", I(0), "ok");
+    rtCall2(f, "x", "__tx_io_win_arm", L("r"), L("neu"));
+    rtIf(f, L("x"), "ge", I(0), "ok");
+    // 提交失败（不是套接字等）：记录没有在途的操作，直接摘掉。
+    rtCall1(f, "", "__tx_io_win_unlink", L("h"));
+    rtRet(f, L("x"));
+    rtLabel(f, "pending");
+    rtLoad(f, "x", L("r"), 24, 8);
+    rtIf(f, L("x"), "eq", L("neu"), "ok");
+    rtCall1(f, "", "__tx_io_win_cancel", L("r"));
+    rtLabel(f, "ok"); rtRet(f, I(0)); check(f);
+
+    // __tx_io_poll(timeout)：timeout 纳秒（-1 无限，0 不等），毫秒向上取整、上限 2^32−2；处理一批完成包。
+    f = rtBegin(b, "__tx_io_poll", "timeout", "ms rem port buf n i e r st code ev ready m got woke", 6, "bootstrap/selfhost/nrt_io.tx");
+    rtSet(f, "ms", I(4294967295)); rtSet(f, "woke", I(0));
+    rtIf(f, L("timeout"), "lt", I(0), "wait");
+    rtDivMod(f, "ms", "rem", L("timeout"), I(1000000));
+    rtIf(f, L("rem"), "eq", I(0), "whole"); rtOp(f, "ms", L("ms"), "add", I(1));
+    rtLabel(f, "whole");
+    rtIf(f, L("ms"), "le", I(4294967294), "wait"); rtSet(f, "ms", I(4294967294));
+    rtLabel(f, "wait");
+    rtSet(f, "port", G("__tx_io_ep")); rtOp(f, "port", L("port"), "sub", I(1));
+    rtSet(f, "buf", G("__tx_io_buf"));
+    rtOp(f, "got", L("buf"), "add", I(EVENTS * 32)); rtStore(f, L("got"), 0, I(0), 8);
+    rtCallList(f, "n", "GetQueuedCompletionStatusEx", ops([L("port"), L("buf"), I(EVENTS), L("got"), L("ms"), I(0)]));
+    rtOp(f, "n", L("n"), "and", I(4294967295));
+    rtIf(f, L("n"), "eq", I(0), "done");
+    rtLoad(f, "n", L("got"), 0, 4);
+    rtSet(f, "i", I(0));
+    rtLabel(f, "loop");
+    rtIf(f, L("i"), "ge", L("n"), "done");
+    rtShift(f, "e", L("i"), "shl", 5); rtOp(f, "e", L("e"), "add", G("__tx_io_buf"));
+    rtLoad(f, "r", L("e"), 8, 8);
+    // lpOverlapped 为 0 的是跨线程唤醒包（PostQueuedCompletionStatus，nrt_chan.tx 的通道唤醒）：这一批处理完再扫描通道等待。
+    rtIf(f, L("r"), "ne", I(0), "afd");
+    rtSet(f, "woke", I(1)); rtJump(f, "next");
+    rtLabel(f, "afd");
+    rtSet(f, "m", G("__tx_io_buf")); rtLoad(f, "st", L("m"), IO_INFLIGHT, 8);
+    rtOp(f, "st", L("st"), "sub", I(1)); rtStore(f, L("m"), IO_INFLIGHT, L("st"), 8);
+    rtLoad(f, "st", L("r"), 80, 8);
+    rtIf(f, L("st"), "eq", I(0), "live");
+    rtCall1(f, "", "__tx_native_mem_free", L("r"));
+    rtJump(f, "next");
+    rtLabel(f, "live");
+    rtLoad(f, "st", L("r"), 16, 8);
+    rtIf(f, L("st"), "ne", I(ST_CANCEL), "fired");
+    rtStore(f, L("r"), 16, I(ST_IDLE), 8);
+    rtJump(f, "rearm");
+    rtLabel(f, "fired");
+    rtStore(f, L("r"), 16, I(ST_BUSY), 8);
+    rtLoad(f, "code", L("r"), 32, 4);
+    rtLoad(f, "ev", L("r"), 72, 4);
+    rtSet(f, "ready", I(0));
+    rtOp(f, "m", L("ev"), "and", I(AFD_READ)); rtIf(f, L("m"), "eq", I(0), "wr"); rtOp(f, "ready", L("ready"), "or", I(1));
+    rtLabel(f, "wr");
+    rtOp(f, "m", L("ev"), "and", I(AFD_WRITE)); rtIf(f, L("m"), "eq", I(0), "chk"); rtOp(f, "ready", L("ready"), "or", I(2));
+    rtLabel(f, "chk");
+    rtIf(f, L("code"), "ne", I(0), "all");
+    rtOp(f, "m", L("ev"), "and", I(AFD_LOCAL_CLOSE)); rtIf(f, L("m"), "eq", I(0), "wake");
+    rtLabel(f, "all"); rtSet(f, "ready", I(3));
+    rtLabel(f, "wake");
+    rtLoad(f, "m", L("r"), 0, 8);
+    rtIf(f, L("ready"), "eq", I(0), "idle");
+    rtCall2(f, "", "__tx_io_wake", L("m"), L("ready"));
+    rtLabel(f, "idle");
+    // 唤醒期间套接字可能已被关闭或交出（记录摘出表）：此时没有在途操作，直接释放。
+    rtLoad(f, "st", L("r"), 80, 8);
+    rtIf(f, L("st"), "eq", I(0), "keep");
+    rtCall1(f, "", "__tx_native_mem_free", L("r"));
+    rtJump(f, "next");
+    rtLabel(f, "keep");
+    rtStore(f, L("r"), 16, I(ST_IDLE), 8);
+    rtLabel(f, "rearm");
+    rtLoad(f, "m", L("r"), 0, 8);
+    rtCall1(f, "m", "__tx_io_mask", L("m"));
+    rtIf(f, L("m"), "eq", I(0), "next");
+    rtCall2(f, "", "__tx_io_win_arm", L("r"), L("m"));
+    rtLabel(f, "next"); rtOp(f, "i", L("i"), "add", I(1)); rtJump(f, "loop");
+    rtLabel(f, "done");
+    rtIf(f, L("woke"), "eq", I(0), "out");
+    rtCall0(f, "", "__tx_io_vscan");
+    rtLabel(f, "out"); rtRetVoid(f); check(f);
+
+    // __tx_io_win_shut()：拆除时的句柄部分——在途的记录取消后不释放，其余释放；再在完成端口上等齐在途轮询的完成包（取消的完成
+    // 包到了，内核才不再往记录里的 IO_STATUS_BLOCK 与 AFD_POLL_INFO 写；记录随线程的堆整块归还），单次等待以 SHUT_WAIT_MS 为限，
+    // 超时即放弃；最后关 AFD 句柄与完成端口。
+    f = rtBegin(b, "__tx_io_win_shut", "", "p n i r x s port got", 6, "bootstrap/selfhost/nrt_io.tx");
+    rtSet(f, "p", A("__tx_io_slots")); rtLoad(f, "n", L("p"), 16, 8); rtLoad(f, "p", L("p"), 0, 8);
+    rtSet(f, "i", I(0));
+    rtLabel(f, "loop");
+    rtIf(f, L("i"), "ge", L("n"), "drain");
+    rtShift(f, "x", L("i"), "shl", 3); rtOp(f, "x", L("x"), "add", L("p")); rtLoad(f, "s", L("x"), 0, 8);
+    rtIf(f, L("s"), "eq", I(0), "next");
+    rtLoad(f, "r", L("s"), 32, 8);
+    rtIf(f, L("r"), "eq", I(0), "next");
+    rtStore(f, L("s"), 32, I(0), 8);
+    rtLoad(f, "x", L("r"), 16, 8);
+    rtIf(f, L("x"), "eq", I(ST_PENDING), "cancel");
+    rtIf(f, L("x"), "eq", I(ST_CANCEL), "next");
+    rtCall1(f, "", "__tx_native_mem_free", L("r"));
+    rtJump(f, "next");
+    rtLabel(f, "cancel");
+    rtCall1(f, "", "__tx_io_win_cancel", L("r"));
+    rtLabel(f, "next"); rtOp(f, "i", L("i"), "add", I(1)); rtJump(f, "loop");
+    rtLabel(f, "drain");
+    rtSet(f, "p", G("__tx_io_buf"));
+    rtLoad(f, "n", L("p"), IO_INFLIGHT, 8);
+    rtIf(f, L("n"), "le", I(0), "handles");
+    rtSet(f, "port", G("__tx_io_ep")); rtOp(f, "port", L("port"), "sub", I(1));
+    rtOp(f, "got", L("p"), "add", I(EVENTS * 32)); rtStore(f, L("got"), 0, I(0), 8);
+    rtCallList(f, "x", "GetQueuedCompletionStatusEx", ops([L("port"), L("p"), I(EVENTS), L("got"), I(SHUT_WAIT_MS), I(0)]));
+    rtOp(f, "x", L("x"), "and", I(4294967295));
+    rtIf(f, L("x"), "eq", I(0), "handles");
+    rtLoad(f, "x", L("got"), 0, 4);
+    rtSet(f, "i", I(0));
+    rtLabel(f, "each");
+    rtIf(f, L("i"), "ge", L("x"), "drain");
+    rtShift(f, "r", L("i"), "shl", 5); rtOp(f, "r", L("r"), "add", L("p")); rtLoad(f, "r", L("r"), 8, 8);
+    rtIf(f, L("r"), "eq", I(0), "skip");
+    rtOp(f, "n", L("n"), "sub", I(1)); rtStore(f, L("p"), IO_INFLIGHT, L("n"), 8);
+    rtLabel(f, "skip"); rtOp(f, "i", L("i"), "add", I(1)); rtJump(f, "each");
+    rtLabel(f, "handles");
+    rtSet(f, "x", G("__tx_io_ev")); rtIf(f, L("x"), "eq", I(0), "port");
+    rtOp(f, "x", L("x"), "sub", I(1)); rtCall1(f, "", "CloseHandle", L("x"));
+    rtLabel(f, "port");
+    rtSet(f, "x", G("__tx_io_ep")); rtIf(f, L("x"), "eq", I(0), "out");
+    rtOp(f, "x", L("x"), "sub", I(1)); rtCall1(f, "", "CloseHandle", L("x"));
+    rtLabel(f, "out"); rtRetVoid(f); check(f);
+}

@@ -1,0 +1,538 @@
+// 最小 HTTP/1.1 服务端（std/http_server，核心仓）：拉取式。
+//
+// 拉取式：处理请求的是调用方自己的 async 函数（太虚的函数类型没有 async 位，处理函数若作函数值传进来就不能 await）：
+//
+//   const srv = (await httpListen("127.0.0.1:8080", httpServerDefaults()))?;
+//   while (true) {
+//       const req = (await httpAccept(srv)) catch (e) { break; };   // 服务端关闭后得 Error
+//       detach handle(req);                                         // handle 是 async 函数，里面可以 await，最后 httpRespond
+//   }
+//
+// 每个连接一个读请求的任务（同一线程里由调度泵并发推进）；请求交给调用方后，这个连接等它的回应写完才读下一个（不做管线化，已到达的
+// 后续字节留着）。keep-alive 与 chunked 请求正文由 std/http_wire 的增量解析处理；HTTP/1.1 请求带 `Expect: 100-continue` 时自动回 100。
+// 超时：读请求超时（首个请求自连接建立起、后续请求自第一个字节到达起，读头与正文合计）——已收到部分请求时回 408，一个字节都没收到时
+// 直接关闭；空闲超时（两次请求之间）直接关闭；写超时限单次回应。头超上限回 431、正文超上限回 413、格式错误回 400，都关闭连接。
+// 每个请求须回应恰一次；没回应的请求让它的连接一直挂到服务端关闭。服务端不做 TLS（由网关终结）。
+// 只用于同一线程：服务端对象、请求与连接都绑定在建它的线程上。
+import { TcpListener, TcpConn, SockAddr, listenTcp, accept, read, writeAll, close, shutdownWrite, tcpListenerClose, tcpListenerAddr, peerAddr } from "./net";
+import { HttpHead, HttpHeader, HttpLimits, httpRequestParser, httpFeed, httpHeaderText, httpDefaultLimits } from "./http_wire";
+import { httpLower, httpToken, httpValueOk } from "./http_fields";
+import { deadlineAfterMs, monotonicNs } from "./deadline";
+import { unescapeComponent } from "./url";
+import { dateOf, timeOf, dayOfWeekEpoch } from "./datetime";
+
+export struct HttpServerOptions {
+    // 读请求的时限（毫秒）：首个请求自连接建立起、后续请求自第一个字节到达起，读头与正文合计。
+    readHeaderTimeoutMs: int,
+    // 两次请求之间的空闲时限（毫秒）；到时关闭连接。
+    idleTimeoutMs: int,
+    // 写一个回应的时限（毫秒）；到时关闭连接。
+    writeTimeoutMs: int,
+    // 请求头（起始行与各字段合计）的字节上限；超出回 431。
+    maxHeaderBytes: int,
+    // 请求正文（解码 chunked 之后）的字节上限；超出回 413。
+    maxBodyBytes: int,
+    // 同时打开的连接上限；到上限时暂停接受新连接。
+    maxConnections: int,
+}
+
+/// 缺省：读请求 10 秒、空闲 60 秒、写 30 秒，头 64 KiB、正文 16 MiB、同时连接 1024。
+export function httpServerDefaults(): HttpServerOptions {
+    return HttpServerOptions { readHeaderTimeoutMs: 10000, idleTimeoutMs: 60000, writeTimeoutMs: 30000, maxHeaderBytes: 65536, maxBodyBytes: 16777216, maxConnections: 1024 };
+}
+
+// 连接的读结果：0 读到一个完整请求；其余都关闭连接——1 对端关闭或连接出错、2 空闲（或一个字节都没收到就）超时、3 读请求超时（408）、
+// 4 格式错误（400）、5 头超上限（431）、6 正文超上限（413）。
+const READ_OK: int = 0;
+const READ_CLOSED: int = 1;
+const READ_IDLE: int = 2;
+const READ_TIMEOUT: int = 3;
+const READ_BAD: int = 4;
+const READ_HEADER: int = 5;
+const READ_BODY: int = 6;
+
+/// 一个连接（内部状态；调用方只经 HttpRequest 间接持有）。
+export struct HttpConn {
+    id: int,
+    tcp: TcpConn,
+    remote: SockAddr,
+    leftover: Bytes,
+    served: int,
+    outstanding: bool,
+    closed: bool,
+    reader: Future<int>?,
+    head: Ref<HttpHead>?,
+    path: string,
+    query: string,
+    body: Bytes,
+    keepAlive: bool,
+}
+
+export struct HttpServer {
+    listener: TcpListener,
+    options: HttpServerOptions,
+    conns: List<Ref<HttpConn>>,
+    nextId: int,
+    acceptor: Future<int>?,
+    waker: Future<int>?,
+    accepted: List<TcpConn>,
+    listening: bool,
+    closing: bool,
+}
+
+export struct HttpRequest {
+    method: string,
+    target: string,
+    // 路径（百分号已解码）与查询串（原样，不含问号；没有为空串）。
+    path: string,
+    query: string,
+    head: Ref<HttpHead>,
+    body: Bytes,
+    remote: SockAddr,
+    server: Ref<HttpServer>,
+    conn: Ref<HttpConn>,
+}
+
+export struct HttpResponse {
+    status: int,
+    headers: List<HttpHeader>,
+    body: Bytes,
+}
+
+/// 在 addr（如 "127.0.0.1:8080"、":8080"；端口 0 由系统分配，用 httpServerPort 取回）上监听。
+export async function httpListen(addr: string, options: HttpServerOptions): Ref<HttpServer> | Error {
+    if (options.readHeaderTimeoutMs < 1 || options.idleTimeoutMs < 1 || options.writeTimeoutMs < 1) { return err("http_server: 超时须为正数（毫秒）"); }
+    if (options.maxHeaderBytes < 256 || options.maxBodyBytes < 0 || options.maxConnections < 1) { return err("http_server: 上限不合法"); }
+    const l = (await listenTcp(addr, 128))?;
+    return new HttpServer { listener: l, options: options, conns: listNew(), nextId: 1, acceptor: None, waker: None, accepted: listNew(), listening: true,
+        closing: false };
+}
+
+/// 监听的端口。
+export function httpServerPort(srv: Ref<HttpServer>): int {
+    const a = tcpListenerAddr(srv.listener);
+    return a.port;
+}
+
+// 唤醒信号：httpAccept 等待时总带着这个长睡眠任务；处理任务回应后起了新的读请求任务、或关掉连接腾出名额时取消它，httpAccept 醒来
+// 重新收集要等的任务（线程内没有“由别人来完成”的 Future，取消即完成）。
+async function wakerTask(): int {
+    (await sleepMs(3600000)) catch (e) { return 1; };
+    return 0;
+}
+
+function wake(srv: Ref<HttpServer>): void {
+    const w = srv.waker;
+    if (w != None) { taskCancel(w); }
+}
+
+async function acceptOne(srv: Ref<HttpServer>): int {
+    const c = (await accept(srv.listener, 0)) catch (e) { return 1; };
+    listPush(srv.accepted, c);
+    return 0;
+}
+
+function limitsOf(o: HttpServerOptions): HttpLimits {
+    let limits = httpDefaultLimits();
+    limits.maxHeaderBytes = o.maxHeaderBytes;
+    limits.maxBodyBytes = o.maxBodyBytes;
+    return limits;
+}
+
+function readCode(message: string): int {
+    if (strFind(message, "body byte limit") >= 0 || strFind(message, "chunk exceeds") >= 0) { return READ_BODY; }
+    if (strFind(message, "header byte limit") >= 0 || strFind(message, "line byte limit") >= 0 || strFind(message, "field count limit") >= 0) { return READ_HEADER; }
+    return READ_BAD;
+}
+
+function deadlineIn(ms: int): int { return deadlineAfterMs(ms) catch 0; }
+
+// 连接任务：读一个完整请求进 sc；读不成而要回错误状态（408、400、431、413）时在这里回，免得占住 httpAccept。
+async function readRequest(o: HttpServerOptions, sc: Ref<HttpConn>): int {
+    const code = (await readOnce(o, sc)) catch READ_CLOSED;
+    const status = errorStatus(code);
+    if (status != 0) { (await writeError(o, sc, status)) catch (e) {}; }
+    return code;
+}
+
+// 回错误状态后关写端，再把对端已发出的字节读掉一会儿（至多 500 毫秒、1 MiB）：直接关闭时接收缓冲里还有没读的字节，系统会发 RST，
+// 对端可能来不及读到这个回应（Go 的 closeWriteAndWait 同理）。
+async function writeError(o: HttpServerOptions, sc: Ref<HttpConn>, status: int): void | Error {
+    const text = "HTTP/1.1 " + toStr(status) + " " + reason(status) + "\r\nDate: " + httpDate(nowMs()) + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    (await writeAll(sc.tcp, bytesFromStr(text), deadlineIn(o.writeTimeoutMs)))?;
+    shutdownWrite(sc.tcp)?;
+    const linger = deadlineIn(500);
+    let drained = 0;
+    while (drained < 1048576) {
+        const part = (await read(sc.tcp, 65536, linger))?;
+        if (bytesLen(part) == 0) { break; }
+        drained = drained + bytesLen(part);
+    }
+}
+
+async function readOnce(o: HttpServerOptions, sc: Ref<HttpConn>): int {
+    const parser = httpRequestParser(limitsOf(o)) catch (e) { return READ_BAD; };
+    let data = sc.leftover;
+    sc.leftover = bytesNew(0);
+    let started = bytesLen(data) > 0;
+    let deadline = deadlineIn(o.readHeaderTimeoutMs);
+    if (!started && sc.served > 0) { deadline = deadlineIn(o.idleTimeoutMs); }
+    const body = bytesNew(0);
+    let continued = false;
+    while (true) {
+        if (bytesLen(data) == 0) {
+            const got = (await read(sc.tcp, 65536, deadline)) catch (e) {
+                if (e.message == "net: timed out" && started) { return READ_TIMEOUT; }
+                if (e.message == "net: timed out") { return READ_IDLE; }
+                return READ_CLOSED;
+            };
+            if (bytesLen(got) == 0) { return READ_CLOSED; }
+            data = got;
+            if (!started) {
+                started = true;
+                if (sc.served > 0) { deadline = deadlineIn(o.readHeaderTimeoutMs); }
+            }
+        }
+        const fed = httpFeed(parser, data, false) catch (e) { return readCode(e.message); };
+        for (ev in fed.events) {
+            if (ev.kind == "headers" && !continued) {
+                continued = true;
+                const expect = httpHeaderText(parser.head, "Expect") catch (e) { return READ_BAD; };
+                if (expect.present && httpLower(expect.value) == "100-continue" && parser.head.version == "HTTP/1.1"
+                    && parser.head.bodyFraming != "none") {
+                    (await writeAll(sc.tcp, bytesFromStr("HTTP/1.1 100 Continue\r\n\r\n"), deadlineIn(o.writeTimeoutMs))) catch (e) { return READ_CLOSED; };
+                }
+            }
+            if (ev.kind == "body") { bytesAppend(body, ev.data); }
+        }
+        data = bytesSlice(data, fed.consumed, bytesLen(data) - fed.consumed);
+        if (fed.done) {
+            const parts = splitTarget(parser.head.target) catch (e) { return READ_BAD; };
+            sc.path = listGet(parts, 0);
+            sc.query = listGet(parts, 1);
+            sc.leftover = data;
+            sc.head = parser.head;
+            sc.body = body;
+            sc.keepAlive = parser.head.canReuse;
+            return READ_OK;
+        }
+    }
+    return READ_BAD;
+}
+
+// 关闭连接并从服务端的表里去掉（读请求的任务还在跑时留在表里，由 httpAccept 收割）。
+function closeConn(srv: Ref<HttpServer>, sc: Ref<HttpConn>): void {
+    if (!sc.closed) { close(sc.tcp); sc.closed = true; }
+    if (sc.reader != None) { return; }
+    const kept: List<Ref<HttpConn>> = listNew();
+    for (x in srv.conns) {
+        if (x.id != sc.id) { listPush(kept, x); }
+    }
+    srv.conns = kept;
+    wake(srv);
+}
+
+function startAcceptor(srv: Ref<HttpServer>): void {
+    if (srv.acceptor == None && srv.listening && !srv.closing && listLen(srv.conns) < srv.options.maxConnections) {
+        srv.acceptor = acceptOne(srv);
+    }
+}
+
+function reason(status: int): string {
+    if (status == 200) { return "OK"; }
+    if (status == 201) { return "Created"; }
+    if (status == 202) { return "Accepted"; }
+    if (status == 204) { return "No Content"; }
+    if (status == 206) { return "Partial Content"; }
+    if (status == 301) { return "Moved Permanently"; }
+    if (status == 302) { return "Found"; }
+    if (status == 303) { return "See Other"; }
+    if (status == 304) { return "Not Modified"; }
+    if (status == 307) { return "Temporary Redirect"; }
+    if (status == 308) { return "Permanent Redirect"; }
+    if (status == 400) { return "Bad Request"; }
+    if (status == 401) { return "Unauthorized"; }
+    if (status == 403) { return "Forbidden"; }
+    if (status == 404) { return "Not Found"; }
+    if (status == 405) { return "Method Not Allowed"; }
+    if (status == 408) { return "Request Timeout"; }
+    if (status == 409) { return "Conflict"; }
+    if (status == 413) { return "Content Too Large"; }
+    if (status == 415) { return "Unsupported Media Type"; }
+    if (status == 429) { return "Too Many Requests"; }
+    if (status == 431) { return "Request Header Fields Too Large"; }
+    if (status == 500) { return "Internal Server Error"; }
+    if (status == 501) { return "Not Implemented"; }
+    if (status == 502) { return "Bad Gateway"; }
+    if (status == 503) { return "Service Unavailable"; }
+    if (status == 504) { return "Gateway Timeout"; }
+    return "Status";
+}
+
+function errorStatus(code: int): int {
+    if (code == READ_TIMEOUT) { return 408; }
+    if (code == READ_BAD) { return 400; }
+    if (code == READ_HEADER) { return 431; }
+    if (code == READ_BODY) { return 413; }
+    return 0;
+}
+
+// 把目标拆成路径（百分号解码）与查询串；起始行已由解析器核对过形式。
+function splitTarget(target: string): List<string> | Error {
+    let rest = target;
+    if (strFind(target, "/") != 0) {
+        const scheme = strFind(target, "://");
+        if (scheme > 0) {
+            const after = strSlice(target, scheme + 3, len(target));
+            const slash = strFind(after, "/");
+            const mark = strFind(after, "?");
+            if (slash >= 0 && (mark < 0 || slash < mark)) { rest = strSlice(after, slash, len(after)); }
+            else if (mark >= 0) { rest = "/" + strSlice(after, mark, len(after)); }
+            else { rest = "/"; }
+        }
+    }
+    let raw = rest;
+    let query = "";
+    const q = strFind(rest, "?");
+    if (q >= 0) { raw = strSlice(rest, 0, q); query = strSlice(rest, q + 1, len(rest)); }
+    const out: List<string> = listNew();
+    listPush(out, unescapeComponent(raw, false)?);
+    listPush(out, query);
+    return out;
+}
+
+/// 下一个完整的请求；服务端关闭（httpShutdown）后得 Error（同时收尾余下的连接任务）。格式错误、超上限与超时的请求由服务端直接回应
+/// 并关闭连接，不交给调用方。同一时刻只应有一个任务在 httpAccept 里。
+export async function httpAccept(srv: Ref<HttpServer>): HttpRequest | Error {
+    while (true) {
+        startAcceptor(srv);
+        const waits: List<Future<int>> = listNew();
+        const owners: List<Ref<HttpConn>> = listNew();
+        let acceptAt = -1;
+        const a = srv.acceptor;
+        if (a != None) { acceptAt = 1; }
+        for (sc in srv.conns) {
+            const r = sc.reader;
+            if (r != None) { listPush(owners, sc); }
+        }
+        if (acceptAt < 0 && listLen(owners) == 0 && (srv.closing || !srv.listening)) {
+            const w = srv.waker;
+            if (w != None) {
+                taskCancel(w);
+                (await w) catch 0;
+                srv.waker = None;
+            }
+            return err("http_server: 服务端已关闭");
+        }
+        // 下标 0 是唤醒信号，有接受任务时下标 1 是它，其后是各连接的读请求任务。到连接上限且请求都在调用方手里时只等唤醒。
+        if (srv.waker == None) { srv.waker = wakerTask(); }
+        const current = srv.waker;
+        if (current != None) { listPush(waits, current); }
+        if (a != None) { listPush(waits, a); }
+        for (sc in owners) {
+            const r = sc.reader;
+            if (r != None) { listPush(waits, r); }
+        }
+        const i = taskAwaitAny(waits) catch (e) { return e; };
+        const done = listGet(waits, i);
+        const code = (await done) catch READ_CLOSED;
+        if (i == 0) {
+            srv.waker = None;
+            continue;
+        }
+        if (i == acceptAt) {
+            srv.acceptor = None;
+            if (code != 0) { srv.listening = false; continue; }
+            for (tcp in srv.accepted) {
+                if (srv.closing) { close(tcp); continue; }
+                const sc = new HttpConn { id: srv.nextId, tcp: tcp, remote: peerAddr(tcp), leftover: bytesNew(0), served: 0, outstanding: false,
+                    closed: false, reader: None, head: None, path: "", query: "", body: bytesNew(0), keepAlive: false };
+                srv.nextId = srv.nextId + 1;
+                sc.reader = readRequest(srv.options, sc);
+                listPush(srv.conns, sc);
+            }
+            srv.accepted = listNew();
+            continue;
+        }
+        let k = i - 1;
+        if (acceptAt >= 0) { k = i - 2; }
+        const sc = listGet(owners, k);
+        sc.reader = None;
+        const head = sc.head;
+        if (code == READ_OK && !srv.closing && !sc.closed && head != None) {
+            sc.head = None;
+            sc.outstanding = true;
+            const body = sc.body;
+            sc.body = bytesNew(0);
+            return HttpRequest { method: head.method, target: head.target, path: sc.path, query: sc.query, head: head, body: body,
+                remote: sc.remote, server: srv, conn: sc };
+        }
+        closeConn(srv, sc);
+    }
+    return err("http_server: unreachable accept state");
+}
+
+function noBody(status: int): bool { return status == 204 || status == 304; }
+
+function digits2(s: string, at: int): int {
+    const b = bytesFromStr(s);
+    return ((bytesGet(b, at) ?? 48) - 48) * 10 + ((bytesGet(b, at + 1) ?? 48) - 48);
+}
+
+/// HTTP 日期（IMF-fixdate，RFC 9110 §5.6.7），如 "Sun, 06 Nov 1994 08:49:37 GMT"；ms 为 Unix 纪元毫秒（UTC）。
+export function httpDate(ms: int): string {
+    const days = "ThuFriSatSunMonTueWed";
+    const months = "JanFebMarAprMayJunJulAugSepOctNovDec";
+    const d = dateOf(ms);
+    let month = digits2(d, 5) - 1;
+    if (month < 0 || month > 11) { month = 0; }
+    const w = dayOfWeekEpoch(ms);
+    return strSlice(days, w * 3, w * 3 + 3) + ", " + strSlice(d, 8, 10) + " " + strSlice(months, month * 3, month * 3 + 3) + " " + strSlice(d, 0, 4)
+    + " " + timeOf(ms) + " GMT";
+}
+
+/// 回应 req（每个请求恰一次）：状态码 200..999；按正文长度加 Content-Length（204、304 不带正文），HEAD 请求不发正文；调用方没给 Date
+/// 时补上。Content-Length、Transfer-Encoding、Connection 由服务端生成，调用方给了得错误（请求仍算未回应）。keep-alive 时接着读这个
+/// 连接的下一个请求，否则关闭它。
+export async function httpRespond(req: HttpRequest, resp: HttpResponse): void | Error {
+    const sc = req.conn;
+    const srv = req.server;
+    if (!sc.outstanding) { return err("http_server: 这个请求已经回应过"); }
+    if (resp.status < 200 || resp.status > 999) { return err("http_server: 状态码须为 200..999"); }
+    let dated = false;
+    for (h in resp.headers) {
+        const lower = httpLower(h.name);
+        if (!httpToken(h.name) || !httpValueOk(h.value)) { return err("http_server: 回应头不合法：" + h.name); }
+        if (lower == "content-length" || lower == "transfer-encoding" || lower == "connection") { return err("http_server: " + h.name + " 由服务端生成"); }
+        if (lower == "date") { dated = true; }
+    }
+    sc.outstanding = false;
+    const keep = sc.keepAlive && !srv.closing && !sc.closed;
+    const out = bytesFromStr("HTTP/1.1 " + toStr(resp.status) + " " + reason(resp.status) + "\r\n");
+    if (!dated) { bytesAppend(out, bytesFromStr("Date: " + httpDate(nowMs()) + "\r\n")); }
+    for (h in resp.headers) {
+        bytesAppend(out, bytesFromStr(h.name + ": "));
+        bytesAppend(out, h.value);
+        bytesAppend(out, bytesFromStr("\r\n"));
+    }
+    if (!noBody(resp.status)) { bytesAppend(out, bytesFromStr("Content-Length: " + toStr(bytesLen(resp.body)) + "\r\n")); }
+    if (!keep) { bytesAppend(out, bytesFromStr("Connection: close\r\n")); }
+    bytesAppend(out, bytesFromStr("\r\n"));
+    if (req.method != "HEAD" && !noBody(resp.status)) { bytesAppend(out, resp.body); }
+    if (sc.closed) {
+        closeConn(srv, sc);
+        return err("http_server: 连接已关闭");
+    }
+    (await writeAll(sc.tcp, out, deadlineIn(srv.options.writeTimeoutMs))) catch (e) { closeConn(srv, sc); return e; };
+    if (!keep || srv.closing) { closeConn(srv, sc); return; }
+    sc.served = sc.served + 1;
+    sc.reader = readRequest(srv.options, sc);
+    wake(srv);
+}
+
+/// 优雅关闭：停止接受新连接，在等请求的连接立即关闭，已交给调用方的请求回应完再关；到 deadline（std/deadline 的绝对时刻，0 不设）
+/// 仍没回应的强行关闭。之后 httpAccept 得 Error。
+export async function httpShutdown(srv: Ref<HttpServer>, deadline: int): void | Error {
+    srv.closing = true;
+    if (srv.listening) { tcpListenerClose(srv.listener); srv.listening = false; }
+    for (sc in srv.conns) {
+        if (!sc.outstanding && !sc.closed) { close(sc.tcp); sc.closed = true; }
+    }
+    while (true) {
+        let busy = 0;
+        for (sc in srv.conns) {
+            if (sc.outstanding && !sc.closed) { busy = busy + 1; }
+        }
+        if (busy == 0) { break; }
+        if (deadline > 0 && (monotonicNs() catch deadline) >= deadline) { break; }
+        (await sleepMs(5))?;
+    }
+    const kept: List<Ref<HttpConn>> = listNew();
+    for (sc in srv.conns) {
+        if (!sc.closed) { close(sc.tcp); sc.closed = true; }
+        if (sc.reader != None) { listPush(kept, sc); }
+    }
+    srv.conns = kept;
+    wake(srv);
+}
+
+// ---------------------------------------------------------------------------
+// 路由辅助：只给路由名与路径参数，分派由调用方 switch（避开函数值）。
+// ---------------------------------------------------------------------------
+
+export struct HttpRoute { method: string, segments: List<string>, name: string }
+export struct HttpRouter { routes: List<HttpRoute> }
+export struct HttpMatch {
+    // 匹配到的路由名；没有为空串——路径不符时 allow 为空（回 404），方法不符时 allow 列出这个路径允许的方法（回 405 并带 Allow 头）。
+    name: string,
+    params: Map<string, string>,
+    allow: List<string>,
+}
+
+export function httpRouter(): Ref<HttpRouter> {
+    return new HttpRouter { routes: listNew() };
+}
+
+function segmentsOf(path: string): List<string> {
+    const out: List<string> = listNew();
+    for (s in strSplit(path, "/")) {
+        if (len(s) > 0) { listPush(out, s); }
+    }
+    return out;
+}
+
+/// 登记一条路由：pattern 以 / 开头，段可以是字面量、`{名字}`（一段）或末段 `*`（余下全部，参数名 "*"）；method 为 "*" 时不限方法。
+export function httpRoute(r: Ref<HttpRouter>, method: string, pattern: string, name: string): void | Error {
+    if (strFind(pattern, "/") != 0) { return err("http_server: 路由模式须以 / 开头"); }
+    if (len(name) == 0) { return err("http_server: 路由名不能为空"); }
+    if (method != "*" && !httpToken(method)) { return err("http_server: 方法名不合法"); }
+    const segs = segmentsOf(pattern);
+    let i = 0;
+    while (i < listLen(segs)) {
+        if (listGet(segs, i) == "*" && i != listLen(segs) - 1) { return err("http_server: * 只能是最后一段"); }
+        i = i + 1;
+    }
+    listPush(r.routes, HttpRoute { method: method, segments: segs, name: name });
+}
+
+function matchPath(route: HttpRoute, segs: List<string>, params: Map<string, string>): bool {
+    let i = 0;
+    while (i < listLen(route.segments)) {
+        const p = listGet(route.segments, i);
+        if (p == "*") {
+            let rest = "";
+            let j = i;
+            while (j < listLen(segs)) {
+                if (j > i) { rest = rest + "/"; }
+                rest = rest + listGet(segs, j);
+                j = j + 1;
+            }
+            mapSet(params, "*", rest);
+            return true;
+        }
+        if (i >= listLen(segs)) { return false; }
+        const s = listGet(segs, i);
+        if (len(p) >= 2 && strFind(p, "{") == 0 && strFind(p, "}") == len(p) - 1) {
+            mapSet(params, strSlice(p, 1, len(p) - 1), s);
+        } else if (p != s) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return i == listLen(segs);
+}
+
+/// 按登记的先后匹配 req：第一个路径与方法都符的路由胜出（HEAD 请求也匹配 GET 路由）。
+export function httpMatch(r: Ref<HttpRouter>, req: HttpRequest): HttpMatch {
+    const segs = segmentsOf(req.path);
+    const allow: List<string> = listNew();
+    for (route in r.routes) {
+        const params: Map<string, string> = mapNew();
+        if (!matchPath(route, segs, params)) { continue; }
+        if (route.method == "*" || route.method == req.method || (req.method == "HEAD" && route.method == "GET")) {
+            return HttpMatch { name: route.name, params: params, allow: listNew() };
+        }
+        listPush(allow, route.method);
+    }
+    return HttpMatch { name: "", params: mapNew(), allow: allow };
+}

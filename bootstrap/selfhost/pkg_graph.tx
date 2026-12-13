@@ -1,0 +1,380 @@
+// 包图（包管理试验版，第四、五节）：从编译入口所在目录向上找最近的
+// pkg.tx 作主项目；主项目的 deps 及其依赖的 deps 逐个找目录：主项目的 replace 给了本地目录就用它（依赖里写的 replace 一律不看），
+// 否则按锁（其次清单）里的版本指向本地缓存 <缓存根>/src/<路径>@<版本>/（beta3-pkg-get-v0.1；缓存里没有时报 3038 并提示 taixu pkg get）；
+// 主项目有 vendor/taixu-vendor.txt 时改从 vendor/<路径>/ 取，版本须与 vendor 清单一致。
+// 每个依赖目录须有 pkg.tx 且 name 等于被依赖的路径。导入一个包路径时按最长前缀（以“/”为界）匹配包图里的包，
+// 只许导入本包声明过的依赖或本包自己。
+//
+// 读文件、判存在由调用方传入（驱动传入走覆盖层与信任根的版本，检查与构建同一套规则）。路径一律为调用方的规范形。
+import { TOOLCHAIN_VERSION } from "./toolchain";
+import { pkgCacheRoot, pkgCacheSrc, pkgLockVersions, pkgLockCaps, pkgVendorVersions, PKG_VENDOR_DIR, PKG_VENDOR_LIST } from "./pkg_cache";
+import { PkgManifest, PkgDiag, PKG_MANIFEST_FILE, pkgReadManifest, pkgSemver, pkgSemverCompare, pkgManifestEmpty } from "./pkg_manifest";
+
+export const PKG_DIAG_GRAPH: int = 3038;
+// 从入口目录向上找 pkg.tx 的层数上限。
+const PKG_ROOT_SEARCH: int = 32;
+
+export struct PkgGraphDiag {
+    file: string,
+    line: int,
+    col: int,
+    code: int,
+    message: string,
+}
+
+const PKG_LOCK_NAME: string = "taixu.lock";
+
+export struct PkgNode {
+    name: string,
+    root: string,
+    // 联网取得的包为锁或清单里的版本；本地替代与主项目为 "local"。
+    version: string,
+    // 清单里声明的敏感能力。
+    caps: List<string>,
+    deps: List<string>,
+}
+
+export struct PkgGraph {
+    active: bool,
+    mainRoot: string,
+    manifestFile: string,
+    nodes: List<PkgNode>,
+    diags: List<PkgGraphDiag>,
+    // 被某个包依赖、但主项目没有给出本地来源的路径（taixu pkg add 据此只补 replace）。
+    missing: List<string>,
+    // 与 missing 一一对应：缺的是哪个版本（本地替代缺失时为空串）；taixu pkg get 据此取包。
+    missingVersion: List<string>,
+}
+
+export struct PkgResolution {
+    // 解析出的模块文件（不带目标后缀，含 .tx）；失败时为空串，code／message 给出原因。
+    path: string,
+    root: string,
+    rel: string,
+    code: int,
+    message: string,
+}
+
+export function pkgGraphEmpty(): Ref<PkgGraph> {
+    return new PkgGraph { active: false, mainRoot: "", manifestFile: "", nodes: listNew(), diags: listNew(), missing: listNew(), missingVersion: listNew() };
+}
+
+function parentDir(p: string): string {
+    let cut = -1;
+    let i = 0;
+    while (i < len(p)) {
+        if ((byteAt(p, i) catch 0) == 47) { cut = i; }
+        i = i + 1;
+    }
+    if (cut < 0) { return ""; }
+    if (cut == 0) { return "/"; }
+    return strSlice(p, 0, cut);
+}
+
+function joinPath(dir: string, name: string): string {
+    if (len(dir) == 0) { return name; }
+    if (dir == "/") { return "/" + name; }
+    return dir + "/" + name;
+}
+
+function addDiag(g: Ref<PkgGraph>, file: string, d: PkgDiag): void {
+    listPush(g.diags, PkgGraphDiag { file: file, line: d.line, col: d.col, code: d.code, message: d.message });
+}
+
+function graphFail(g: Ref<PkgGraph>, file: string, line: int, col: int, message: string): void {
+    listPush(g.diags, PkgGraphDiag { file: file, line: line, col: col, code: PKG_DIAG_GRAPH, message: message });
+}
+
+function readManifestAt(g: Ref<PkgGraph>, file: string, read: (string) => string?): Ref<PkgManifest>? {
+    const src = read(file);
+    if (src == None) {
+        graphFail(g, file, 1, 1, "读不了 " + file);
+        return None;
+    }
+    const m = pkgReadManifest(src ?? "");
+    for (d in m.diags) { addDiag(g, file, d); }
+    if (listLen(m.diags) > 0) { return None; }
+    return m;
+}
+
+/// 载入包图。entryDir 为编译入口所在目录（绝对、规范形）；没有找到 pkg.tx 时返回 active 为假的空图（不报错，行为同没有包管理）。
+/// grant：读一个依赖目录之前调用（驱动据此把它纳入只读信任根；为假时按目录不可见处理）。
+// taixu pkg get 重算版本时忽略 vendor（vendor 由 taixu pkg vendor 另行更新，同 go get 不动 vendor）。
+let ignoreVendor: bool = false;
+export function pkgGraphIgnoreVendor(on: bool): void { ignoreVendor = on; }
+
+// 联网依赖的清单声明的能力须是锁里确认过的（防投毒设计第五节：锁记下确认时的能力，升级后有新增须重新确认）；taixu pkg get 自己
+// 重算时不核对（由它做确认）。不符报 3039。
+let ignoreApproval: bool = false;
+export function pkgGraphIgnoreApproval(on: bool): void { ignoreApproval = on; }
+
+// "主.次" 的数值比较；a 高于 b 得真。格式已由清单解析核对。
+function newerMinor(a: string, b: string): bool {
+    const x = strSplit(a, ".");
+    const y = strSplit(b, ".");
+    const xm = digits(listGet(x, 0) catch "0");
+    const ym = digits(listGet(y, 0) catch "0");
+    if (xm != ym) { return xm > ym; }
+    return digits(listGet(x, 1) catch "0") > digits(listGet(y, 1) catch "0");
+}
+
+function digits(t: string): int {
+    let n = 0;
+    let i = 0;
+    while (i < len(t)) {
+        const c = byteAt(t, i) catch 48;
+        if (c < 48 || c > 57) { return n; }
+        n = n * 10 + c - 48;
+        i = i + 1;
+    }
+    return n;
+}
+
+// 工具链的“主.次”（"0.3.0-beta.3" → "0.3"）。
+function toolchainMinor(): string {
+    const parts = strSplit(TOOLCHAIN_VERSION, ".");
+    return (listGet(parts, 0) catch "0") + "." + (listGet(parts, 1) catch "0");
+}
+
+// 清单的 langMin 高于当前工具链时报 3038。
+function checkLangMin(g: Ref<PkgGraph>, file: string, m: Ref<PkgManifest>): void {
+    if (len(m.langMin) == 0) { return; }
+    if (newerMinor(m.langMin, toolchainMinor())) {
+        graphFail(g, file, 1, 1, m.name + " 需要太虚 " + m.langMin + " 以上（langMin），当前工具链是 " + TOOLCHAIN_VERSION + "：升级工具链");
+    }
+}
+
+export function pkgGraphLoad(entryDir: string, exists: (string) => bool, read: (string) => string?, norm: (string) => string, grant: (string) => bool): Ref<PkgGraph> {
+    const g = pkgGraphEmpty();
+    let dir = entryDir;
+    let depth = 0;
+    let found = "";
+    while (depth < PKG_ROOT_SEARCH) {
+        const f = joinPath(dir, PKG_MANIFEST_FILE);
+        if (exists(f)) { found = f; break; }
+        const up = parentDir(dir);
+        if (up == dir || len(up) == 0) { break; }
+        dir = up;
+        depth = depth + 1;
+    }
+    if (len(found) == 0) { return g; }
+    g.active = true;
+    g.mainRoot = dir;
+    g.manifestFile = found;
+    const top = readManifestAt(g, found, read);
+    if (top == None) { return g; }
+    if (top != None) { checkLangMin(g, found, top ?? pkgManifestEmpty()); }
+    const mm = top ?? new PkgManifest { name: "", version: "", langMin: "", caps: listNew(), deps: listNew(), replaces: listNew(), diags: listNew() };
+    const mainDeps: List<string> = listNew();
+    for (d in mm.deps) { listPush(mainDeps, d.path); }
+    listPush(g.nodes, PkgNode { name: mm.name, root: dir, version: "local", caps: mm.caps, deps: mainDeps });
+    // 替代表：路径 → 目录（相对主项目根）。
+    const replaceDir: Map<string, string> = mapNew();
+    for (r in mm.replaces) {
+        mapSet(replaceDir, r.path, norm(joinPath(dir, r.dir)));
+        if (r.path == mm.name) { graphFail(g, found, r.line, r.col, "不能替代主项目自己（" + r.path + "）"); }
+    }
+    // 广度优先：待载入的依赖（路径、声明它的清单文件与行列）。
+    const queue: List<string> = listNew();
+    const queueFile: List<string> = listNew();
+    const queueLine: List<int> = listNew();
+    const queueCol: List<int> = listNew();
+    const queueVer: List<string> = listNew();
+    for (d in mm.deps) {
+        listPush(queue, d.path); listPush(queueFile, found); listPush(queueLine, d.line); listPush(queueCol, d.col); listPush(queueVer, d.version);
+    }
+    // 锁里记的版本优先于清单里声明的（版本只在显式升级时变）；缓存根取不到时联网的依赖一律算缺。
+    const lockText = read(joinPath(dir, PKG_LOCK_NAME)) ?? "";
+    const locked = pkgLockVersions(lockText);
+    const approved = pkgLockCaps(lockText);
+    const cache = pkgCacheRoot();
+    // 有 vendor 清单时，没有本地替代的依赖一律从 <主项目>/vendor/<路径>/ 取，版本须与清单一致（同 Go 有 vendor 目录时的 -mod=vendor）。
+    const vendorText = read(joinPath(dir, PKG_VENDOR_LIST));
+    const vendored = vendorText != None && !ignoreVendor;
+    const vendor = pkgVendorVersions(vendorText ?? "");
+    const loaded: Map<string, int> = mapNew();
+    mapSet(loaded, mm.name, 1);
+    let qi = 0;
+    while (qi < listLen(queue)) {
+        const path = listGet(queue, qi) catch "";
+        const from = listGet(queueFile, qi) catch "";
+        const line = listGet(queueLine, qi) catch 1;
+        const col = listGet(queueCol, qi) catch 1;
+        const declared = listGet(queueVer, qi) catch "";
+        qi = qi + 1;
+        if (mapHas(loaded, path)) { continue; }
+        mapSet(loaded, path, 1);
+        let rdir = mapGet(replaceDir, path) ?? "";
+        let version = "local";
+        if (len(rdir) == 0) {
+            // 锁里的版本与声明它的清单要求的版本取较高的（最小版本选择的结果在锁里；清单改高后未重新取包时会落到缓存缺失，提示 pkg get）。
+            version = mapGet(locked, path) ?? declared;
+            if (pkgSemver(version) && pkgSemver(declared) && pkgSemverCompare(declared, version) > 0) { version = declared; }
+            if (len(version) == 0 || version == "local") {
+                listPush(g.missing, path); listPush(g.missingVersion, "");
+                graphFail(g, from, line, col, "依赖 " + path + " 没有版本也没有本地来源：在 deps 里写版本，或在主项目 " + found + " 的 replace 里给出目录"
+                    + "（依赖里写的 replace 不生效）");
+                continue;
+            }
+            if (vendored) {
+                const have = mapGet(vendor, path) ?? "";
+                if (have != version) {
+                    let why = "不在 vendor 里";
+                    if (len(have) > 0) { why = "在 vendor 里是 " + have; }
+                    graphFail(g, from, line, col, "依赖 " + path + "@" + version + " " + why + "：运行 taixu pkg vendor 更新 vendor 目录（或删掉 "
+                        + joinPath(dir, PKG_VENDOR_LIST) + " 改用本地缓存）");
+                    continue;
+                }
+                rdir = norm(joinPath(joinPath(dir, PKG_VENDOR_DIR), path));
+            }
+            const cdir = pkgCacheSrc(cache, path, version);
+            if (vendored) {
+                // 已在上面定下 vendor 目录。
+            } else if (len(cache) == 0 || !exists(joinPath(cdir, PKG_MANIFEST_FILE))) {
+                listPush(g.missing, path); listPush(g.missingVersion, version);
+                graphFail(g, from, line, col, "依赖 " + path + "@" + version + " 还不在本地缓存里：运行 taixu pkg get 取包"
+                    + "（或在主项目 " + found + " 的 replace 里给出本地目录）");
+                continue;
+            }
+            if (!vendored) { rdir = norm(cdir); }
+        }
+        const depFile = joinPath(rdir, PKG_MANIFEST_FILE);
+        const granted = grant(rdir);
+        if (!granted || !exists(depFile)) {
+            graphFail(g, from, line, col, "依赖 " + path + " 的目录 " + rdir + " 里没有 pkg.tx");
+            continue;
+        }
+        const dm = readManifestAt(g, depFile, read);
+        if (dm == None) { continue; }
+        const m = dm ?? mm;
+        checkLangMin(g, depFile, m);
+        if (version != "local" && !ignoreApproval) {
+            const ok = "," + (mapGet(approved, path) ?? "") + ",";
+            for (cap in m.caps) {
+                if (strFind(ok, "," + cap + ",") < 0) {
+                    addDiag(g, depFile, PkgDiag { code: 3039, line: 1, col: 1, message: path + "@" + version + " 声明了能力 " + cap
+                            + "，但锁里没有确认过：运行 taixu pkg get --allow " + path + "=" + cap + "（确认它确实需要之后）" });
+                }
+            }
+        }
+        if (m.name != path) {
+            graphFail(g, depFile, 1, 1, "这份清单的 name 是 " + m.name + "，与被依赖的路径 " + path + " 不同（目录指错了？）");
+            continue;
+        }
+        const deps: List<string> = listNew();
+        for (d in m.deps) {
+            listPush(deps, d.path);
+            listPush(queue, d.path); listPush(queueFile, depFile); listPush(queueLine, d.line); listPush(queueCol, d.col); listPush(queueVer, d.version);
+        }
+        listPush(g.nodes, PkgNode { name: path, root: rdir, version: version, caps: m.caps, deps: deps });
+    }
+    checkCycles(g);
+    return g;
+}
+
+// 包级循环依赖报 3009（同模块循环导入）。
+function checkCycles(g: Ref<PkgGraph>): void {
+    const state: Map<string, int> = mapNew();
+    for (n in g.nodes) { visitNode(g, n.name, state, listNew()); }
+}
+
+function nodeOf(g: Ref<PkgGraph>, name: string): int {
+    let i = 0;
+    while (i < listLen(g.nodes)) {
+        if ((listGet(g.nodes, i) catch PkgNode { name: "", root: "", version: "", caps: listNew(), deps: listNew() }).name == name) { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+function visitNode(g: Ref<PkgGraph>, name: string, state: Map<string, int>, stack: List<string>): void {
+    const s = mapGet(state, name) ?? 0;
+    if (s == 2) { return; }
+    if (s == 1) {
+        let chain = "";
+        let on = false;
+        for (x in stack) {
+            if (x == name) { on = true; }
+            if (on) { chain = chain + x + " → "; }
+        }
+        listPush(g.diags, PkgGraphDiag { file: g.manifestFile, line: 1, col: 1, code: 3009, message: "包循环依赖：" + chain + name });
+        return;
+    }
+    const i = nodeOf(g, name);
+    if (i < 0) { return; }
+    mapSet(state, name, 1);
+    listPush(stack, name);
+    for (d in (listGet(g.nodes, i) catch PkgNode { name: "", root: "", version: "", caps: listNew(), deps: listNew() }).deps) { visitNode(g, d, state, stack); }
+    const last = listTryPop(stack);
+    mapSet(state, name, 2);
+}
+
+/// 包路径形态的导入说明（第一段含“.”、不以 ./ ../ / 开头）。std/、gui/ 等第一段不含点的留给工具链。
+export function pkgSpecLike(spec: string): bool {
+    if (len(spec) == 0 || strFind(spec, "/") == 0 || strFind(spec, "./") == 0 || strFind(spec, "../") == 0) { return false; }
+    let first = spec;
+    const slash = strFind(spec, "/");
+    if (slash >= 0) { first = strSlice(spec, 0, slash); }
+    return strFind(first, ".") > 0;
+}
+
+// 文件 path 所属的包（根是 path 的前缀、取最长的那个）；不在任何包里得 -1。
+/// 路径所属的包（包图节点下标，0 为主项目）；不在任何包里得 -1。
+export function pkgOwnerOf(g: Ref<PkgGraph>, path: string): int { return ownerOf(g, path); }
+
+function ownerOf(g: Ref<PkgGraph>, path: string): int {
+    let best = -1;
+    let bestLen = -1;
+    let i = 0;
+    while (i < listLen(g.nodes)) {
+        const n = listGet(g.nodes, i) catch PkgNode { name: "", root: "", version: "", caps: listNew(), deps: listNew() };
+        const r = n.root;
+        if ((path == r || strFind(path, r + "/") == 0) && len(r) > bestLen) { best = i; bestLen = len(r); }
+        i = i + 1;
+    }
+    return best;
+}
+
+/// 解析包路径导入：importerPath 为导入方模块（绝对、规范形）。
+export function pkgResolve(g: Ref<PkgGraph>, spec: string, importerPath: string): PkgResolution {
+    if (!g.active) {
+        return PkgResolution { path: "", root: "", rel: "", code: 3008, message: "导入包路径 '" + spec + "' 需要项目的 pkg.tx（试验版的包管理：在项目根写 pkg.tx，见 taixu pkg init）" };
+    }
+    // 最长前缀（以“/”为界）。
+    let best = -1;
+    let bestLen = -1;
+    let i = 0;
+    while (i < listLen(g.nodes)) {
+        const n = listGet(g.nodes, i) catch PkgNode { name: "", root: "", version: "", caps: listNew(), deps: listNew() };
+        if ((spec == n.name || strFind(spec, n.name + "/") == 0) && len(n.name) > bestLen) { best = i; bestLen = len(n.name); }
+        i = i + 1;
+    }
+    if (best < 0) {
+        return PkgResolution { path: "", root: "", rel: "", code: 3008, message: "包路径 '" + spec + "' 不在依赖里：在 " + g.manifestFile + " 的 deps 里加上它（写版本后运行 taixu pkg get，或写 local 并在 replace 里给出本地目录）" };
+    }
+    const target = listGet(g.nodes, best) catch PkgNode { name: "", root: "", version: "", caps: listNew(), deps: listNew() };
+    const owner = ownerOf(g, importerPath);
+    if (owner < 0) {
+        return PkgResolution { path: "", root: "", rel: "", code: 3008, message: "这个模块不属于项目里的任何包，不能导入包路径 '" + spec + "'" };
+    }
+    const own = listGet(g.nodes, owner) catch target;
+    let allowed = own.name == target.name;
+    for (d in own.deps) { if (d == target.name) { allowed = true; } }
+    if (!allowed) {
+        return PkgResolution { path: "", root: "", rel: "", code: 3008, message: "包 " + own.name + " 没有声明依赖 " + target.name + "，不能导入 '" + spec + "'（在它的 pkg.tx 的 deps 里加上）" };
+    }
+    if (spec == target.name) {
+        return PkgResolution { path: "", root: "", rel: "", code: 3008, message: "导入须指到包里的模块，如 '" + target.name + "/模块名'" };
+    }
+    const rel = strSlice(spec, len(target.name) + 1, len(spec));
+    let p = joinPath(target.root, rel);
+    if (len(p) < 3 || strSlice(p, len(p) - 3, len(p)) != ".tx") { p = p + ".tx"; }
+    return PkgResolution { path: p, root: target.root, rel: rel, code: 0, message: "" };
+}
+
+/// 包图里各包的根目录（LSP／MCP 据此把依赖目录纳入只读信任根）。
+export function pkgGraphRoots(g: Ref<PkgGraph>): List<string> {
+    const out: List<string> = listNew();
+    for (n in g.nodes) { listPush(out, n.root); }
+    return out;
+}

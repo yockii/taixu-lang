@@ -1,0 +1,277 @@
+// 依赖包的敏感能力核对（第三、六节）。
+// 输入：语义分析记下的带所属的引用边（semamirror 的 smCap*）、驱动的模块路径（下标同语义分析的模块号）、标准库根与包图。
+// 从程序入口出发——main、主项目自己的 test 块、全部模块初始化（运行期每个已载入模块都执行）——沿“引用了函数”的边广度优先求实际
+// 引用到的函数（直接调用与取函数值都算；接口在装箱处已绑定到具体实现）。对属于依赖包（非主项目、非标准库）的被引用函数与模块初始化，
+// 看它直接用到的能力：内建按表映射，外部函数声明为 ffi，标准库函数的能力由下面的标注表给出、未标注的沿标准库自身的边推导。
+// 不在该包清单 caps 里的报 3039，给出包名、能力与调用链。只核对包自己的源码：使用方传进去的函数值算使用方的引用。
+// 主项目与标准库不核对（主项目即使用方；标准库随工具链、受信任）。
+import { smCapEdgeList, smCapFnModules, smCapFnNames, smCapExternNames, smCapTestModules, smCapMainFn, smBuiltinId } from "../semamirror";
+import { PkgGraph, PkgNode, pkgOwnerOf } from "./pkg_graph";
+
+export const PKG_DIAG_CAPS: int = 3039;
+
+export struct PkgCapProblem { file: string, line: int, col: int, message: string }
+
+// 一处能力使用：哪个依赖包（包图节点下标与名字）、哪项能力、是否已声明、位置与从入口来的调用链。
+export struct PkgCapUse { pkg: int, pkgName: string, cap: string, declared: bool, file: string, line: int, col: int, chain: string }
+
+// 内建 → 能力。embedBytes 另由“依赖的嵌入只许读本包目录”一条处理，这里不计。
+const BUILTIN_CAPS: []string = [
+    "readFile fs.read", "readFileBytes fs.read", "listDir fs.read", "entryKind fs.read", "fileSize fs.read",
+    "writeFile fs.write", "writeFileBytes fs.write", "makeDir fs.write", "removeFile fs.write", "writeExecutable fs.write",
+    "getEnv env.read", "setEnv env.write",
+    "runProcess proc.spawn", "procSpawn proc.spawn", "procSpawnLimited proc.spawn",
+    "ffiMem ffi.mem", "ffiMemOf ffi.mem", "ffiMemRead ffi.mem", "ffiMemReadInto ffi.mem", "ffiMemWrite ffi.mem", "ffiMemGet ffi.mem",
+    "ffiMemSet ffi.mem", "ffiMemUtf16 ffi.mem", "ffiMemUtf8 ffi.mem", "ffiMemEnd ffi.mem",
+];
+
+// 标准库函数的能力标注（“模块/函数 能力…”，模块为相对标准库 src 的路径去掉 .tx）。命中即用标注、不再往下推；
+// 未列出的标准库函数按它引用的内建与标准库函数推导。外部函数在标准库里不直接计（经下列入口函数标注）。
+const STD_CAPS: []string = [
+    "fs/fsExists fs.read", "fs/statSize fs.read", "fs/statIsDir fs.read", "fs/cwd fs.read", "fs/readDir fs.read", "fs/fsReadAll fs.read",
+    "fs/fsReadLines fs.read", "fs/fsMkdir fs.write", "fs/fsMkdirs fs.write", "fs/fsRemove fs.write", "fs/fsRename fs.write", "fs/fsWriteAll fs.write",
+    "file/fileOpen fs.read fs.write", "file/fileRead fs.read", "file/fileWrite fs.write", "file/fileSeek", "file/fileClose",
+    "dir/makeDirAll fs.write",
+    "os/getenv env.read", "os/getenvOr env.read", "os/setenv env.write", "os/argsLen", "os/args", "os/argAt",
+    // 异步 std/net（异步套接字 S7）：建连与发报文算联网，监听、accept 与绑定 UDP 算监听；读写与关闭作用在已有的连接上，不另计。
+    "net/connectTcp net.connect", "net/listenTcp net.listen", "net/accept net.listen", "net/bindUdp net.listen", "net/sendTo net.connect",
+    "net/recvFrom", "net/read", "net/readFull", "net/writeAll", "net/shutdownWrite", "net/close", "net/closeListener", "net/closeUdp",
+    "net_socket/socketConnect net.connect", "net_socket/socketConnectScoped net.connect",
+    "dns/dnsResolve net.connect", "dns_stub/dnsStubResolve net.connect",
+    // 取页按环境变量选代理（读环境变量是实现细节），对调用方只算联网。
+    "conn/connOpen net.connect", "conn/connOpenRoute net.connect", "conn/connOpenProxied net.connect",
+    "fetch/fetch net.connect", "fetch/fetchWith net.connect", "fetch/fetchUntil net.connect",
+];
+
+struct Ctx {
+    g: Ref<PkgGraph>,
+    paths: List<string>,
+    stdRoot: string,
+    edges: List<int>,
+    fnMod: List<int>,
+    fnName: List<string>,
+    // 所属 → 它的边在 edges 里的起点（每条 6 个整数）。
+    byOwner: Map<string, List<int>>,
+    builtinCap: Map<int, string>,
+    builtinName: Map<int, string>,
+    stdCap: Map<string, string>,
+    stdMemo: Map<int, string>,
+    modPkg: List<int>,
+}
+
+function ownerKey(k: int, a: int): string { return toStr(k) + ":" + toStr(a); }
+
+function edgesOf(c: Ref<Ctx>, key: string): List<int> {
+    const none: List<int> = listNew();
+    return mapGet(c.byOwner, key) ?? none;
+}
+
+function isStdPath(c: Ref<Ctx>, path: string): bool {
+    if (path == "<prelude>") { return true; }
+    return len(c.stdRoot) > 0 && strFind(path, c.stdRoot + "/") == 0;
+}
+
+// 模块号 → 包图节点（标准库与不在包里的为 -1）。
+function packageOfModule(c: Ref<Ctx>, mod: int): int { return listGet(c.modPkg, mod) catch -1; }
+
+function stdKey(c: Ref<Ctx>, mod: int, name: string): string {
+    const path = listGet(c.paths, mod) catch "";
+    if (len(c.stdRoot) == 0 || strFind(path, c.stdRoot + "/") != 0) { return ""; }
+    let rel = strSlice(path, len(c.stdRoot) + 1, len(path));
+    if (len(rel) > 3 && strSlice(rel, len(rel) - 3, len(rel)) == ".tx") { rel = strSlice(rel, 0, len(rel) - 3); }
+    // 泛型实例名 name#T…：按模板名查。
+    let base = name;
+    const hash = strFind(name, "#");
+    if (hash > 0) { base = strSlice(name, 0, hash); }
+    return rel + "/" + base;
+}
+
+function addCaps(set: string, more: string): string {
+    let out = set;
+    for (cap in strSplit(more, " ")) {
+        if (len(cap) == 0) { continue; }
+        let has = false;
+        for (x in strSplit(out, " ")) { if (x == cap) { has = true; } }
+        if (!has) { if (len(out) > 0) { out = out + " "; } out = out + cap; }
+    }
+    return out;
+}
+
+// 标准库函数的能力（空格分隔）。推导中的函数先记空串，打断递归。
+function stdCaps(c: Ref<Ctx>, fi: int): string {
+    if (mapHas(c.stdMemo, fi)) { return mapGet(c.stdMemo, fi) ?? ""; }
+    const key = stdKey(c, listGet(c.fnMod, fi) catch -1, listGet(c.fnName, fi) catch "");
+    if (mapHas(c.stdCap, key)) {
+        const v = mapGet(c.stdCap, key) ?? "";
+        mapSet(c.stdMemo, fi, v);
+        return v;
+    }
+    mapSet(c.stdMemo, fi, "");
+    let caps = "";
+    for (at in edgesOf(c, ownerKey(1, fi))) {
+        const tk = listGet(c.edges, at + 2) catch 0;
+        const ti = listGet(c.edges, at + 3) catch 0;
+        if (tk == 3) { caps = addCaps(caps, mapGet(c.builtinCap, ti) ?? ""); }
+        if (tk == 2 && isStdPath(c, listGet(c.paths, listGet(c.fnMod, ti) catch -1) catch "")) { caps = addCaps(caps, stdCaps(c, ti)); }
+    }
+    mapSet(c.stdMemo, fi, caps);
+    return caps;
+}
+
+function ownerName(c: Ref<Ctx>, k: int, a: int): string {
+    if (k == 1) {
+        const n = listGet(c.fnName, a) catch "?";
+        if (len(n) == 0) { return "<闭包>"; }
+        return n;
+    }
+    if (k == 2) { return "test 块"; }
+    const path = listGet(c.paths, a) catch "?";
+    return path + " 的模块初始化";
+}
+
+function ownerModule(c: Ref<Ctx>, k: int, a: int, testMods: List<int>): int {
+    if (k == 1) { return listGet(c.fnMod, a) catch -1; }
+    if (k == 2) { return listGet(testMods, a) catch -1; }
+    return a;
+}
+
+/// 核对：取每个（包, 能力）未声明的第一处报出；包图只有主项目（没有依赖）时不做任何事。
+export function pkgCapCheck(g: Ref<PkgGraph>, paths: List<string>, stdRoot: string): List<PkgCapProblem> {
+    const out: List<PkgCapProblem> = listNew();
+    const reported: Map<string, bool> = mapNew();
+    for (u in pkgCapUsages(g, paths, stdRoot, false)) {
+        if (u.declared) { continue; }
+        const rk = u.pkgName + " " + u.cap;
+        if (mapHas(reported, rk)) { continue; }
+        mapSet(reported, rk, true);
+        listPush(out, PkgCapProblem { file: u.file, line: u.line, col: u.col,
+                message: "依赖包 " + u.pkgName + " 用到能力 " + u.cap + "，但它的 pkg.tx 没有在 caps 里声明（调用链：" + u.chain
+                + "）；请包作者在 caps 里加上 \"" + u.cap + "\"，或确认后改用别的包" });
+    }
+    return out;
+}
+
+/// 程序实际引用到的依赖包代码里的全部能力使用（同一位置同一能力只记一次），供核对、构建报告与 taixu pkg why 共用。
+/// audit 为真时是给库作者的整包核对：被核对的是主项目自己，根为主项目模块里的全部函数与模块初始化（不做树摇；test 块不算）。
+export function pkgCapUsages(g: Ref<PkgGraph>, paths: List<string>, stdRoot: string, audit: bool): List<PkgCapUse> {
+    const out: List<PkgCapUse> = listNew();
+    if (!g.active || (!audit && listLen(g.nodes) <= 1)) { return out; }
+    const c = new Ctx { g: g, paths: paths, stdRoot: stdRoot, edges: smCapEdgeList(), fnMod: smCapFnModules(), fnName: smCapFnNames(),
+        byOwner: mapNew(), builtinCap: mapNew(), builtinName: mapNew(), stdCap: mapNew(), stdMemo: mapNew(), modPkg: listNew() };
+    for (row in BUILTIN_CAPS) {
+        const sp = strFind(row, " ");
+        const id = smBuiltinId(strSlice(row, 0, sp));
+        if (id >= 0) { mapSet(c.builtinCap, id, strSlice(row, sp + 1, len(row))); mapSet(c.builtinName, id, strSlice(row, 0, sp)); }
+    }
+    for (row in STD_CAPS) {
+        const sp = strFind(row, " ");
+        if (sp < 0) { mapSet(c.stdCap, row, ""); } else { mapSet(c.stdCap, strSlice(row, 0, sp), strSlice(row, sp + 1, len(row))); }
+    }
+    for (p in paths) {
+        if (isStdPath(c, p)) { listPush(c.modPkg, -1); } else { listPush(c.modPkg, pkgOwnerOf(g, p)); }
+    }
+    let at = 0;
+    while (at + 6 <= listLen(c.edges)) {
+        const key = ownerKey(listGet(c.edges, at) catch 0, listGet(c.edges, at + 1) catch 0);
+        const l = edgesOf(c, key);
+        if (!mapHas(c.byOwner, key)) { mapSet(c.byOwner, key, l); }
+        listPush(l, at);
+        at = at + 6;
+    }
+    const testMods = smCapTestModules();
+    // 广度优先：队列存所属（种类、下标），父指针记来路与引用处的行列。
+    const qk: List<int> = listNew();
+    const qa: List<int> = listNew();
+    const parent: Map<string, string> = mapNew();
+    const seen: Map<string, bool> = mapNew();
+    const main = smCapMainFn();
+    if (audit) {
+        let fi = 0;
+        while (fi < listLen(c.fnMod)) {
+            if (packageOfModule(c, listGet(c.fnMod, fi) catch -1) == 0) { listPush(qk, 1); listPush(qa, fi); mapSet(seen, ownerKey(1, fi), true); }
+            fi = fi + 1;
+        }
+    } else if (main >= 0) { listPush(qk, 1); listPush(qa, main); mapSet(seen, ownerKey(1, main), true); }
+    let ti = 0;
+    while (!audit && ti < listLen(testMods)) {
+        if (packageOfModule(c, listGet(testMods, ti) catch -1) == 0) { listPush(qk, 2); listPush(qa, ti); mapSet(seen, ownerKey(2, ti), true); }
+        ti = ti + 1;
+    }
+    let mi = 0;
+    while (mi < listLen(paths)) { listPush(qk, 3); listPush(qa, mi); mapSet(seen, ownerKey(3, mi), true); mi = mi + 1; }
+    const sites: Map<string, bool> = mapNew();
+    let qi = 0;
+    while (qi < listLen(qk)) {
+        const k = listGet(qk, qi) catch 0;
+        const a = listGet(qa, qi) catch 0;
+        qi = qi + 1;
+        const mod = ownerModule(c, k, a, testMods);
+        const pkg = packageOfModule(c, mod);
+        // 标准库内部不往下走（其能力在调用处按标注／推导计入）。
+        if (mod >= 0 && isStdPath(c, listGet(paths, mod) catch "")) { continue; }
+        for (e in edgesOf(c, ownerKey(k, a))) {
+            const tk = listGet(c.edges, e + 2) catch 0;
+            const tidx = listGet(c.edges, e + 3) catch 0;
+            const line = listGet(c.edges, e + 4) catch 0;
+            const col = listGet(c.edges, e + 5) catch 0;
+            let caps = "";
+            let via = "";
+            if (tk == 2) {
+                const tmod = listGet(c.fnMod, tidx) catch -1;
+                if (isStdPath(c, listGet(paths, tmod) catch "")) {
+                    caps = stdCaps(c, tidx);
+                    via = listGet(c.fnName, tidx) catch "";
+                }
+                const nk = ownerKey(1, tidx);
+                if (!mapHas(seen, nk)) {
+                    mapSet(seen, nk, true);
+                    mapSet(parent, nk, ownerKey(k, a));
+                    listPush(qk, 1); listPush(qa, tidx);
+                }
+            } else if (tk == 3) {
+                caps = mapGet(c.builtinCap, tidx) ?? "";
+            } else if (tk == 4) {
+                caps = "ffi";
+                via = "外部函数 " + (listGet(smCapExternNames(), tidx) catch "?");
+            }
+            if (pkg < 0 || (pkg == 0 && !audit) || len(caps) == 0) { continue; }
+            const node = listGet(g.nodes, pkg) catch PkgNode { name: "", root: "", version: "", caps: listNew(), deps: listNew() };
+            for (cap in strSplit(caps, " ")) {
+                if (len(cap) == 0) { continue; }
+                let declared = false;
+                for (d in node.caps) { if (d == cap) { declared = true; } }
+                const sk = toStr(mod) + ":" + toStr(line) + ":" + toStr(col) + ":" + cap;
+                if (mapHas(sites, sk)) { continue; }
+                mapSet(sites, sk, true);
+                // 调用链：从当前所属沿父指针回到根。
+                let chain = ownerName(c, k, a);
+                let cur = ownerKey(k, a);
+                let guard = 0;
+                while (mapHas(parent, cur) && guard < 64) {
+                    cur = mapGet(parent, cur) ?? "";
+                    const colon = strFind(cur, ":");
+                    const pk = parseIntOr(strSlice(cur, 0, colon));
+                    const pa = parseIntOr(strSlice(cur, colon + 1, len(cur)));
+                    chain = ownerName(c, pk, pa) + " → " + chain;
+                    guard = guard + 1;
+                }
+                let what = via;
+                if (tk == 3) { what = "内建 " + (mapGet(c.builtinName, tidx) ?? "?"); }
+                if (len(what) > 0) { chain = chain + " → " + what; }
+                listPush(out, PkgCapUse { pkg: pkg, pkgName: node.name, cap: cap, declared: declared, file: listGet(paths, mod) catch "",
+                        line: line, col: col, chain: chain });
+            }
+        }
+    }
+    return out;
+}
+
+function parseIntOr(t: string): int {
+    let n = 0;
+    let i = 0;
+    let neg = false;
+    if (len(t) > 0 && (byteAt(t, 0) catch 0) == 45) { neg = true; i = 1; }
+    while (i < len(t)) { n = n * 10 + ((byteAt(t, i) catch 48) - 48); i = i + 1; }
+    if (neg) { return -n; }
+    return n;
+}

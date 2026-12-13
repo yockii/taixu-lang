@@ -1,0 +1,164 @@
+// std/channel：先进先出、关闭语义、不等与截止、深拷贝隔离、多发多收、满与空的阻塞、关闭唤醒阻塞的接收方、通道句柄随消息
+// 发送（请求—回执）。断言只取与线程调度无关的结果。
+import { Channel, ChannelError, channelNew, channelSend, channelSendUntil, channelRecv, channelRecvUntil, channelTryRecv, channelClose } from "std/channel";
+import { deadlineAfterMs } from "std/deadline";
+
+struct Job { id: int, name: string, tags: List<string> }
+
+function recvInt(ch: Channel<int>): int {
+    const v = channelRecv(ch) catch (e) { return -1; };
+    return v;
+}
+
+function sendInt(ch: Channel<int>, v: int): void {
+    channelSend(ch, v) catch (e) { panic("send failed: " + e.message); };
+}
+
+function sendStr(ch: Channel<string>, v: string): void {
+    channelSend(ch, v) catch (e) { panic("send failed: " + e.message); };
+}
+
+function kind(e: Error): string {
+    if (errAs<ChannelError>(e) == None) { return "other: " + e.message; }
+    return e.message;
+}
+
+function recvKind(ch: Channel<int>): string {
+    channelRecv(ch) catch (e) { return kind(e); };
+    return "value";
+}
+
+function sendKind(ch: Channel<int>, v: int): string {
+    channelSend(ch, v) catch (e) { return kind(e); };
+    return "sent";
+}
+
+function recvUntilKind(ch: Channel<string>, ms: int): string {
+    channelRecvUntil(ch, deadlineAfterMs(ms) catch 0) catch (e) { return kind(e); };
+    return "value";
+}
+
+function sendUntilKind(ch: Channel<string>, v: string, ms: int): string {
+    channelSendUntil(ch, v, deadlineAfterMs(ms) catch 0) catch (e) { return kind(e); };
+    return "sent";
+}
+
+test "先进先出，关闭后取完余量再报关闭" {
+    const ch: Channel<int> = channelNew(4);
+    sendInt(ch, 1);
+    sendInt(ch, 2);
+    sendInt(ch, 3);
+    channelClose(ch);
+    channelClose(ch);
+    assert(recvInt(ch) == 1, "first");
+    assert(recvInt(ch) == 2, "second");
+    assert(recvInt(ch) == 3, "third");
+    assert(recvKind(ch) == "channel: closed", "recv after drain");
+    assert(sendKind(ch, 4) == "channel: closed", "send after close");
+}
+
+test "不等的接收与截止" {
+    const ch: Channel<string> = channelNew(1);
+    assert(channelTryRecv(ch) == None, "empty try");
+    sendStr(ch, "a");
+    assert((channelTryRecv(ch) ?? "") == "a", "try got a");
+    assert(recvUntilKind(ch, 20) == "channel: timed out", "recv deadline");
+    sendStr(ch, "b");
+    assert(sendUntilKind(ch, "c", 20) == "channel: timed out", "send deadline");
+    assert((channelTryRecv(ch) ?? "") == "b", "try got b");
+}
+
+test "发送即深拷贝" {
+    const ch: Channel<Job> = channelNew(2);
+    const tags: List<string> = listNew();
+    listPush(tags, "x");
+    const j = Job { id: 7, name: "seven", tags: tags };
+    channelSend(ch, j) catch (e) { panic(e.message); };
+    listPush(tags, "after-send");
+    const got = channelRecv(ch) catch (e) { panic(e.message); };
+    assert(got.id == 7 && got.name == "seven", "fields");
+    assert(listLen(got.tags) == 1, "copied before the later push");
+    listPush(got.tags, "receiver");
+    assert(listLen(tags) == 2, "sender's list untouched");
+}
+
+test "多发多收：三个生产者、两个消费者、容量 4" {
+    const ch: Channel<int> = channelNew(4);
+    const producers: List<Thread<int>> = listNew();
+    for (p in range(0, 3)) {
+        listPush(producers, threadSpawn((): int => {
+                    for (i in range(0, 500)) {
+                        channelSend(ch, p * 1000 + i) catch (e) { return -1; };
+                    }
+                    return 500;
+                }));
+    }
+    const consumers: List<Thread<int>> = listNew();
+    for (c in range(0, 2)) {
+        listPush(consumers, threadSpawn((): int => {
+                    let sum = 0;
+                    while (true) {
+                        const v = channelRecv(ch) catch (e) { break; };
+                        sum = sum + v;
+                    }
+                    return sum;
+                }));
+    }
+    for (t in producers) {
+        assert((threadJoin(t) catch 0) == 500, "producer sent all");
+    }
+    channelClose(ch);
+    let total = 0;
+    for (t in consumers) {
+        total = total + (threadJoin(t) catch 0);
+    }
+    // Σ_p Σ_i (1000p + i) = 1000·500·(0+1+2) + 3·(0+…+499)
+    assert(total == 1500000 + 3 * 124750, "sum of everything received");
+}
+
+test "关闭唤醒阻塞的接收方" {
+    const ch: Channel<int> = channelNew(1);
+    const t = threadSpawn((): int => {
+            if (recvKind(ch) == "channel: closed") { return 1; }
+            return 2;
+        });
+    await sleepMs(30) catch (e) { panic(e.message); };
+    channelClose(ch);
+    assert((threadJoin(t) catch -1) == 1, "woken by close");
+}
+
+test "通道句柄随消息发送：请求与回执" {
+    const requests: Channel<Channel<int>> = channelNew(2);
+    const worker = threadSpawn((): int => {
+            let served = 0;
+            while (true) {
+                const reply = channelRecv(requests) catch (e) { break; };
+                channelSend(reply, 42 + served) catch (e) { return -1; };
+                served = served + 1;
+            }
+            return served;
+        });
+    for (i in range(0, 3)) {
+        const reply: Channel<int> = channelNew(1);
+        channelSend(requests, reply) catch (e) { panic(e.message); };
+        assert(recvInt(reply) == 42 + i, "reply");
+    }
+    channelClose(requests);
+    assert((threadJoin(worker) catch -1) == 3, "served three");
+}
+
+test "放掉还排着值的通道：转移块与嵌套的通道一并回收" {
+    const outer: Channel<Channel<Job>> = channelNew(2);
+    for (k in range(0, 2)) {
+        const inner: Channel<Job> = channelNew(4);
+        for (i in range(0, 3)) {
+            const tags: List<string> = listNew();
+            listPush(tags, "t" + toStr(i));
+            channelSend(inner, Job { id: i, name: "job", tags: tags }) catch (e) { panic(e.message); };
+        }
+        channelSend(outer, inner) catch (e) { panic(e.message); };
+    }
+    const first = channelRecv(outer) catch (e) { panic(e.message); };
+    const j = channelRecv(first) catch (e) { panic(e.message); };
+    assert(j.id == 0 && listLen(j.tags) == 1, "first job of first inner channel");
+}

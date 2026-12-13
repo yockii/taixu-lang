@@ -46,6 +46,10 @@ const FUT_OBS_LEN: int = 40;
 const FUT_OBS_CAP: int = 48;
 const FUT_RESULT: int = 56;
 const NO_OWNER: int = 4294967295;
+// 定时器条目 {deadline@0, fut@8, seq@16, node@24}；node 为 I/O 等待的节点（nrt_io.tx），0 为 sleepMs。条目在堆里移动时把新下标
+// 写进节点的 IO_NODE_HEAP 处（与 nrt_io.tx 的节点布局一致）。
+const TM_BYTES: int = 32;
+const IO_NODE_HEAP: int = 0;
 
 const NO_TASK: string = "await 执行于无任务上下文（async 着色经 fn 类型转发被擦除——须直接调用 async 函数/箭头，D3 v0.8 §8）";
 const DEADLOCK: string = "调度泵无进展轮且存在未决任务（await 死锁——检查任务间等待环，或补 TaskGroup/显式取消）";
@@ -395,7 +399,10 @@ function emitTaskCore(b: Ref<StructuredBuffer>): void {
     // 终结。擦除着色后同步调用的 async 函数帧在入口之上，仍按无任务上下文 trap。
     rtLabel(f, "entry");
     rtIf(f, L("win"), "ne", G("__tx_nrt_entry_win"), "notask");
+    // 同步入口等的 Future 不登记观察者；记在线程块里，I/O 模块据此把它算作活的等待（异步套接字）。
+    rtSetGlobal(f, "__tx_io_entry", L("h"));
     rtCall3(f, "", "__tx_task_step", L("win"), L("fn"), L("pc"));
+    rtSetGlobal(f, "__tx_io_entry", I(0));
     rtCall1(f, "o", "__tx_native_object_address_v1", L("h"));
     rtLoad(f, "st", L("o"), FUT_STATE, 4);
     rtIf(f, L("st"), "eq", I(1), "done");
@@ -418,6 +425,89 @@ function emitTaskCore(b: Ref<StructuredBuffer>): void {
     trapAt(b, f, "notask", 4010, NO_TASK);
     rtRetVoid(f); check(f);
 
+    // __tx_task_cand(vec, slot)：取消级联的候选收集。槽里是 Future（值标签 16）就持有一份、记下对象号；是 List（15，通用形）就对
+    // 其中每个 Future 元素同样处理（只看一层：taskAwaitAny 的列表即此情形）。
+    f = rtBegin(b, "__tx_task_cand", "vec slot", "tag idx o n i e", 2, "bootstrap/selfhost/nrt_async.tx");
+    rtLoad(f, "tag", L("slot"), 0, 1);
+    rtIf(f, L("tag"), "eq", I(16), "fut");
+    rtIf(f, L("tag"), "ne", I(15), "out");
+    rtLoad(f, "idx", L("slot"), 8, 4);
+    rtCall1(f, "o", "__tx_native_object_address_v1", L("idx"));
+    rtLoad(f, "n", L("o"), 28, 4); rtIf(f, L("n"), "ne", I(1), "out");
+    rtLoad(f, "n", L("o"), 40, 8);
+    rtSet(f, "i", I(0));
+    rtLabel(f, "each");
+    rtIf(f, L("i"), "ge", L("n"), "out");
+    rtCall1(f, "o", "__tx_native_object_address_v1", L("idx"));
+    rtLoad(f, "e", L("o"), 32, 8); rtShift(f, "tag", L("i"), "shl", 4); rtOp(f, "e", L("e"), "add", L("tag"));
+    rtLoad(f, "tag", L("e"), 0, 1);
+    rtIf(f, L("tag"), "ne", I(16), "next");
+    rtCall1(f, "", "__tx_retain", L("e"));
+    rtLoad(f, "e", L("e"), 8, 4);
+    rtCall2(f, "", "__tx_task_vpush", L("vec"), L("e"));
+    rtLabel(f, "next");
+    rtOp(f, "i", L("i"), "add", I(1)); rtJump(f, "each");
+    rtLabel(f, "fut");
+    rtCall1(f, "", "__tx_retain", L("slot"));
+    rtLoad(f, "idx", L("slot"), 8, 4);
+    rtCall2(f, "", "__tx_task_vpush", L("vec"), L("idx"));
+    rtLabel(f, "out"); rtRetVoid(f); check(f);
+
+    // __tx_task_cascade(vec, cwin, cfn, cpc)：取消级联（D3 v0.59 §6.12-6）。被取消任务的帧已释放；候选表里的 Future 若仍未决、有属主
+    // 任务、该任务仍在排队或挂起（属主记录的 future 正是它），而且引用只剩候选表持有的份数（同一个 Future 可能出现在几个槽里）
+    // 加任务自持的一份——从此没人能取到它的结果——就取消那个任务（递归：它的帧同样收集候选）。无属主的 Future（sleepMs、I/O 等待）
+    // 不在此列：它们终结时没有观察者，没有副作用。最后放掉候选表持有的引用、释放表。
+    f = rtBegin(b, "__tx_task_cascade", "vec cwin cfn cpc", "n i e o st owner t rc k j x p", 4, "bootstrap/selfhost/nrt_async.tx");
+    rtLoad(f, "n", L("vec"), 8, 8);
+    rtSet(f, "i", I(0));
+    rtLabel(f, "each");
+    rtIf(f, L("i"), "ge", L("n"), "release");
+    rtLoad(f, "p", L("vec"), 0, 8); rtShift(f, "x", L("i"), "shl", 3); rtOp(f, "p", L("p"), "add", L("x"));
+    rtLoad(f, "e", L("p"), 0, 8);
+    rtCall1(f, "o", "__tx_native_object_address_v1", L("e"));
+    rtLoad(f, "st", L("o"), FUT_STATE, 4);
+    rtIf(f, L("st"), "ne", I(0), "next");
+    rtLoad(f, "owner", L("o"), FUT_OWNER, 4);
+    rtSet(f, "t", A("__tx_task_tab")); rtLoad(f, "t", L("t"), 8, 8);
+    rtIf(f, L("owner"), "uge", L("t"), "next");
+    rtCall1(f, "t", "__tx_task_at", L("owner"));
+    rtLoad(f, "x", L("t"), 24, 8);
+    rtIf(f, L("x"), "ne", L("e"), "next");
+    rtLoad(f, "st", L("t"), 0, 8);
+    rtIf(f, L("st"), "eq", I(ST_QUEUED), "count");
+    rtIf(f, L("st"), "ne", I(ST_SUSPENDED), "next");
+    rtLabel(f, "count");
+    rtSet(f, "k", I(1));
+    rtSet(f, "j", I(0));
+    rtLabel(f, "dup");
+    rtIf(f, L("j"), "ge", L("n"), "check");
+    rtLoad(f, "p", L("vec"), 0, 8); rtShift(f, "x", L("j"), "shl", 3); rtOp(f, "p", L("p"), "add", L("x"));
+    rtLoad(f, "x", L("p"), 0, 8);
+    rtIf(f, L("x"), "ne", L("e"), "dupnext");
+    rtOp(f, "k", L("k"), "add", I(1));
+    rtLabel(f, "dupnext");
+    rtOp(f, "j", L("j"), "add", I(1)); rtJump(f, "dup");
+    rtLabel(f, "check");
+    rtCall0(f, "rc", "__tx_rc_base"); rtShift(f, "x", L("e"), "shl", 2); rtOp(f, "rc", L("rc"), "add", L("x"));
+    rtLoad(f, "rc", L("rc"), 0, 4);
+    rtIf(f, L("rc"), "ne", L("k"), "next");
+    rtCall4(f, "", "__tx_task_cancel", L("owner"), L("cwin"), L("cfn"), L("cpc"));
+    rtLabel(f, "next");
+    rtOp(f, "i", L("i"), "add", I(1)); rtJump(f, "each");
+    rtLabel(f, "release");
+    rtSet(f, "i", I(0));
+    rtLabel(f, "unref");
+    rtIf(f, L("i"), "ge", L("n"), "free");
+    rtLoad(f, "p", L("vec"), 0, 8); rtShift(f, "x", L("i"), "shl", 3); rtOp(f, "p", L("p"), "add", L("x"));
+    rtLoad(f, "e", L("p"), 0, 8);
+    rtCall1(f, "", "__tx_task_unref", L("e"));
+    rtOp(f, "i", L("i"), "add", I(1)); rtJump(f, "unref");
+    rtLabel(f, "free");
+    rtLoad(f, "p", L("vec"), 0, 8);
+    rtIf(f, L("p"), "eq", I(0), "out");
+    rtCall1(f, "", "__tx_native_mem_free", L("p"));
+    rtLabel(f, "out"); rtRetVoid(f); check(f);
+
     // __tx_task_cancel(tid, cwin, cfn, cpc)：排队/挂起中——摘队、释放未移交的输入、
     // 处理挂起快照（见下）、裁决 cancelled、释放任务自持的 Future 引用；运行中——只置
     // 协作旗标；已终结——空操作。有挂起快照时（D3 v0.21 async 中的 defer）：在取消者
@@ -425,7 +515,10 @@ function emitTaskCore(b: Ref<StructuredBuffer>): void {
     // 2^30）调用挂起函数——挂起点有已登记 defer 的跳到取消落点，按后进先出执行后正常
     // 返回；没有的直接返回。随后释放窗口剩余值（与 VM 释放快照同序）。落点运行时
     // 当前任务是被取消者，taskCancelled() 为真。
-    f = rtBegin(b, "__tx_task_cancel", "tid cwin cfn cpc", "t s n i p x reg fut fp lw prev", 5, "bootstrap/selfhost/nrt_async.tx");
+    // 取消级联（D3 v0.59 §6.12-6）：释放帧槽与未启动任务的实参之前，把其中的 Future（含槽里 List 的 Future 元素）收进候选表并各
+    // 临时持有一份（__tx_task_cand）；收尾时 __tx_task_cascade 取消从此没人能取到结果的那些任务（见其注释）。候选表 {ptr, len, cap}
+    // 放在相邻的三个局部 cv cl cc 里。
+    f = rtBegin(b, "__tx_task_cancel", "tid cwin cfn cpc", "t s n i p x reg fut fp lw prev cv cl cc vec", 5, "bootstrap/selfhost/nrt_async.tx");
     rtCall1(f, "t", "__tx_task_at", L("tid"));
     rtLoad(f, "s", L("t"), 0, 8);
     rtIf(f, L("s"), "eq", I(ST_DONE), "done");
@@ -434,6 +527,7 @@ function emitTaskCore(b: Ref<StructuredBuffer>): void {
     rtStore(f, L("t"), 8, I(1), 8);
     rtLabel(f, "done"); rtRetVoid(f);
     rtLabel(f, "pending");
+    rtSet(f, "cv", I(0)); rtSet(f, "cl", I(0)); rtSet(f, "cc", I(0)); rtAddrOf(f, "vec", "cv");
     rtStore(f, L("t"), 0, I(ST_CANCELLED), 8);
     rtCall1(f, "", "__tx_task_npend_add", I(-1));
     rtSet(f, "p", A("__tx_task_rq")); rtLoad(f, "n", L("p"), 8, 8);
@@ -451,6 +545,9 @@ function emitTaskCore(b: Ref<StructuredBuffer>): void {
     rtLoad(f, "n", L("t"), 56, 8); rtSet(f, "i", I(0));
     rtLabel(f, "args");
     rtIf(f, L("i"), "ge", L("n"), "argsdone");
+    rtCall1(f, "t", "__tx_task_at", L("tid"));
+    rtLoad(f, "p", L("t"), 48, 8); rtShift(f, "x", L("i"), "shl", 4); rtOp(f, "p", L("p"), "add", L("x"));
+    rtCall2(f, "", "__tx_task_cand", L("vec"), L("p"));
     rtCall1(f, "t", "__tx_task_at", L("tid"));
     rtLoad(f, "p", L("t"), 48, 8); rtShift(f, "x", L("i"), "shl", 4); rtOp(f, "p", L("p"), "add", L("x"));
     rtCall1(f, "", "__tx_release", L("p"));
@@ -484,6 +581,17 @@ function emitTaskCore(b: Ref<StructuredBuffer>): void {
     rtCall1(f, "x", "__tx_stack_more", L("x"));
     rtIf(f, L("x"), "eq", I(0), "overflow");
     rtLabel(f, "room");
+    // 候选在调用挂起函数之前从快照里收集：取消模式的函数返回时自己会释放帧槽。
+    rtSet(f, "i", I(0));
+    rtLabel(f, "cands");
+    rtIf(f, L("i"), "ge", L("reg"), "copied");
+    rtCall1(f, "t", "__tx_task_at", L("tid"));
+    rtLoad(f, "x", L("t"), 64, 8); rtShift(f, "fut", L("i"), "shl", 4); rtOp(f, "x", L("x"), "add", L("fut"));
+    rtCall2(f, "", "__tx_task_cand", L("vec"), L("x"));
+    rtOp(f, "i", L("i"), "add", I(1)); rtJump(f, "cands");
+    rtLabel(f, "copied");
+    rtCall1(f, "t", "__tx_task_at", L("tid"));
+    rtLoad(f, "p", L("t"), 64, 8);
     rtShift(f, "x", L("reg"), "shl", 4);
     rtCall3(f, "", memcpyName(), L("lw"), L("p"), L("x"));
     rtCall1(f, "", "__tx_native_mem_free", L("p"));
@@ -509,6 +617,7 @@ function emitTaskCore(b: Ref<StructuredBuffer>): void {
     rtCall4(f, "", "__tx_task_resolve", L("fut"), I(2), I(4), I(0));
     rtCall1(f, "", "__tx_task_unref", L("fut"));
     rtCall1(f, "", "__tx_task_retire", L("tid"));
+    rtCall4(f, "", "__tx_task_cascade", L("vec"), L("cwin"), L("cfn"), L("cpc"));
     rtRetVoid(f);
     rtLabel(f, "overflow");
     const deep = "调用栈深度超限";
@@ -569,71 +678,146 @@ function emitTaskCore(b: Ref<StructuredBuffer>): void {
     rtLabel(f, "out"); rtRetVoid(f); check(f);
 }
 
+// I/O 分派例程的两个实参（mode、x）。
+function ioArgs(mode: int, x: Ref<RtOp>): List<Ref<RtOp>> {
+    const out: List<Ref<RtOp>> = listNew();
+    listPush(out, I(mode)); listPush(out, x);
+    return out;
+}
+
 function emitTimers(b: Ref<StructuredBuffer>): void {
-    // __tx_task_timer_add(deadline, fut)：按 deadline 升序插入；严格大于才前移
-    // ＝同刻新条目排在既有等刻之后（同刻登记序）。条目 24 字节 {deadline, fut, seq}。
-    let f = rtBegin(b, "__tx_task_timer_add", "dl fut", "seq n p pos e x j", 2, "bootstrap/selfhost/nrt_async.tx");
+    // 定时器为按 (deadline, seq) 排序的二叉最小堆（异步套接字实施 S2）：条目 32 字节 {deadline, fut, seq, node}，
+    // 堆顶（下标 0）恒为最早到期、同刻最先登记者——__tx_task_wait 取下标 0 的 deadline 不变；收割按弹出顺序裁决，
+    // 与原先的有序数组同序（同刻按登记序）。插入与弹出 O(log n)；I/O 等待的截止条目带节点，条目移动时把下标写回节点，
+    // I/O 先就绪时按下标删除，也是 O(log n)（“等待表按句柄索引”）。
+    // __tx_task_tm_at(i) → 第 i 个条目的地址。
+    let f = rtBegin(b, "__tx_task_tm_at", "i", "p", 0, "bootstrap/selfhost/nrt_async.tx");
+    rtSet(f, "p", A("__tx_task_tm")); rtLoad(f, "p", L("p"), 0, 8);
+    rtShift(f, "i", L("i"), "shl", 5); rtOp(f, "p", L("p"), "add", L("i"));
+    rtRet(f, L("p")); check(f);
+
+    // __tx_task_tm_less(i, j) → 1：条目 i 先于条目 j（deadline 小，或相等而 seq 小）。
+    f = rtBegin(b, "__tx_task_tm_less", "i j", "a c x y", 1, "bootstrap/selfhost/nrt_async.tx");
+    rtCall1(f, "a", "__tx_task_tm_at", L("i")); rtCall1(f, "c", "__tx_task_tm_at", L("j"));
+    rtLoad(f, "x", L("a"), 0, 8); rtLoad(f, "y", L("c"), 0, 8);
+    rtIf(f, L("x"), "lt", L("y"), "yes");
+    rtIf(f, L("x"), "gt", L("y"), "no");
+    rtLoad(f, "x", L("a"), 16, 8); rtLoad(f, "y", L("c"), 16, 8);
+    rtIf(f, L("x"), "lt", L("y"), "yes");
+    rtLabel(f, "no"); rtRet(f, I(0));
+    rtLabel(f, "yes"); rtRet(f, I(1)); check(f);
+
+    // __tx_task_tm_swap(i, j)：交换两个条目（四个字）；带节点的条目把新下标写回节点。
+    f = rtBegin(b, "__tx_task_tm_swap", "i j", "a c x y", 1, "bootstrap/selfhost/nrt_async.tx");
+    rtCall1(f, "a", "__tx_task_tm_at", L("i")); rtCall1(f, "c", "__tx_task_tm_at", L("j"));
+    rtLoad(f, "x", L("a"), 0, 8); rtLoad(f, "y", L("c"), 0, 8); rtStore(f, L("a"), 0, L("y"), 8); rtStore(f, L("c"), 0, L("x"), 8);
+    rtLoad(f, "x", L("a"), 8, 8); rtLoad(f, "y", L("c"), 8, 8); rtStore(f, L("a"), 8, L("y"), 8); rtStore(f, L("c"), 8, L("x"), 8);
+    rtLoad(f, "x", L("a"), 16, 8); rtLoad(f, "y", L("c"), 16, 8); rtStore(f, L("a"), 16, L("y"), 8); rtStore(f, L("c"), 16, L("x"), 8);
+    rtLoad(f, "x", L("a"), 24, 8); rtLoad(f, "y", L("c"), 24, 8); rtStore(f, L("a"), 24, L("y"), 8); rtStore(f, L("c"), 24, L("x"), 8);
+    rtIf(f, L("y"), "eq", I(0), "c");
+    rtStore(f, L("y"), IO_NODE_HEAP, L("i"), 8);
+    rtLabel(f, "c");
+    rtIf(f, L("x"), "eq", I(0), "out");
+    rtStore(f, L("x"), IO_NODE_HEAP, L("j"), 8);
+    rtLabel(f, "out"); rtRetVoid(f); check(f);
+
+    // __tx_task_tm_up(i)：上浮。
+    f = rtBegin(b, "__tx_task_tm_up", "i", "q r", 2, "bootstrap/selfhost/nrt_async.tx");
+    rtLabel(f, "loop");
+    rtIf(f, L("i"), "le", I(0), "out");
+    rtOp(f, "q", L("i"), "sub", I(1)); rtShift(f, "q", L("q"), "shr", 1);
+    rtCall2(f, "r", "__tx_task_tm_less", L("i"), L("q"));
+    rtIf(f, L("r"), "eq", I(0), "out");
+    rtCall2(f, "", "__tx_task_tm_swap", L("i"), L("q"));
+    rtSet(f, "i", L("q")); rtJump(f, "loop");
+    rtLabel(f, "out"); rtRetVoid(f); check(f);
+
+    // __tx_task_tm_down(i)：下沉（堆长取自 __tx_task_tm 的 len）。
+    f = rtBegin(b, "__tx_task_tm_down", "i", "n l rr m r p", 2, "bootstrap/selfhost/nrt_async.tx");
+    rtSet(f, "p", A("__tx_task_tm")); rtLoad(f, "n", L("p"), 8, 8);
+    rtLabel(f, "loop");
+    rtShift(f, "l", L("i"), "shl", 1); rtOp(f, "l", L("l"), "add", I(1));
+    rtIf(f, L("l"), "ge", L("n"), "out");
+    rtSet(f, "m", L("l"));
+    rtOp(f, "rr", L("l"), "add", I(1));
+    rtIf(f, L("rr"), "ge", L("n"), "pick");
+    rtCall2(f, "r", "__tx_task_tm_less", L("rr"), L("l"));
+    rtIf(f, L("r"), "eq", I(0), "pick");
+    rtSet(f, "m", L("rr"));
+    rtLabel(f, "pick");
+    rtCall2(f, "r", "__tx_task_tm_less", L("m"), L("i"));
+    rtIf(f, L("r"), "eq", I(0), "out");
+    rtCall2(f, "", "__tx_task_tm_swap", L("i"), L("m"));
+    rtSet(f, "i", L("m")); rtJump(f, "loop");
+    rtLabel(f, "out"); rtRetVoid(f); check(f);
+
+    // __tx_task_timer_add(deadline, fut, node)：放到堆尾再上浮；seq 递增，同刻按登记序。node 为 I/O 等待的节点（sleepMs 为 0）。
+    f = rtBegin(b, "__tx_task_timer_add", "dl fut node", "seq n p e x", 2, "bootstrap/selfhost/nrt_async.tx");
     rtSet(f, "seq", G("__tx_task_tseq")); rtOp(f, "x", L("seq"), "add", I(1)); rtSetGlobal(f, "__tx_task_tseq", L("x"));
-    rtCall2(f, "", "__tx_task_vgrow", A("__tx_task_tm"), I(24));
+    rtCall2(f, "", "__tx_task_vgrow", A("__tx_task_tm"), I(TM_BYTES));
     rtSet(f, "p", A("__tx_task_tm")); rtLoad(f, "n", L("p"), 8, 8); rtLoad(f, "p", L("p"), 0, 8);
-    rtSet(f, "pos", L("n"));
-    rtLabel(f, "scan");
-    rtIf(f, L("pos"), "eq", I(0), "place");
-    rtOp(f, "e", L("pos"), "sub", I(1)); rtOp(f, "e", L("e"), "imul", I(24)); rtOp(f, "e", L("e"), "add", L("p"));
-    rtLoad(f, "x", L("e"), 0, 8);
-    rtIf(f, L("x"), "le", L("dl"), "place");
-    rtOp(f, "pos", L("pos"), "sub", I(1)); rtJump(f, "scan");
-    rtLabel(f, "place");
-    rtSet(f, "j", L("n"));
-    rtLabel(f, "shift");
-    rtIf(f, L("j"), "le", L("pos"), "put");
-    rtOp(f, "e", L("j"), "imul", I(24)); rtOp(f, "e", L("e"), "add", L("p"));
-    rtLoad(f, "x", L("e"), -24, 8); rtStore(f, L("e"), 0, L("x"), 8);
-    rtLoad(f, "x", L("e"), -16, 8); rtStore(f, L("e"), 8, L("x"), 8);
-    rtLoad(f, "x", L("e"), -8, 8); rtStore(f, L("e"), 16, L("x"), 8);
-    rtOp(f, "j", L("j"), "sub", I(1)); rtJump(f, "shift");
-    rtLabel(f, "put");
-    rtOp(f, "e", L("pos"), "imul", I(24)); rtOp(f, "e", L("e"), "add", L("p"));
-    rtStore(f, L("e"), 0, L("dl"), 8); rtStore(f, L("e"), 8, L("fut"), 8); rtStore(f, L("e"), 16, L("seq"), 8);
-    rtSet(f, "p", A("__tx_task_tm")); rtOp(f, "n", L("n"), "add", I(1)); rtStore(f, L("p"), 8, L("n"), 8);
+    rtShift(f, "e", L("n"), "shl", 5); rtOp(f, "e", L("e"), "add", L("p"));
+    rtStore(f, L("e"), 0, L("dl"), 8); rtStore(f, L("e"), 8, L("fut"), 8); rtStore(f, L("e"), 16, L("seq"), 8); rtStore(f, L("e"), 24, L("node"), 8);
+    rtIf(f, L("node"), "eq", I(0), "len");
+    rtStore(f, L("node"), IO_NODE_HEAP, L("n"), 8);
+    rtLabel(f, "len");
+    rtSet(f, "p", A("__tx_task_tm")); rtOp(f, "x", L("n"), "add", I(1)); rtStore(f, L("p"), 8, L("x"), 8);
+    rtCall1(f, "", "__tx_task_tm_up", L("n"));
     rtRetVoid(f); check(f);
 
-    // __tx_task_harvest()：到期条目按队列序裁决 done（结果 None），已裁决者跳过；
-    // 定时器自持引用逐条释放，到期段整体前移出队。
-    f = rtBegin(b, "__tx_task_harvest", "", "n now due e x o p k", 4, "bootstrap/selfhost/nrt_async.tx");
+    // __tx_task_timer_drop(k, node) → 1：删掉下标 k 处属于 node 的条目（自持引用由调用方处理）；k 越界或那里不是 node 的条目
+    // （泵出口已排空等）得 0。
+    f = rtBegin(b, "__tx_task_timer_drop", "k node", "n p e x last", 2, "bootstrap/selfhost/nrt_async.tx");
+    rtSet(f, "p", A("__tx_task_tm")); rtLoad(f, "n", L("p"), 8, 8);
+    rtIf(f, L("k"), "lt", I(0), "none");
+    rtIf(f, L("k"), "ge", L("n"), "none");
+    rtCall1(f, "e", "__tx_task_tm_at", L("k"));
+    rtLoad(f, "x", L("e"), 24, 8);
+    rtIf(f, L("x"), "ne", L("node"), "none");
+    rtOp(f, "last", L("n"), "sub", I(1));
+    rtIf(f, L("k"), "eq", L("last"), "shrink");
+    rtCall2(f, "", "__tx_task_tm_swap", L("k"), L("last"));
+    rtLabel(f, "shrink");
+    rtSet(f, "p", A("__tx_task_tm")); rtStore(f, L("p"), 8, L("last"), 8);
+    rtIf(f, L("k"), "ge", L("last"), "done");
+    rtCall1(f, "", "__tx_task_tm_down", L("k"));
+    rtCall1(f, "", "__tx_task_tm_up", L("k"));
+    rtLabel(f, "done"); rtRet(f, I(1));
+    rtLabel(f, "none"); rtRet(f, I(0)); check(f);
+
+    // __tx_task_harvest()：反复弹出已到期的堆顶，按弹出序（deadline 升序、同刻登记序）裁决 done（结果 None），已裁决者跳过；
+    // 定时器自持引用逐条释放。先出堆再裁决：裁决只把观察者排进就绪队，不运行任务，也不增删定时器。
+    f = rtBegin(b, "__tx_task_harvest", "", "n now e x nd o p last h r", 4, "bootstrap/selfhost/nrt_async.tx");
     rtSet(f, "p", A("__tx_task_tm")); rtLoad(f, "n", L("p"), 8, 8);
     rtIf(f, L("n"), "eq", I(0), "out");
     rtCall0(f, "now", "__tx_task_now");
-    rtSet(f, "due", I(0));
     rtLabel(f, "loop");
-    rtIf(f, L("due"), "ge", L("n"), "compact");
-    rtSet(f, "p", A("__tx_task_tm")); rtLoad(f, "p", L("p"), 0, 8);
-    rtOp(f, "e", L("due"), "imul", I(24)); rtOp(f, "e", L("e"), "add", L("p"));
+    rtSet(f, "p", A("__tx_task_tm")); rtLoad(f, "n", L("p"), 8, 8);
+    rtIf(f, L("n"), "eq", I(0), "out");
+    rtCall1(f, "e", "__tx_task_tm_at", I(0));
     rtLoad(f, "x", L("e"), 0, 8);
-    rtIf(f, L("x"), "gt", L("now"), "compact");
-    rtLoad(f, "x", L("e"), 8, 8);
+    rtIf(f, L("x"), "gt", L("now"), "out");
+    rtLoad(f, "x", L("e"), 8, 8); rtLoad(f, "nd", L("e"), 24, 8);
+    rtOp(f, "last", L("n"), "sub", I(1));
+    rtIf(f, L("last"), "eq", I(0), "pop");
+    rtCall2(f, "", "__tx_task_tm_swap", I(0), L("last"));
+    rtLabel(f, "pop");
+    rtSet(f, "p", A("__tx_task_tm")); rtStore(f, L("p"), 8, L("last"), 8);
+    rtCall1(f, "", "__tx_task_tm_down", I(0));
+    // I/O 等待的截止（条目带节点）：由 I/O 模块按节点以码 1 终结并撤掉等待；定时器自持的引用照常在下面放掉。
+    rtIf(f, L("nd"), "eq", I(0), "plain");
+    rtSet(f, "h", G("__tx_io_hook"));
+    rtIf(f, L("h"), "eq", I(0), "drop");
+    rtCallList(f, "r", "*h", ioArgs(1, L("nd")));
+    rtJump(f, "drop");
+    rtLabel(f, "plain");
     rtCall1(f, "o", "__tx_native_object_address_v1", L("x"));
     rtLoad(f, "o", L("o"), FUT_STATE, 4);
     rtIf(f, L("o"), "ne", I(0), "drop");
     rtCall4(f, "", "__tx_task_resolve", L("x"), I(1), I(4), I(0));
     rtLabel(f, "drop");
     rtCall1(f, "", "__tx_task_unref", L("x"));
-    rtOp(f, "due", L("due"), "add", I(1)); rtJump(f, "loop");
-    rtLabel(f, "compact");
-    rtIf(f, L("due"), "eq", I(0), "out");
-    rtSet(f, "p", A("__tx_task_tm")); rtLoad(f, "p", L("p"), 0, 8);
-    rtOp(f, "n", L("n"), "sub", L("due"));
-    rtOp(f, "n", L("n"), "imul", I(3));
-    rtOp(f, "due", L("due"), "imul", I(24));
-    rtSet(f, "k", I(0));
-    rtLabel(f, "move");
-    rtIf(f, L("k"), "ge", L("n"), "moved");
-    rtShift(f, "e", L("k"), "shl", 3); rtOp(f, "e", L("e"), "add", L("p"));
-    rtOp(f, "o", L("e"), "add", L("due")); rtLoad(f, "x", L("o"), 0, 8); rtStore(f, L("e"), 0, L("x"), 8);
-    rtOp(f, "k", L("k"), "add", I(1)); rtJump(f, "move");
-    rtLabel(f, "moved");
-    rtDivMod(f, "n", "", L("n"), I(3));
-    rtSet(f, "p", A("__tx_task_tm")); rtStore(f, L("p"), 8, L("n"), 8);
+    rtJump(f, "loop");
     rtLabel(f, "out"); rtRetVoid(f); check(f);
 
     // __tx_task_drain()：泵出口——未到期定时器收割为空操作，只释放自持引用。
@@ -643,7 +827,7 @@ function emitTimers(b: Ref<StructuredBuffer>): void {
     rtLabel(f, "loop");
     rtIf(f, L("i"), "ge", L("n"), "done");
     rtSet(f, "p", A("__tx_task_tm")); rtLoad(f, "p", L("p"), 0, 8);
-    rtOp(f, "x", L("i"), "imul", I(24)); rtOp(f, "x", L("x"), "add", L("p")); rtLoad(f, "x", L("x"), 8, 8);
+    rtShift(f, "x", L("i"), "shl", 5); rtOp(f, "x", L("x"), "add", L("p")); rtLoad(f, "x", L("x"), 8, 8);
     rtCall1(f, "", "__tx_task_unref", L("x"));
     rtOp(f, "i", L("i"), "add", I(1)); rtJump(f, "loop");
     rtLabel(f, "done");
@@ -675,6 +859,10 @@ function emitPump(b: Ref<StructuredBuffer>): void {
     rtLabel(f, "check");
     rtIf(f, L("more"), "ne", I(0), "pass");
     rtCall0(f, "", "__tx_task_drain");
+    rtSet(f, "s", G("__tx_io_hook"));
+    rtIf(f, L("s"), "eq", I(0), "noio");
+    rtCallList(f, "", "*s", ioArgs(3, I(0)));
+    rtLabel(f, "noio");
     rtRetVoid(f); check(f);
 
     // __tx_task_round()：跑一轮——按开轮时的就绪队快照依次运行（轮内被取消摘队者跳过）。
@@ -715,7 +903,10 @@ function emitPump(b: Ref<StructuredBuffer>): void {
     // __tx_task_step(win, fn, pc)：同步入口里等待的一步（D3 v0.53）。任务窗口开在入口帧（win，函数 fn）之上；先收割到期
     // 定时器，收割到了就返回由调用方重查；否则就绪队非空就跑一轮；都没有时有定时器就睡到最早到期，没有就是死锁（trap 4014，
     // 位置是这条 await）——所等的再也完成不了。入口帧不能被调用，泵不会重入。
-    f = rtBegin(b, "__tx_task_step", "win fn pc", "x k0 k1 p n", 5, "bootstrap/selfhost/nrt_async.tx");
+    // I/O 等待（nrt_io.tx，异步套接字）：只经线程块里的 __tx_io_hook 间接调用，不用 I/O 的程序不链入它。
+    // 有活的 I/O 等待时：就绪队非空先零超时轮询一次再跑一轮；就绪队空则阻塞在轮询器上，超时取“最早定时器 − 现在”（没有定时器为无限）。
+    // 没有活的 I/O 等待时与原先逐条相同：有定时器睡到最早到期，否则死锁 trap。
+    f = rtBegin(b, "__tx_task_step", "win fn pc", "x k0 k1 p n h t now", 5, "bootstrap/selfhost/nrt_async.tx");
     rtOp(f, "x", L("fn"), "and", I(4294967295)); rtShift(f, "x", L("x"), "shl", 4); rtOp(f, "x", L("x"), "add", G("__tx_rt_table_ptr"));
     rtLoad(f, "x", L("x"), 8, 4); rtShift(f, "x", L("x"), "shl", 4); rtOp(f, "x", L("x"), "add", L("win"));
     rtSetGlobal(f, "__tx_task_win", L("x"));
@@ -726,9 +917,32 @@ function emitPump(b: Ref<StructuredBuffer>): void {
     rtIf(f, L("k1"), "ne", L("k0"), "out");
     rtSet(f, "p", A("__tx_task_rq")); rtLoad(f, "n", L("p"), 8, 8);
     rtIf(f, L("n"), "eq", I(0), "idle");
+    rtSet(f, "h", G("__tx_io_hook"));
+    rtIf(f, L("h"), "eq", I(0), "run");
+    rtCallList(f, "x", "*h", ioArgs(2, I(0)));
+    rtIf(f, L("x"), "eq", I(0), "run");
+    rtSet(f, "h", G("__tx_io_hook"));
+    rtCallList(f, "", "*h", ioArgs(0, I(0)));
+    rtLabel(f, "run");
     rtCall0(f, "", "__tx_task_round");
     rtJump(f, "out");
     rtLabel(f, "idle");
+    rtSet(f, "h", G("__tx_io_hook"));
+    rtIf(f, L("h"), "eq", I(0), "noio");
+    rtCallList(f, "x", "*h", ioArgs(2, I(0)));
+    rtIf(f, L("x"), "eq", I(0), "noio");
+    rtSet(f, "t", I(-1));
+    rtIf(f, L("k1"), "eq", I(0), "poll");
+    rtCall0(f, "now", "__tx_task_now");
+    rtSet(f, "t", A("__tx_task_tm")); rtLoad(f, "t", L("t"), 0, 8); rtLoad(f, "t", L("t"), 0, 8);
+    rtOp(f, "t", L("t"), "sub", L("now"));
+    rtIf(f, L("t"), "ge", I(0), "poll");
+    rtSet(f, "t", I(0));
+    rtLabel(f, "poll");
+    rtSet(f, "h", G("__tx_io_hook"));
+    rtCallList(f, "", "*h", ioArgs(0, L("t")));
+    rtJump(f, "out");
+    rtLabel(f, "noio");
     rtIf(f, L("k1"), "eq", I(0), "deadlock");
     rtCall0(f, "", "__tx_task_wait");
     rtLabel(f, "out"); rtRetVoid(f);
@@ -827,7 +1041,10 @@ function emitBuiltins(b: Ref<StructuredBuffer>): void {
     // 同步入口里（同 await，D3 v0.53）：就地跑泵一步后重扫（列表可能被任务改动，长度一并重取）。
     rtLabel(f, "entry");
     rtIf(f, L("win"), "ne", G("__tx_nrt_entry_win"), "notask");
+    // 入口等多个 Future：本步里全部 I/O 等待都算活的（-1）。
+    rtSetGlobal(f, "__tx_io_entry", I(-1));
     rtCall3(f, "", "__tx_task_step", L("win"), L("fn"), L("pc"));
+    rtSetGlobal(f, "__tx_io_entry", I(0));
     rtJump(f, "top");
     rtLabel(f, "arity"); trapText(b, f, 4010, ARITY);
     trapAt(b, f, "notlist", 4010, "taskAwaitAny 的实参不是 List");
@@ -859,7 +1076,7 @@ function emitBuiltins(b: Ref<StructuredBuffer>): void {
     rtIf(f, L("e"), "lt", L("now"), "add");
     rtSet(f, "dl", L("e"));
     rtLabel(f, "add");
-    rtCall2(f, "", "__tx_task_timer_add", L("dl"), L("fut"));
+    rtCall3(f, "", "__tx_task_timer_add", L("dl"), L("fut"), I(0));
     rtLabel(f, "set");
     rtCall4(f, "", "__tx_nrt_set_new", L("win"), L("a"), I(16), L("fut")); rtRetVoid(f);
     rtLabel(f, "arity"); trapText(b, f, 4010, ARITY);

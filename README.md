@@ -3,25 +3,24 @@
 面向人类与 AI 协作开发的静态类型语言（源文件 `.tx`）。编译器、引用计数运行时、汇编器、链接器、格式化器、LSP／DAP／MCP
 服务全部用太虚自身写成并完全自举，直接生成 PE／ELF／Mach-O 可执行文件——开发与构建都不需要 C 编译器、外部汇编器或链接器。
 
-*Taixu is a statically typed language designed for humans and AI agents working together. The compiler, runtime, assembler,
-linker and language services are written in Taixu itself (fully self-hosted) and emit native executables directly. Docs are
-currently in Chinese.*
+中文 | [English](README.en.md)
 
-> **0.3.0-beta.2 是第二个公测版**，新增可选 GUI 库、HTTPS 客户端与循环标量寄存器分配，详见 [Releases](https://github.com/yockii/taixu-lang/releases) 页的发布说明。
-> beta 不承诺可靠性与兼容性：语言与工具链仍会变化，可能遇到错误、崩溃或错误的结果。
+> **0.3.0-beta.3 是第三个公测版**，新增包管理（试验版）、异步网络与 HTTP 服务端、线程间通道与线程级故障隔离，详见 [Releases](https://github.com/yockii/taixu-lang/releases) 页的发布说明。
+> beta 仍可能遇到错误、崩溃或错误的结果。我们尽可能保持向后兼容：已有程序在新版本里照常编译，确需改变时给出诊断与改法，
+> 详见[兼容与弃用政策](docs/compatibility.md)。
 > 欢迎在使用中把问题反馈到 [Issues](https://github.com/yockii/taixu-lang/issues)。
 
 ## 支持的平台
 
 | 平台 | 发布包 |
 |---|---|
-| Windows x86_64 | `taixu-0.3.0-beta.2-x86_64-windows.zip` |
-| Linux x86_64 | `taixu-0.3.0-beta.2-x86_64-linux.tar.gz` |
-| macOS x86_64（13 及以上） | `taixu-0.3.0-beta.2-x86_64-macos.tar.gz` |
-| macOS arm64（Apple 芯片，13 及以上） | `taixu-0.3.0-beta.2-aarch64-macos.tar.gz` |
+| Windows x86_64 | `taixu-0.3.0-beta.3-x86_64-windows.zip` |
+| Linux x86_64 | `taixu-0.3.0-beta.3-x86_64-linux.tar.gz` |
+| macOS x86_64（13 及以上） | `taixu-0.3.0-beta.3-x86_64-macos.tar.gz` |
+| macOS arm64（Apple 芯片，13 及以上） | `taixu-0.3.0-beta.3-aarch64-macos.tar.gz` |
 
 源码候选编译器支持八个目标：Windows x86_64／arm64、Linux x86_64／arm64／LoongArch64／RISC-V 64、macOS x86_64／arm64。
-用 `--target=<三元组>` 选择，例如 `--target=aarch64-linux`。上表为 beta.2 的发布包。
+用 `--target=<三元组>` 选择，例如 `--target=aarch64-linux`。上表为 beta.3 的发布包。
 Windows x86_64、Linux x86_64、macOS arm64 执行完整宿主门；其余目标的交叉构建与结构检查、实际运行分别验证和记账。
 
 ## 安装
@@ -87,8 +86,8 @@ test "greet" {
 ## 文档
 
 - [教程](docs/tutorial/README.md)：从安装到异步、模块与工具链，每章附可运行的样例。
-- [语言规范](docs/design/D3-s1-language-spec-v0.54.md)（D3 v0.54）与[语法速览](docs/design/D3-s1-syntax-tour-v0.1.tx)。
-- 给 AI 的[语言指南](docs/ai/llm-guide-s1.md)与可分发的 [skill 包](skill/taixu/SKILL.md)；工具链的[兼容变更](docs/ai/toolchain-changes.md)。
+- [语言规范](docs/design/D3-s1-language-spec-v0.64.md)（D3 v0.64）与[语法速览](docs/design/D3-s1-syntax-tour-v0.1.tx)。
+- 给 AI 的[语言指南](docs/ai/llm-guide-s1.md)与可分发的 [skill 包](skill/taixu/SKILL.md)；工具链的[兼容变更](docs/ai/toolchain-changes.md)与[兼容与弃用政策](docs/compatibility.md)。
 - 工具：[编译画像](docs/tools/compiler-profile.md)、[链接映射](docs/tools/link-map.md)、[固定快照批次验证](docs/tools/gate-batches.md)。
 - 安全：LSP／MCP 的[信任与资源边界](docs/design/v052-tool-security-boundaries-v0.3-20261023.md)、
   [信任根解析为真实路径](docs/design/v052-real-roots-v0.1-20261026.md)；调试工具[堆检查](docs/design/v052-heap-check-tool-v0.1-20261026.md)。
@@ -102,7 +101,7 @@ test "greet" {
 
 ## 从源码构建与验证
 
-需要已发布的 `taixu` 0.3.0-beta.1 或更新版本作为种子——与 Rust、Go 用上一版编译器自举相同：
+需要已发布的 `taixu` 0.3.0-beta.2 或更新版本作为种子——与 Rust、Go 用上一版编译器自举相同：
 
 ```sh
 taixu run --toolchain scripts/build.tx --compiler /path/to/taixu --out work/bin
@@ -116,6 +115,10 @@ taixu run --toolchain scripts/gate.tx --compiler /path/to/taixu
 
 构建与门都只需要种子 `taixu`（门与各门步都由太虚写成），另需一个 C 编译器（独立的运行时安全校验用；
 可用环境变量 `TAIXU_TEST_CC` 指定）；门在 Windows、Linux 与 Apple 芯片的 macOS 上运行。标准库位于 `stdlib/`，门会自动使用它。
+
+## 安全
+
+发现安全问题请按 [SECURITY.md](SECURITY.md) 私下报告，不要提公开 issue。
 
 ## 许可证
 

@@ -1,0 +1,164 @@
+// std/proxy 的选择规则与经代理的连接：环境变量的取舍（大小写、CGI 下忽略 HTTP_PROXY）、no_proxy 匹配、回环直连、代理地址解析
+// （凭据编成 Basic、百分号解码、IPv6、缺省端口、不支持的协议报错）；线程里起一个假代理，经 fetch 覆盖明文的绝对形式请求、
+// https 的 CONNECT 隧道（代理只验证收到 TLS 握手的第一个字节，随后关闭）与代理拒绝（407）。
+// 运行：taixu test tests/proxy.tx
+import { ProxySetting, proxyChoose, proxyParse, proxyBypassed, proxyLoopback } from "std/proxy";
+import { fetch } from "std/fetch";
+import { connOpenProxied } from "std/conn";
+import { deadlineAfterMs } from "std/deadline";
+import { setenv, getenv } from "std/os";
+import { listenTcp, accept, read, writeAll, close, tcpListenerClose, tcpListenerAddr, tcpListenerDetach, adoptListener, TcpConn } from "std/net";
+
+function envOf(pairs: List<string>): (string) => string {
+    return (name: string): string => {
+        let i = 0;
+        while (i + 1 < listLen(pairs)) {
+            if (listGet(pairs, i) == name) { return listGet(pairs, i + 1); }
+            i = i + 2;
+        }
+        return "";
+    };
+}
+
+function chosen(host: string, secure: bool, pairs: List<string>): string {
+    const p = proxyChoose(host, secure, envOf(pairs)) catch (e) { return "error: " + e.message; };
+    if (!p.use) { return "direct"; }
+    return p.host + ":" + toStr(p.port);
+}
+
+test "代理选择：变量的取舍与回环直连" {
+    assert(chosen("example.com", true, ["https_proxy", "http://p1:8080", "HTTPS_PROXY", "http://p2:8080"]) == "p1:8080", "小写优先");
+    assert(chosen("example.com", true, ["HTTPS_PROXY", "p2:3128"]) == "p2:3128", "大写、省略 http://");
+    assert(chosen("example.com", true, ["http_proxy", "http://p1:8080"]) == "direct", "https 不看 http_proxy");
+    assert(chosen("example.com", false, ["HTTP_PROXY", "http://p2"]) == "p2:80", "缺省端口 80");
+    assert(chosen("example.com", false, ["HTTP_PROXY", "http://p2", "REQUEST_METHOD", "GET"]) == "direct", "CGI 下忽略 HTTP_PROXY");
+    assert(chosen("example.com", false, ["http_proxy", "http://p1", "REQUEST_METHOD", "GET"]) == "p1:80", "CGI 下小写照用");
+    assert(chosen("localhost", true, ["https_proxy", "http://p1:8080"]) == "direct", "localhost 直连");
+    assert(chosen("127.0.0.9", true, ["https_proxy", "http://p1:8080"]) == "direct", "127/8 直连");
+    assert(chosen("::1", true, ["https_proxy", "http://p1:8080"]) == "direct", "::1 直连");
+    assert(chosen("example.com", true, ["https_proxy", "socks5://p1:1080"]) == "error: proxy: 只支持 http:// 代理，不支持 socks5://", "不支持的协议报错");
+    assert(chosen("example.com", true, ["https_proxy", "  "]) == "direct", "空白等于未设置");
+}
+
+test "代理选择：no_proxy" {
+    assert(proxyBypassed("example.com", "*"), "星号");
+    assert(proxyBypassed("a.example.com", "foo.org, example.com"), "子域");
+    assert(proxyBypassed("example.com", ".example.com"), "前导点匹配本域");
+    assert(!proxyBypassed("badexample.com", "example.com"), "不按后缀字符串误配");
+    assert(proxyBypassed("Example.COM", "example.com:443"), "忽略大小写与端口");
+    assert(proxyBypassed("10.0.0.1", "10.0.0.1"), "IP 字面量");
+    assert(proxyBypassed("fe80::1", "[fe80::1]:8080"), "IPv6 条目");
+    assert(chosen("internal.corp", true, ["https_proxy", "http://p1:8080", "NO_PROXY", "corp"]) == "direct", "大写 NO_PROXY");
+    assert(proxyLoopback("x.localhost") && !proxyLoopback("localhost.example"), "localhost 子域");
+}
+
+test "代理地址解析：凭据与 IPv6" {
+    const a = proxyParse("http://user:pa%40ss@proxy.example:3128/") catch panic("parse");
+    assert(a.use && a.host == "proxy.example" && a.port == 3128, "主机与端口");
+    assert(a.authorization == "Basic dXNlcjpwYUBzcw==", "百分号解码后编成 Basic");
+    const b = proxyParse("[::1]:8888") catch panic("parse v6");
+    assert(b.host == "::1" && b.port == 8888 && b.authorization == "", "IPv6 字面量");
+    assert(parseFails("http://:8080") && parseFails("http://p:0") && parseFails("http://p:99999") && parseFails("https://p:1"), "无效地址报错");
+}
+
+function parseFails(s: string): bool {
+    const p = proxyParse(s) catch (e) { return true; };
+    return false;
+}
+
+// 经 proxy 连 example.test:443 的结果：成功得空串，失败得错误信息。
+function proxiedFailure(proxy: ProxySetting): string {
+    const deadline = deadlineAfterMs(10000) catch (e) { return "deadline: " + e.message; };
+    const conn = connOpenProxied(proxy, "example.test", 443, true, deadline, listNew(), (): bool => false) catch (e) { return e.message; };
+    return "";
+}
+
+// 监听器由测试线程建好（端口 0），经 tcpListenerDetach 交给假代理线程。
+struct Listener { token: int, port: int }
+
+async function listenLocal(): Listener {
+    const l = await listenTcp("127.0.0.1:0", 8) catch (e) { return Listener { token: -1, port: -1 }; };
+    const port = tcpListenerAddr(l).port;
+    return Listener { token: tcpListenerDetach(l), port: port };
+}
+
+async function head(c: TcpConn): string {
+    let raw = "";
+    while (strFind(raw, "\r\n\r\n") < 0) {
+        const part = await read(c, 1, 0) catch (e) { return raw; };
+        if (bytesLen(part) == 0) { return raw; }
+        raw = raw + (bytesToStr(part) catch "");
+    }
+    return raw;
+}
+
+async function say(c: TcpConn, text: string): void {
+    await writeAll(c, bytesFromStr(text), 0) catch (e) { return; };
+}
+
+// 假代理：接一个连接，把收到的请求头记下来按 mode 回应。返回值：请求头＋（隧道时）"|tls" 表示随后收到了 TLS 握手的首字节 0x16。
+async function fakeProxy(token: int, mode: int): string | Error {
+    const l = adoptListener(token)?;
+    const c = await accept(l, 0) catch (e) { return e; };
+    const request = await head(c) catch "";
+    let seen = request;
+    if (mode == 0) {
+        await say(c, "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nproxied!") catch (e) { return e; };
+    } else if (mode == 1) {
+        await say(c, "HTTP/1.1 200 Connection established\r\n\r\n") catch (e) { return e; };
+        const first = await read(c, 1, 0) catch bytesNew(0);
+        if (bytesLen(first) == 1 && (bytesGet(first, 0) ?? 0) == 22) { seen = seen + "|tls"; }
+    } else {
+        await say(c, "HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") catch (e) { return e; };
+    }
+    close(c);
+    tcpListenerClose(l);
+    return seen;
+}
+
+test "经代理：明文请求用绝对形式" {
+    const ls = await listenLocal() catch Listener { token: -1, port: -1 };
+    assert(ls.token >= 0, "建好监听");
+    const token = ls.token;
+    const server = threadSpawn((): string => {
+            return await fakeProxy(token, 0) catch "";
+        });
+    const saved = getenv("http_proxy");
+    setenv("http_proxy", "http://u:p@127.0.0.1:" + toStr(ls.port)) catch panic("setenv");
+    const page = fetch("http://example.test/a?b=1#frag") catch (e) { setenv("http_proxy", saved) catch (e2) {}; panic(e.message); };
+    setenv("http_proxy", saved) catch panic("setenv");
+    assert(page.status == 200 && (bytesToStr(page.body) catch "") == "proxied!", "经代理取到正文");
+    const seen = threadJoin(server) catch "";
+    assert(strFind(seen, "GET http://example.test/a?b=1 HTTP/1.1\r\n") == 0, "绝对形式、去掉片段");
+    assert(strFind(seen, "\r\nHost: example.test\r\n") > 0, "Host 头");
+}
+
+test "经代理：https 走 CONNECT 隧道，TLS 端到端" {
+    const ls = await listenLocal() catch Listener { token: -1, port: -1 };
+    assert(ls.token >= 0, "建好监听");
+    const token = ls.token;
+    const server = threadSpawn((): string => {
+            return await fakeProxy(token, 1) catch "";
+        });
+    const proxy = ProxySetting { use: true, host: "127.0.0.1", port: ls.port, authorization: "Basic dTpw" };
+    const failure = proxiedFailure(proxy);
+    const seen = threadJoin(server) catch "";
+    assert(len(failure) > 0 && strFind(failure, "代理") < 0, "代理关闭后 TLS 握手失败，不算代理错误：" + failure);
+    assert(strFind(seen, "CONNECT example.test:443 HTTP/1.1\r\n") == 0, "CONNECT 请求行");
+    assert(strFind(seen, "\r\nProxy-Authorization: Basic dTpw\r\n") > 0, "代理认证头");
+    assert(strFind(seen, "|tls") > 0, "隧道建立后发出 TLS 握手");
+}
+
+test "经代理：代理拒绝时报出状态码" {
+    const ls = await listenLocal() catch Listener { token: -1, port: -1 };
+    assert(ls.token >= 0, "建好监听");
+    const token = ls.token;
+    const server = threadSpawn((): string => {
+            return await fakeProxy(token, 2) catch "";
+        });
+    const proxy = ProxySetting { use: true, host: "127.0.0.1", port: ls.port, authorization: "" };
+    const message = proxiedFailure(proxy);
+    const seen = threadJoin(server) catch "";
+    assert(strFind(seen, "CONNECT example.test:443 ") == 0, "收到 CONNECT");
+    assert(strFind(message, "407") > 0, "错误信息带 407：" + message);
+}

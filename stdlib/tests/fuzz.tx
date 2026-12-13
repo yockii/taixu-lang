@@ -1,0 +1,241 @@
+// 解析器的变异模糊测试：每个解析器取已入库的合法样本（tests/vectors），按固定种子做确定性变异（翻转字节、改成随机值、截断、删一段、
+// 重复一段、插入随机字节、把字节改成 0x80～0xff 的大长度值），每轮叠加一到四种，喂给解析器。判据：只许正常返回（成功或 Error），
+// 任何 trap、越界、溢出或卡死都让本进程失败（verify 对每个测试有 CPU 时限）。种子固定，失败可按轮次复现。
+// 覆盖：X.509 证书、HTTP 响应（含 chunked 与 gzip 解码）、TLS 1.3 记录层与 ServerHello、PNG、deflate／gzip、JSON、DNS 应答、zip 归档。
+import { x509ParseCertificate } from "std/x509";
+import { httpClientReceiver, httpClientFeed, httpClientFinish } from "std/http_client";
+import { httpDefaultLimits } from "std/http_wire";
+import { tls13Client, tls13Start, tls13Receive } from "std/tls13_client";
+import { decodePng } from "std/image";
+import { gzipDecode } from "std/gzip";
+import { inflate } from "std/compress";
+import { jsonParse } from "std/json";
+import { dnsParseReply } from "std/dns_wire";
+import { zipRead, zipDefaultLimits } from "std/zip";
+import { Random, randomNew, randomRange } from "std/random";
+import { p256Hex } from "std/crypto/p256_field";
+import { getenvOr } from "std/os";
+import { parseInt } from "std/strconv";
+
+// 门里每个解析器几百轮；环境变量 TAIXU_FUZZ_SCALE（正整数）把轮数放大，用于本机长跑。
+function scale(): int {
+    const n = parseInt(getenvOr("TAIXU_FUZZ_SCALE", "1")) catch 1;
+    if (n < 1) { return 1; }
+    return n;
+}
+const ROUNDS: int = 300 * scale();
+
+function lines(path: string): List<string> {
+    const text = readFile(path) catch panic("读不了 " + path);
+    const out: List<string> = listNew();
+    for (line in strSplit(text, "\n")) {
+        if (len(line) > 0 && byteAt(line, 0) != 35) { listPush(out, line); }
+    }
+    return out;
+}
+
+function hexBytes(h: string): Bytes { return p256Hex(h); }
+
+function ints(b: Bytes): List<int> {
+    const out: List<int> = listNew();
+    let i = 0;
+    while (i < bytesLen(b)) { listPush(out, bytesGet(b, i) catch 0); i = i + 1; }
+    return out;
+}
+
+// 一到四种变异叠加；结果至多 1 MiB。
+function mutate(r: Ref<Random>, input: Bytes): Bytes {
+    const out = bytesSlice(input, 0, bytesLen(input));
+    const ops = randomRange(r, 1, 5);
+    let k = 0;
+    while (k < ops) {
+        const n = bytesLen(out);
+        const op = randomRange(r, 0, 7);
+        if (n == 0) {
+            bytesPush(out, randomRange(r, 0, 256));
+        } else if (op == 0) {
+            const at = randomRange(r, 0, n); bytesSet(out, at, (bytesGet(out, at) catch 0) ^ (1 << randomRange(r, 0, 8)));
+        } else if (op == 1) {
+            bytesSet(out, randomRange(r, 0, n), randomRange(r, 0, 256));
+        } else if (op == 2) {
+            const keep = randomRange(r, 0, n);
+            const cut = bytesSlice(out, 0, keep);
+            return cut;
+        } else if (op == 3) {
+            const at = randomRange(r, 0, n); let count = randomRange(r, 1, 17); if (at + count > n) { count = n - at; }
+            const head = bytesSlice(out, 0, at); bytesAppend(head, bytesSlice(out, at + count, n - at - count)); return head;
+        } else if (op == 4) {
+            const at = randomRange(r, 0, n); let count = randomRange(r, 1, 33); if (at + count > n) { count = n - at; }
+            if (n + count <= 1048576) {
+                const head = bytesSlice(out, 0, at + count); bytesAppend(head, bytesSlice(out, at, n - at)); return head;
+            }
+        } else if (op == 5) {
+            const at = randomRange(r, 0, n + 1); const extra = bytesNew(0); let count = randomRange(r, 1, 9);
+            while (count > 0) { bytesPush(extra, randomRange(r, 0, 256)); count = count - 1; }
+            const head = bytesSlice(out, 0, at); bytesAppend(head, extra); bytesAppend(head, bytesSlice(out, at, n - at)); return head;
+        } else {
+            bytesSet(out, randomRange(r, 0, n), randomRange(r, 128, 256));
+        }
+        k = k + 1;
+    }
+    return out;
+}
+
+function corpus(path: string, field: int): List<Bytes> {
+    const out: List<Bytes> = listNew();
+    for (line in lines(path)) {
+        const parts = strSplit(line, " ");
+        if (listLen(parts) > field) { listPush(out, hexBytes(listGet(parts, field))); }
+    }
+    return out;
+}
+
+test "fuzz：X.509 证书解析" {
+    const seeds: List<Bytes> = listNew();
+    for (line in lines("tests/vectors/x509.txt")) {
+        const parts = strSplit(line, " ");
+        if (listGet(parts, 0) == "good") { listPush(seeds, hexBytes(listGet(parts, 1))); }
+    }
+    assert(listLen(seeds) >= 3, "证书样本");
+    const r = randomNew(20261125);
+    let accepted = 0; let i = 0;
+    while (i < ROUNDS * 2) {
+        const input = mutate(r, listGet(seeds, i % listLen(seeds)));
+        const c = x509ParseCertificate(input) catch (e) { i = i + 1; continue; };
+        accepted = accepted + 1; i = i + 1;
+    }
+    assert(accepted < ROUNDS * 2, "大多数变异被拒绝");
+}
+
+function httpOnce(data: Bytes, split: int): void | Error {
+    const state = httpClientReceiver("GET", httpDefaultLimits())?;
+    let at = 0;
+    while (at < bytesLen(data) && !state.done) {
+        let n = split; if (at + n > bytesLen(data)) { n = bytesLen(data) - at; }
+        httpClientFeed(state, bytesSlice(data, at, n), false)?; at = at + n;
+    }
+    if (!state.done) { httpClientFeed(state, bytesNew(0), true)?; }
+    const done = httpClientFinish(state)?;
+}
+
+test "fuzz：HTTP 响应（分帧、chunked、gzip）" {
+    const seeds: List<Bytes> = listNew();
+    listPush(seeds, bytesFromStr("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Type: text/plain\r\n\r\nhello"));
+    listPush(seeds, bytesFromStr("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nwiki\r\n5;x=y\r\npedia\r\n0\r\nT: v\r\n\r\n"));
+    listPush(seeds, bytesFromStr("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 0\r\n\r\n"));
+    const gz = corpus("tests/vectors/http-client.txt", 1);
+    const head = bytesFromStr("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: " + toStr(bytesLen(listGet(gz, 1))) + "\r\n\r\n");
+    bytesAppend(head, listGet(gz, 1));
+    listPush(seeds, head);
+    const r = randomNew(20261126);
+    let i = 0;
+    while (i < ROUNDS * 2) {
+        httpOnce(mutate(r, listGet(seeds, i % listLen(seeds))), randomRange(r, 1, 64)) catch (e) {};
+        i = i + 1;
+    }
+}
+
+test "fuzz：TLS 1.3 记录层与 ServerHello" {
+    const sh = corpus("tests/vectors/tls13-handshake.txt", 1);
+    // 第二行是 ServerHello 消息；装进一条握手记录（类型 22、版本 0x0303、长度）。
+    let msg = bytesNew(0);
+    for (line in lines("tests/vectors/tls13-handshake.txt")) {
+        const parts = strSplit(line, " ");
+        if (listGet(parts, 0) == "sh") { msg = hexBytes(listGet(parts, 1)); }
+    }
+    assert(bytesLen(msg) > 0 && listLen(sh) > 0, "ServerHello 样本");
+    const record = bytesNew(0);
+    bytesPush(record, 22); bytesPush(record, 3); bytesPush(record, 3); bytesPush(record, bytesLen(msg) >> 8); bytesPush(record, bytesLen(msg) & 255);
+    bytesAppend(record, msg);
+    const r = randomNew(20261127);
+    let i = 0;
+    // 每轮新建客户端（含密钥生成）较慢，轮数取三分之一。
+    while (i < ROUNDS / 3) {
+        const state = tls13Client("example.test", 1794456000, listNew()) catch panic("client");
+        const first = tls13Start(state) catch panic("start");
+        const p = tls13Receive(state, mutate(r, record), randomRange(r, 0, 2) == 1) catch (e) { i = i + 1; continue; };
+        i = i + 1;
+    }
+}
+
+test "fuzz：PNG 解码" {
+    const seeds: List<Bytes> = listNew();
+    for (line in lines("tests/vectors/png-vectors.txt")) {
+        if (strFind(line, "png:") == 0) {
+            const eq = strFind(line, "= ");
+            if (eq > 0) { listPush(seeds, hexBytes(strSlice(line, eq + 2, len(line)))); }
+        }
+    }
+    assert(listLen(seeds) >= 1, "PNG 样本");
+    const r = randomNew(20261128);
+    let i = 0;
+    while (i < ROUNDS) {
+        const input = mutate(r, listGet(seeds, i % listLen(seeds)));
+        const img = decodePng(ints(input)) catch (e) { i = i + 1; continue; };
+        i = i + 1;
+    }
+}
+
+test "fuzz：deflate 与 gzip" {
+    const seeds = corpus("tests/vectors/http-client.txt", 1);
+    assert(listLen(seeds) >= 3, "gzip 样本");
+    const r = randomNew(20261129);
+    let i = 0;
+    while (i < ROUNDS) {
+        const input = mutate(r, listGet(seeds, 1 + i % (listLen(seeds) - 1)));
+        const g = gzipDecode(input, 1048576) catch bytesNew(0);
+        if (bytesLen(input) > 10) {
+            const raw = bytesSlice(input, 10, bytesLen(input) - 10);
+            const f = inflate(ints(raw)) catch (e) { i = i + 1; continue; };
+        }
+        i = i + 1;
+    }
+}
+
+test "fuzz：JSON 解析" {
+    const seeds: List<string> = listNew();
+    listPush(seeds, "{\"name\":\"太虚\",\"tags\":[1,2.5,-3e2,true,false,null],\"nested\":{\"a\":[{}],\"s\":\"\\u00e9\\n\"}}");
+    listPush(seeds, "[0,-0.0,1e308,\"\\\"q\\\"\",[[[[]]]]]");
+    const r = randomNew(20261130);
+    let i = 0;
+    while (i < ROUNDS * 2) {
+        const bytes = mutate(r, bytesFromStr(listGet(seeds, i % listLen(seeds))));
+        const text = bytesToStr(bytes) catch (e) { i = i + 1; continue; };
+        const v = jsonParse(text) catch (e) { i = i + 1; continue; };
+        i = i + 1;
+    }
+}
+
+test "fuzz：DNS 应答" {
+    const seeds: List<Bytes> = listNew();
+    const kinds: List<int> = listNew();
+    for (line in lines("tests/vectors/dns.txt")) {
+        const parts = strSplit(line, " ");
+        const name = listGet(parts, 0);
+        if (name == "a" || name == "cname") { listPush(seeds, hexBytes(listGet(parts, 1))); listPush(kinds, 1); }
+        if (name == "aaaa") { listPush(seeds, hexBytes(listGet(parts, 1))); listPush(kinds, 28); }
+    }
+    assert(listLen(seeds) >= 2, "DNS 样本");
+    const r = randomNew(20261131);
+    let i = 0;
+    while (i < ROUNDS * 2) {
+        const at = i % listLen(seeds);
+        const reply = dnsParseReply(mutate(r, listGet(seeds, at)), "www.example.test", listGet(kinds, at), 0x1234) catch (e) { i = i + 1; continue; };
+        i = i + 1;
+    }
+}
+
+test "fuzz：zip 归档" {
+    const seeds: List<Bytes> = listNew();
+    for (line in lines("tests/vectors/zip-vectors.txt")) {
+        const parts = strSplit(line, " ");
+        if (listGet(parts, 1) == "good") { listPush(seeds, hexBytes(listGet(parts, 2))); }
+    }
+    assert(listLen(seeds) >= 2, "zip 样本");
+    const r = randomNew(20261132);
+    let i = 0;
+    while (i < ROUNDS) {
+        const entries = zipRead(mutate(r, listGet(seeds, i % listLen(seeds))), zipDefaultLimits()) catch (e) { i = i + 1; continue; };
+        i = i + 1;
+    }
+}

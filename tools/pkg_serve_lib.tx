@@ -1,0 +1,217 @@
+// 自建镜像／代理服务（`taixu pkg serve`）：把一个按取包协议甲布局的目录（缺省为
+// 缓存的下载区）经 HTTP 对外提供，缺的文件按需回源。建在 std/http_server（拉取式）上，回源用 pkg_fetch_lib 的异步取。
+//
+//   pkg_fetch serve --dir <目录> [--addr <主机:端口>] [--upstream <基地址>] [--offline] [--base <地址>]
+//
+// - 只服务 GET／HEAD 的 /<包路径>/@v/list、/<包路径>/@v/<版本>.info、.pkg、.zip，其余 404；包路径按规则校验后只映射到目录内的文件。
+// - 回源：.info／.pkg／.zip 缺失时从上游取（--upstream 给的镜像，否则按包路径的托管站），落盘后不再改；同一文件同时有多个请求时
+//   只回源一次。list 合并上游的版本与本地已有的版本（上游失败时只给本地的）。--offline 只用本地文件。
+// - 回源不带任何令牌（私有仓库的包不经镜像外泄），也不核对内容哈希（镜像没有锁，核对在使用方的编译器一侧）。
+// - 每个请求一行日志写到标准输出：方法、路径、状态、字节数、耗时。
+import { Ctx, Tag, newCtx, listTags, mirrorTags, parseRepo, manifestOf, fetchInfoText, fetchArchiveTo, addToList } from "./pkg_fetch_lib";
+import { HttpServer, HttpRequest, HttpResponse, httpListen, httpServerDefaults, httpAccept, httpRespond } from "std/http_server";
+import { HttpHeader } from "std/http_wire";
+import { makeDirAll } from "std/dir";
+import { fsExists, fsRename, fsRemove } from "std/fs";
+
+struct Serve {
+    dir: string,
+    offline: bool,
+    upstream: Ref<Ctx>,
+    local: Ref<Ctx>,
+    busy: Map<string, bool>,
+}
+
+function readBytes(p: string): Bytes? {
+    const d = readFileBytes(p) catch (e) { return None; };
+    return d;
+}
+
+function header(name: string, value: string): HttpHeader { return HttpHeader { name: name, value: bytesFromStr(value) }; }
+
+function segmentOk(s: string): bool {
+    if (len(s) == 0 || s == "." || s == "..") { return false; }
+    for (c in s) {
+        const ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 46 || c == 95 || c == 126;
+        if (!ok) { return false; }
+    }
+    return true;
+}
+
+/// 包路径是否可服务：至少三段、各段只含字母数字与 -._~、不为 . 或 ..，首段（主机）含点。
+export function servePathOk(path: string): bool {
+    const parts = strSplit(path, "/");
+    if (listLen(parts) < 3 || strFind(listGet(parts, 0), ".") < 0) { return false; }
+    for (p in parts) { if (!segmentOk(p)) { return false; } }
+    return true;
+}
+
+function semverFile(name: string, ext: string): string {
+    if (len(name) <= len(ext) || strSlice(name, len(name) - len(ext), len(name)) != ext) { return ""; }
+    const v = strSlice(name, 0, len(name) - len(ext));
+    if (len(v) < 6 || byteAt(v, 0) != 118) { return ""; }
+    for (c in strSlice(v, 1, len(v))) {
+        const ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 46;
+        if (!ok) { return ""; }
+    }
+    return v;
+}
+
+async function respond(req: HttpRequest, status: int, kind: string, body: Bytes): void | Error {
+    const headers: List<HttpHeader> = listNew();
+    if (len(kind) > 0) { listPush(headers, header("Content-Type", kind)); }
+    if (status == 405) { listPush(headers, header("Allow", "GET, HEAD")); }
+    (await httpRespond(req, HttpResponse { status: status, headers: headers, body: body }))?;
+}
+
+function kindOf(file: string): string {
+    if (strFind(file, ".zip") > 0) { return "application/zip"; }
+    if (strFind(file, ".info") > 0) { return "application/json"; }
+    return "text/plain; charset=utf-8";
+}
+
+// 同一文件只回源一次：别的请求等它完成（至多 10 分钟）。
+async function claim(s: Ref<Serve>, key: string): bool {
+    let waited = 0;
+    while (mapGet(s.busy, key) ?? false) {
+        (await sleepMs(50)) catch (e) { return false; };
+        waited = waited + 50;
+        if (waited > 600000) { return false; }
+    }
+    mapSet(s.busy, key, true);
+    return true;
+}
+
+function release(s: Ref<Serve>, key: string): void { mapSet(s.busy, key, false); }
+
+// 回源取一个文件写到 target（先写临时文件再改名，已有的不覆盖）。
+async function fill(s: Ref<Serve>, path: string, version: string, file: string, target: string): void | Error {
+    const tmp = target + ".tmp-" + toStr(nowMs());
+    const parent = strSlice(target, 0, len(target) - len(file) - 1);
+    makeDirAll(parent)?;
+    if (strFind(file, ".pkg") > 0) {
+        // 本地已有归档（旧缓存）时从归档里读出清单，不回源。
+        if (fsExists(parent + "/" + version + ".zip")) { (await manifestOf(s.local, path, version, tmp))?; }
+        else { (await manifestOf(s.upstream, path, version, tmp))?; }
+    } else if (strFind(file, ".info") > 0) {
+        writeFile(tmp, (await fetchInfoText(s.upstream, path, version))?)?;
+    } else {
+        (await fetchArchiveTo(s.upstream, path, version, tmp))?;
+    }
+    if (fsExists(target)) { fsRemove(tmp) catch (e) {}; return; }
+    fsRename(tmp, target) catch (e) { fsRemove(tmp) catch (e2) {}; return e; };
+    addToList(parent + "/list", version) catch (e) {};
+}
+
+async function listText(s: Ref<Serve>, path: string, local: string): string {
+    const seen: Map<string, bool> = mapNew();
+    let out = "";
+    for (line in strSplit(readFile(local) catch "", "\n")) {
+        const v = semverFile(line + ".x", ".x");
+        if (len(v) == 0 || mapHas(seen, v)) { continue; }
+        mapSet(seen, v, true);
+        out = out + v + "\n";
+    }
+    if (s.offline) { return out; }
+    let tags: List<Tag> = listNew();
+    if (len(s.upstream.mirror) > 0) {
+        tags = (await mirrorTags(s.upstream, path, false)) catch (e) { return out; };
+    } else {
+        const repo = parseRepo(path) catch (e) { return out; };
+        tags = (await listTags(s.upstream, repo)) catch (e) { return out; };
+    }
+    for (t in tags) {
+        if (mapHas(seen, t.tag)) { continue; }
+        mapSet(seen, t.tag, true);
+        out = out + t.tag + "\n";
+    }
+    return out;
+}
+
+async function handle(s: Ref<Serve>, req: HttpRequest): void | Error {
+    const start = nowMs();
+    let status = 200;
+    let body = bytesNew(0);
+    let kind = "";
+    const at = strFind(req.path, "/@v/");
+    if (req.method != "GET" && req.method != "HEAD") {
+        status = 405;
+    } else if (strFind(req.path, "/") != 0 || at <= 1) {
+        status = 404;
+    } else {
+        const path = strSlice(req.path, 1, at);
+        const file = strSlice(req.path, at + 4, len(req.path));
+        let version = semverFile(file, ".info");
+        if (len(version) == 0) { version = semverFile(file, ".pkg"); }
+        if (len(version) == 0) { version = semverFile(file, ".zip"); }
+        if (!servePathOk(path) || (file != "list" && len(version) == 0)) {
+            status = 404;
+        } else {
+            const target = s.dir + "/" + path + "/@v/" + file;
+            kind = kindOf(file);
+            if (file == "list") {
+                body = bytesFromStr((await listText(s, path, target)) catch "");
+            } else if (fsExists(target)) {
+                const data = readBytes(target);
+                if (data == None) { status = 500; } else { body = data; }
+            } else if (s.offline) {
+                status = 404;
+            } else {
+                const key = path + "@" + file;
+                if (!((await claim(s, key)) catch false)) {
+                    status = 503;
+                } else {
+                    let failure = "";
+                    if (!fsExists(target)) { (await fill(s, path, version, file, target)) catch (e) { failure = e.message; }; }
+                    release(s, key);
+                    if (len(failure) > 0) {
+                        status = 502;
+                        if (strFind(failure, "没有") >= 0 || strFind(failure, "404") >= 0 || strFind(failure, "不支持") >= 0) { status = 404; }
+                        body = bytesFromStr(failure + "\n");
+                        kind = "text/plain; charset=utf-8";
+                    } else {
+                        const data = readBytes(target);
+                        if (data == None) { status = 500; } else { body = data; }
+                    }
+                }
+            }
+        }
+    }
+    if (status == 404 && bytesLen(body) == 0) { body = bytesFromStr("not found\n"); kind = "text/plain; charset=utf-8"; }
+    (await respond(req, status, kind, body)) catch (e) {};
+    print(req.method + " " + req.target + " " + toStr(status) + " " + toStr(bytesLen(body)) + " " + toStr(nowMs() - start) + "ms");
+}
+
+/// serve 子命令（见文件头）；base 为 --base（测试用，把托管站换成给定地址）。前台运行到出错或被结束。
+export async function serveMain(base: string, args: List<string>): int {
+    let addr = "127.0.0.1:7070";
+    let dir = "";
+    let upstream = "";
+    let offline = false;
+    let b = base;
+    let i = 0;
+    while (i < listLen(args)) {
+        const a = listGet(args, i);
+        if (a == "--addr" && i + 1 < listLen(args)) { addr = listGet(args, i + 1); i = i + 2; continue; }
+        if (a == "--dir" && i + 1 < listLen(args)) { dir = listGet(args, i + 1); i = i + 2; continue; }
+        if (a == "--upstream" && i + 1 < listLen(args)) { upstream = listGet(args, i + 1); i = i + 2; continue; }
+        if (a == "--base" && i + 1 < listLen(args)) { b = listGet(args, i + 1); i = i + 2; continue; }
+        if (a == "--offline") { offline = true; i = i + 1; continue; }
+        eprint("pkg serve: 不认识的参数 " + a + "（用法：serve --dir <目录> [--addr <主机:端口>] [--upstream <基地址>] [--offline]）");
+        return 64;
+    }
+    if (len(dir) == 0) { eprint("pkg serve: 缺 --dir"); return 64; }
+    while (len(dir) > 1 && (byteAt(dir, len(dir) - 1) == 47 || byteAt(dir, len(dir) - 1) == 92)) { dir = strSlice(dir, 0, len(dir) - 1); }
+    makeDirAll(dir) catch (e) { eprint("pkg serve: 建不了目录 " + dir + "：" + e.message); return 1; };
+    const s = new Serve { dir: dir, offline: offline, upstream: newCtx(b, upstream), local: newCtx("", "file:" + dir), busy: mapNew() };
+    const srv = (await httpListen(addr, httpServerDefaults())) catch (e) { eprint("pkg serve: 监听不了 " + addr + "：" + e.message); return 1; };
+    let source = "托管站";
+    if (len(upstream) > 0) { source = upstream; }
+    if (offline) { source = "不回源"; }
+    print("taixu pkg serve：在 http://" + addr + "/ 提供 " + dir + "（回源：" + source + "）");
+    while (true) {
+        const req = (await httpAccept(srv)) catch (e) { eprint("pkg serve: " + e.message); return 1; };
+        detach handle(s, req);
+    }
+    return 0;
+}

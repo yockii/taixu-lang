@@ -15,7 +15,7 @@ description: 太虚（Taixu）语言开发规范与上手指南。在创建、�
 
 **安装**：将本目录（`skill/taixu/`）复制到你的 Agent 技能目录（ZCode：`~/.zcode/skills/`；Claude Code：`.claude/skills/`；其它 Agent 按其技能机制注册）。
 
-> 工具链版本 0.3.0-beta.2（第二个公测版）。当前规范 D3 v0.54；命令以 `taixu capabilities` 为准。
+> 工具链版本 0.3.0-beta.3（第三个公测版）。当前规范 D3 v0.64；命令以 `taixu capabilities` 为准。
 
 > 开始生成代码前查询 taixu capabilities --format=json，核对 toolchain_version、diagnostic_version 与 schemas。遇到版本差异，用 taixu changes --format=json 查看迁移示例；applicability=unavailable 表示尚无自动修复。当前不提供 edition/API 版本门。
 
@@ -52,8 +52,22 @@ TS 的皮（function / let / const / import / 花括号）、静态类型朴实�
 | 对象 | 引用语义 | struct **值语义**；`Ref<T>` 才是引用 | `new` 产生 `Ref` |
 | 相等 | 原始按值、对象按引用 | 值类型按内容；`Ref` / 切片按同一性 | 心智一致 |
 | 数组 | `Array` 引用 | `[N]T` 值拷贝；`[]T` 切片共享；`List<T>` 动态序列（六内建） | 字面量 `[1, 2, 3]` |
-| 导入 | `from "pkg"` | `from "./相对路径"`；`from "std/模块"`（标准库） | 扩展名省略 |
+| 导入 | `from "pkg"` | `from "./相对路径"`；`from "std/模块"`（标准库）、`from "gui/模块"`（官方 GUI）；`from "github.com/名字/库/模块"`（包路径，v0.56：项目根要有 `pkg.tx`） | 扩展名省略；包路径第一段含点 |
 | 枚举 | enum 无载荷 / 判别联合 | enum 变体**可带字段**（和类型） | 构造 `Expr.Add(l, r)`，模式 `case Add(l, r)` |
+
+**包路径导入（v0.57，包管理试验版）**：第一段含点的导入说明符是包路径，按编译入口向上最近的 `pkg.tx` 解析。
+
+```tx
+// app/pkg.tx —— 受限数据方言：只有这一条 const，字段表由工具链规定，不写类型
+const pkg = {
+    name: "github.com/me/app",
+    deps: [{ path: "example.org/util", version: "local" }],      // local：由下面的 replace 给本地目录；或写版本标签如 "v1.2.3"
+    replace: [{ path: "example.org/util", dir: "../util" }],     // 只在主项目里生效；依赖的依赖也写在这里
+};
+// app/main.tx
+import { shout } from "example.org/util/strs";   // 包路径＋包里的模块；只能导入本包 deps 里声明过的包
+```
+`taixu pkg init`／`add <路径> --dir <目录>`／`get [<路径>@<版本>]`／`lock`／`verify` 维护清单与锁 `taixu.lock`；写版本标签的依赖用 `taixu pkg get` 联网取进本地缓存（GitHub、GitLab、Bitbucket、Codeberg、Gitee；先只取各版本的 pkg.tx、能力确认后才下载代码，失败自动重试、断点续传；私有仓库与 Gitee 的令牌设 `TAIXU_PKG_AUTH="主机=[用户:]令牌,…"` 或写进 netrc；`TAIXU_PKG_MIRROR` 配镜像，`taixu pkg serve` 把本机缓存当镜像提供、缺的按需回源，`--offline` 只用本机缓存，`taixu pkg vendor` 复制进 vendor/ 后编译从那里取；内容哈希与锁不符即拒绝），编译不联网、按锁里的版本从缓存解析；清单错误 3037，包图错误 3038（缓存里没有、缺本地来源、目录里的 `name` 不符），库在清单 `caps` 里声明用到的敏感能力（`fs.read` `fs.write` `net.connect` `net.listen` `env.read` `env.write` `proc.spawn` `ffi` `ffi.mem` 等），程序引用到的依赖函数用了未声明的能力报 3039（带调用链）；新依赖或升级带来的能力须 `taixu pkg get --allow <路径>=<能力>` 逐项确认、锁里记下（代理不能代为确认），`taixu pkg report <入口.tx>` 列出各依赖声明与实际用到的能力、`taixu pkg why <能力> <入口.tx>` 指出用到它的位置，包循环 3009。`std/`、`gui/` 随工具链，不写进清单。
 
 ## 4. 失败通道模型（最易错处，重点）
 
@@ -223,11 +237,16 @@ async function copyOut(path: string): int {
 ```
 
 - 任务挂起中（`await`、`taskAwaitAny` 未决）被 `taskCancel` 取消时，从挂起点按后进先出执行已登记的 `defer`，观察者得 `err("task cancelled")`；这时 `taskCancelled()` 为真。未启动就被取消的任务不执行任何 `defer`。`defer` 体内不能 `await`（3026）。
+- **取消级联（v0.59）**：取消一个任务时，它正在 await 的任务、它帧里局部变量或列表里的 Future，若因此再没人持有，所属任务一并取消（逐层）；还被别处持有的、`detach` 的不受影响。所以 `timeout<T>(f, ms)` 到期时，f 里嵌套调用的 async 函数一起停下、它们持有的连接一起关闭。
 - 就绪队空、但还有未到期的定时器时，调度泵等到最早的定时器到期再继续，不判死锁（单任务 `await sleepMs(50)` 可以正常结束）。
+- 等 I/O 不算死锁（v0.60）：有任务（或 main）在等套接字可读、可写、有连接进来时，调度泵阻塞在 I/O 上等外部事件，不 trap 4014——`main` 里 `await accept(l, 0)` 而一直没人连，程序就一直等。要限时，给 std/net 的操作传截止时间或用 `timeout<T>`。数据何时到达、同一批里不同连接的先后取决于外部，网络测试只断言与时序无关的结果（回环地址、端口取 0）。
 - 同一 `Future` 可以多次 `await`（v0.38），每次得同一结果（与 future 共享：列表、结构体等引用类型得同一对象）；已取消的每次得 `err("task cancelled")`。`threadJoin` 不同：每个线程只能 join 一次，第二次得 `Error`。
 - `async` 函数的失败侧仍只能是 `Error`（错误 enum 失败侧 3028）。
 - 原生 `taixu run <file.tx> [程序参数...]`：文件之后的参数全部交给程序；`taixu test` 每个 test 块一个进程；`taixu fmt [--write|--check]` 由原生实现，以冻结兼容夹具和幂等性检查验证；规范形里泛型尖括号紧贴（`List<int>`、`Map<string, List<int>>`、`wrapTo<i32>(x)`，2026-10-25 起，此前排成 `List< int>`），`??` 两侧一空格（`a ?? -1`，此前排成 `a?? - 1`）。
 - `hostTarget` `getEnv` `setEnv`（v0.42） `runProcess` `tempDir` `removeFile` `selfExePath` `monoNs`，以及 v0.27 的进程与标准输入内建 `stdinRead` `stdoutWrite` `procSpawn` `procWrite` `procRead` `ioWait` `procKill` `procWait` `procClose`（v0.54 增 `procCloseStream` `procPid`）、v0.28 的 `currentDir`、v0.29 的 `fileSize`、v0.32 的 `procSpawnLimited` `readLocalFileBytes` `localEntryKind` `localFileSize`、v0.33 的 `procTryWrite` 与 v0.35 的 `hostArch` `localListDir`，是**工具链专用**内建（编译器自身使用，仅 `--toolchain` 构建可用，否则 3001）——生成应用代码时不要使用。
+- 联网取页用 `std/fetch`：`const page = fetch("https://example.com/")?;`（`page.status`、`page.body` 为 Bytes、`page.url` 为跟随跳转后的地址）；会阻塞调用线程，界面程序放进 `threadSpawn` 的工作线程并用 `fetchWith(url, fetchDefaults(), cancelled)` 的取消回调结束；或用异步版 `(await fetchAsync(url, fetchDefaults()))?`，等网络时只让出本线程的调度泵，取消外层任务即关闭连接。
+- HTTP 服务端用 `std/http_server`（拉取式，处理函数不能是函数值——函数值里不能 await）：`const srv = (await httpListen("127.0.0.1:8080", httpServerDefaults()))?;`，循环 `const req = (await httpAccept(srv)) catch (e) { break; };` 后 `detach handle(req);`，`handle` 是 async 函数，最后 `(await httpRespond(req, HttpResponse { status: 200, headers: listNew(), body: bytesFromStr("ok") }))?;`（每个请求恰一次，Content-Length 与 Date 由服务端补）；路由 `httpRouter()`／`httpRoute(r, "GET", "/users/{id}", "user")`／`httpMatch(r, req)` 给路由名与 `params`，`switch` 分派；`httpShutdown(srv, deadline)` 优雅关闭。
+- 套接字用 `std/net`，全是 async 接口（没有阻塞版）：在 async 函数里 `const l = (await listenTcp("127.0.0.1:0", 64))?;`（端口 0 由系统分配，`l.addr().port` 取回）、`const c = (await accept(l, 0))?;`、`const b = (await read(c, 4096, deadlineAfterMs(5000)?))?;`（空 `Bytes` 表示对端关了写端）、`(await writeAll(c, b, 0))?;`、`c.close();`；客户端 `(await connectTcp("example.com:80", 0))?`。`await` 是前缀运算，`await f()?` 会把 `?` 作用在 Future 上，要写 `(await f())?` 或 `await f() catch …`。方法写法找的是导入了的函数：用 `c.close()`、`l.addr()` 就要把 `close`、`tcpListenerAddr` 一并导入。截止参数是 `std/deadline` 的单调钟绝对纳秒（0 不设），到期得 `NetError.TimedOut`，用 `errAs<NetError>(e)` 区分错误种类。连接里放的是 `SysHandle`：最后一个引用释放、或持有它的任务被取消时自动关闭；不可发送，交给别的线程用 `detachConn`／`adoptConn`。
 - 以 `__rt` 开头的名字是标准库的内部内建（D3 v0.24 §7），只有标准库模块能调用，用户代码调用报 3001——生成应用代码时不要使用。
 
 **v0.22：生成器 `function*`／`yield`／`Gen<T>`**：
@@ -275,7 +294,7 @@ print(toStr(port) + " " + toStr(all));   // toStr 接受定宽整数（u64 按�
 
 - 类型名 `i8 i16 i32 u8 u16 u32 u64 isize usize f32`；`i64`/`f64` 就是 `int`/`float`。这些名字与 `i3`、`u128` 一类 `i`/`u`＋数字的名字不能再作 struct/enum/interface/类型参数名（3034）。
 - 默认不变：字面量和未标注推断仍是 `int`/`float`。**计数、下标、累加用 `int`**；定宽只用于存储、外部函数签名与确实需要宽度的地方。
-- 自动扩宽只在赋值类位置（带类型的绑定、赋值、实参、返回、字段、`List` 元素、`catch` 默认值）、只往无损方向：`u8→u16→u32→u64`、`i8→i16→i32→int`、`u32→int`、`f32→float` 等；`u64`/`usize` → `int` 要写 `as`；整数与浮点之间永远要 `as`。
+- 自动扩宽只在赋值类位置（带类型的绑定、赋值、实参、返回、字段、`List` 元素、`catch` 默认值）、只往无损方向（v0.55：`catch`／`??` 所在位置有更宽的期望类型时，默认值按它取型、整体得它，如 `const v: int = bytesGetLE<u16>(b, 0) catch -1`；不写类型则默认值须在成功侧类型范围内，否则 3034）：`u8→u16→u32→u64`、`i8→i16→i32→int`、`u32→int`、`f32→float` 等；`u64`/`usize` → `int` 要写 `as`；整数与浮点之间永远要 `as`。
 - `as` 是**数值转换**，不是 TS 的类型断言：收窄越界 trap 4018；浮点转整数向零截断，越界与 NaN trap 4005。`as` 优先级高于一元负号：写 `(-3.9) as i8`，不要写 `-3.9 as i8`。
 - `wrapTo<T>(x)` 取低位、不检查——只用于位串与常量，类型实参必须写出。
 - `u64`/`usize` 与有符号类型不能直接比较（3034）。v0.23 禁止的定宽算术、位运算与移位、`toStr(f32)`、超过 i64 最大值的 `u64` 字面量，v0.26 起都可以写，见下文 v0.26 段。
@@ -310,11 +329,13 @@ print(toStr(atomicLoad(sharedGet(st).hits)));
 
 - **隔离**：每个线程有自己的对象图。`threadSpawn` 深拷贝函数的捕获，`threadJoin` 深拷贝回结果（图内共享与环保持）；之后双方改各自的那一份，互不可见。模块级 `let` 每线程一份，新线程从初值开始（模块初始化里的副作用每个线程各发生一次）。
 - `threadSpawn` 收无参、非 `async`、非生成器的函数值；`threadJoin(t)` 得 `T | Error`——同一线程第二次 join、线程创建失败都得错误值；线程函数自己返回 `T | Error` 时错误原样带回。放掉 `Thread` 句柄线程照常跑完；`main` 返回后进程等全部线程结束。
-- **不可发送**（3035，指出成分与路径）：`Weak`、`Future`、`Gen`、`Thread`、`declare type` 句柄，以及 `Atomic<int>`（只能放进 `sharedNew`）。函数值、接口值静态放行，里面装的捕获或具体类型不可发送时在发送点 trap 4021。
+- **不可发送**（3035，指出成分与路径）：`Weak`、`Future`、`Gen`、`Thread`、`SysHandle`、`declare type` 句柄，以及 `Atomic<int>`（只能放进 `sharedNew`）。函数值、接口值静态放行，里面装的捕获或具体类型不可发送时在发送点 trap 4021。
 - **`Shared<T>` 深度不可变**：从 `sharedGet` 取出的对象写字段、写下标、`listPush`/`listSet`/`listPop`/`listInsert`/`listRemoveAt`、`bytesSet`/`bytesPush`/`bytesAppend`，以及把冻结的 `Bytes` 或外部结构体 `Ref` 交给外部函数，都 trap 4022——要改就新建一份。`Shared` 句柄本身可以发送（不拷贝内容）、可以嵌进别的 `sharedNew`。
 - 同一线程里句柄活着时 `sharedGet` 返回同一个根；根是 struct 值、enum 值、定长数组时交一份拷贝（可写，里面的 `Ref`/`List` 仍冻结）。大数据要零拷贝就用 `Shared<Ref<T>>` 或 `Shared<List<…>>`。
 - `Atomic<int>` 只有 `atomicNew`/`atomicLoad`/`atomicStore`/`atomicAdd`（返回旧值，溢出 trap 4004）/`atomicCas`（返回是否换成），内存序都是 seqcst；`Atomic<float>` 等不存在（3020）。`sharedNew` 拷贝的是值单元的当前值：原对象里的 `Atomic` 与共享区里的是两个单元。
-- `Thread`、`Shared`、`Atomic` 都不能 `==`（3002）、不能 `toStr`。任一线程 trap 即终止整个进程（退出码 3）；要隔离失败就让线程函数返回 `T | Error`。
+- `SysHandle`（v0.58）是标准库持有系统句柄（套接字、文件）的对象：最后一个引用释放即关闭（任务被取消时也一样），不用手写关闭；跨线程用标准库的 detach／adopt 交接一次性令牌。用户代码不能直接创建它（`__rt` 内建只供标准库）。
+- `Thread`、`Shared`、`Atomic`、`SysHandle` 都不能 `==`（3002）、不能 `toStr`。线程里的 trap（v0.61）：子线程的运行期 trap（越界、溢出、`panic` 等）只结束该线程——不执行 `defer`、`threadJoin` 得到消息为诊断（位置、运行期码名、说明）的 `Error`，进程与其他线程照常；主线程 trap 仍终止进程（退出码 3）。环境变量 `TAIXU_TRAP=process`（`taixu run --trap=process`，`taixu test` 缺省如此）恢复“任一线程 trap 即终止进程”。可预见的失败仍让线程函数返回 `T | Error`；被 trap 结束的线程同正常结束一样，打开的套接字等句柄随即关闭、共享区引用随即放掉（v0.62）；外部回调里的 trap 仍终止进程；服务端由监督代码重起线程。
+- 线程间传值（v0.63）：`std/channel` 的有界通道——`const ch: Channel<Job> = channelNew(64)`，`channelSend(ch, v)`（深拷贝，满时阻塞）、`channelRecv(ch)`（空时阻塞）、`channelRecvUntil`／`channelSendUntil`（std/deadline 的截止，到期 `ChannelError.TimedOut`）、`channelTryRecv`（不等，空得 None）、`channelClose`（之后发送得 `ChannelError.Closed`，接收取完余量后得 Closed）；元素类型须可发送（不可发送在 channelNew／channelSend 处报 3035），通道句柄可随捕获与消息发送；同步收发阻塞的是线程。异步接收（v0.64）：`await channelRecvAsync(ch)`／`channelRecvAsyncUntil(ch, 截止)`，空时只让出本线程的调度泵（失败侧是 Error，值为 ChannelError），等待期间不判死锁；要限时用 Until 变体，别在外面套 timeout。
 - 没有 `Mutex`、条件变量、通道、线程池（以后的标准库）；`async`/`await` 只在本线程内调度，任务不跨线程。
 
 **v0.26：定宽数值第二步——算术、位运算、`f32` 运算与紧凑存储**：
@@ -455,7 +476,7 @@ const seen: Set<u32> = setNew();          // 定宽整数可作 Map/Set 的键
 | `utf8Encode` | `(int) string \| Error` | **自举层**：码点→UTF-8 串（非法码点 `Error`） |
 | `strSlice`/`strFind` | `(string, int, int) string`／`(string, string) int` | 按字节（v0.52）：`strSlice(s, from, to)` 取 `[from, to)`（越界、`to < from` 或切在字符中间 trap 4002）、`strFind` 找字节下标（缺席 `-1`）。字符串的整数位置与长度一律按字节（`len`、`byteAt`、这两个，与 `Bytes` 同一单位）；按“字”用 `std/utf8` 的 `slice`／`find`／`count` |
 | `strCompare` | `(string, string) int` | 按字节字典序（即码点序）：-1／0／1；`string` 可直接 `< <= > >=`（v0.52） |
-| `strSub`/`strIndexOf`/`strByteSub`/`strByteIndexOf` | — | **v0.52 移除**：报 3001 并给改写；种子换代前的 `--toolchain` 构建照收 |
+| `strSub`/`strIndexOf`/`strByteSub`/`strByteIndexOf` | — | **v0.52 移除**：报 3001 并给改写 |
 | `listNew` | `listNew<T>(): List<T>` | 空表；`T` 经期望类型推断（`let l: List<int> = listNew();`），无期望编译错误 |
 | `listPush` | `(List<T>, T) void` | 尾追加 |
 | `listPop` | `(List<T>) T` | 尾弹出；v0.51 起空表 trap 4002 |
@@ -561,7 +582,7 @@ export function unixSeconds(): int {
 
 ## 本地工具服务的信任与预算
 
-LSP/MCP 以启动操作者的本地根为边界：不带 --workspace 时为当前目录；可重复 --workspace 和 --library-root，显式 TAIXU_STDLIB/TAIXU_GUI_ROOT 也属于库根。这些旗标不改变cwd或模块搜索规则；path相对启动目录，自动化宜传绝对路径。服务模式下，与编译器可执行文件同目录的 stdlib/src（发布包布局；也认 taixu-stdlib/src）、gui/src（也认 taixu-gui/src）存在且可核验时自动授权；按目录上溯发现的同级仓只有位于已授权根内时才会被找到，否则须以 --library-root 或 TAIXU_STDLIB／TAIXU_GUI_ROOT 显式授权。TAIXU_STDLIB／TAIXU_GUI_ROOT 指向无法核验的目录时只在 stderr 告警、不授权；--workspace、--library-root 无法核验时拒绝启动（退出 64）。WSL 的 /mnt/<盘符>（9p／drvfs）以及虚拟机、Docker Desktop 的共享目录（virtiofs、fuse.grpcfuse、fakeowner）属主机共享挂载，缺省拒绝；启动操作者可用可重复的 --allow-mount-type <类型> 逐类开启（作用于全部根，MCP 转给 worker），discover 的 security 与 LSP initialize 的 taixuFileAccess 以 host_share_mount_types 报告已开启的类型；网络 9p（trans=tcp／rdma）与 nfs、cifs 等网络文件系统开启也拒绝。网络路径（Linux 按启动时读取的挂载表核验根及其祖先，Windows 只接受本地硬盘卷）、设备等非普通文件与根之下的符号链接／重解析点拒绝；启动操作者给的根本身经符号链接、目录联接或 SUBST 盘符时（如 macOS 的 /tmp、/var），启动时解析为真实路径一次，核验对真实路径做，roots 报真实根、root_aliases 报写法与真实根，请求里按写法给的路径改写到真实根；硬链接不检测；initialize/workspaceFolders 与 RPC 参数不能授权新根。库只读不表示代码可安全执行。
+LSP/MCP 以启动操作者的本地根为边界：不带 --workspace 时为当前目录；可重复 --workspace 和 --library-root，显式 TAIXU_STDLIB/TAIXU_GUI_ROOT 也属于库根。这些旗标不改变cwd或模块搜索规则；path相对启动目录，自动化宜传绝对路径。服务模式下，与编译器可执行文件同目录的 stdlib/src（发布包布局；也认 taixu-stdlib/src）、gui/src（也认 taixu-gui/src）存在且可核验时自动授权；按目录上溯发现的同级仓只有位于已授权根内时才会被找到，否则须以 --library-root 或 TAIXU_STDLIB／TAIXU_GUI_ROOT 显式授权。TAIXU_STDLIB／TAIXU_GUI_ROOT 指向无法核验的目录时只在 stderr 告警、不授权；--workspace、--library-root 无法核验时拒绝启动（退出 64）。WSL 的 /mnt/<盘符>（9p／drvfs）以及虚拟机、Docker Desktop 的共享目录（virtiofs、fuse.grpcfuse、fakeowner）属主机共享挂载，缺省拒绝；启动操作者可用可重复的 --allow-mount-type <类型> 逐类开启（作用于全部根，MCP 转给 worker），discover 的 security 与 LSP initialize 的 taixuFileAccess 以 host_share_mount_types 报告已开启的类型；网络 9p（trans=tcp／rdma）、nfs、cifs 等网络文件系统与 fuse.ossfs2、s3fs 等对象存储挂载开启也拒绝；云端开发环境的工作区若挂在这类盘上，先把项目复制或克隆到本地盘（容器的 overlay、ext4 等）再启动服务。网络路径（Linux 按启动时读取的挂载表核验根及其祖先，Windows 只接受本地硬盘卷）、设备等非普通文件与根之下的符号链接／重解析点拒绝；启动操作者给的根本身经符号链接、目录联接或 SUBST 盘符时（如 macOS 的 /tmp、/var），启动时解析为真实路径一次，核验对真实路径做，roots 报真实根、root_aliases 报写法与真实根，请求里按写法给的路径改写到真实根；硬链接不检测；initialize/workspaceFolders 与 RPC 参数不能授权新根。库只读不表示代码可安全执行。
 
 LSP 资源预算（initialize 结果的 experimental.taixuResources 宣告实际值；initializationOptions.taixuResources 只能收紧）：打开文档至多 1024 个、合计 256 MiB、单文档 32 MiB，一条 didChange 的 range 编辑按编辑前全文字节累计至多 64 MiB；超出的文档按未打开处理（分析取磁盘内容），发 code 为 document_budget／change_budget 的说明诊断（source 为 taixu-lsp），其上的请求回 -32803（data.reason 同码），全文变更回到预算内或重新打开即恢复。全部入口的程序源码至多 32 MiB（超出的入口发 analysis_budget，此时 rename 拒绝、references 附 logMessage），检查缓存只留最近使用、累计至多 4 MiB 的入口（其余下次冷查，结果相同）。单文件诊断至多 1000 条、1 MiB（末条 code 为 diagnostics_truncated），回复至多 32 MiB（否则 -32803 response_too_large）。去抖 300 ms、最长等待 2 s；$/cancelRequest 在同步分析的入口之间生效（回 -32800），单个入口的检查不中断。写 stdout 阻塞：客户端停读时服务停住、不再读入，读端关闭即退出（码 3）。
 

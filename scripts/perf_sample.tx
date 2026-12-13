@@ -1,0 +1,222 @@
+// 采样剖析（Linux，gdb）：gdb 作父进程运行一条命令，每隔 --interval-ms 给被测进程发一次 SIGINT，gdb 停下时记一段调用栈再继续。
+// 结束后汇总两张表：栈顶函数的样本数，以及每个样本里第一个不是运行时例程（不以 __tx_ 开头）的帧——即“哪段编译器代码在花时间”。
+// 太虚产物带符号表，不带调试信息，栈里只有函数名。采样有停顿开销，适合看比例，不适合测绝对耗时。
+//
+//   taixu run --toolchain scripts/perf_sample.tx --out <目录> [--interval-ms 150] [--frames 12] [--top 40]
+//       [--from <文本>] [--to <文本>] -- <程序> <参数>...
+// --from／--to：被测程序的标准错误里出现该文本后才开始／即停止采样。编译器的 --time 在每个阶段结束时打印“[time] 阶段名 …”，
+// 所以 --from 写前一阶段的名字即从下一阶段开始采（如 --from "[time] load+parse" 只采语义分析及以后）。
+// 目录里留下 cmds.gdb、stacks.txt（gdb 的输出，含被测程序的标准输出）与 program.err（被测程序与 gdb 的标准错误）。需要 PATH 里有 gdb 与 kill。
+import { findInPath, join, mkdirs, nat, startsWith } from "./build_lib";
+
+struct Opts {
+    out: string,
+    intervalMs: int,
+    frames: int,
+    top: int,
+    from: string,
+    to: string,
+    command: List<string>,
+}
+
+function usage(msg: string): int {
+    eprint(msg);
+    eprint("用法：taixu run --toolchain scripts/perf_sample.tx --out <目录> [--interval-ms 150] [--frames 12] [--top 40] [--from <文本>] [--to <文本>] -- <程序> <参数>...");
+    return 2;
+}
+
+function number(s: string): int {
+    if (len(s) == 0) { return -1; }
+    let v = 0;
+    let i = 0;
+    while (i < len(s)) {
+        const c = byteAt(s, i) ?? 0;
+        if (c < 48 || c > 57) { return -1; }
+        v = v * 10 + (c - 48);
+        i = i + 1;
+    }
+    return v;
+}
+
+function parseOpts(argv: []string): Ref<Opts> | Error {
+    const o = new Opts { out: "", intervalMs: 150, frames: 12, top: 40, from: "", to: "", command: listNew() };
+    let i = 0;
+    while (i < len(argv)) {
+        const a = argv[i];
+        if (a == "--") {
+            i = i + 1;
+            while (i < len(argv)) { listPush(o.command, argv[i]); i = i + 1; }
+            break;
+        }
+        if (i + 1 >= len(argv)) { return err("缺少 " + a + " 的值"); }
+        const v = argv[i + 1];
+        if (a == "--out") { o.out = v; }
+        else if (a == "--from") { o.from = v; }
+        else if (a == "--to") { o.to = v; }
+        else if (a == "--interval-ms" || a == "--frames" || a == "--top") {
+            const n = number(v);
+            if (n <= 0) { return err(a + " 需要正整数"); }
+            if (a == "--interval-ms") { o.intervalMs = n; } else if (a == "--frames") { o.frames = n; } else { o.top = n; }
+        } else { return err("不认识的参数 " + a); }
+        i = i + 2;
+    }
+    if (len(o.out) == 0) { return err("须给出 --out"); }
+    if (listLen(o.command) == 0) { return err("须在 -- 之后给出被测命令"); }
+    return o;
+}
+
+// gdb 的直接子进程即被测进程（/proc/<pid>/task/<pid>/children）；还没起来时得 0。
+function inferiorOf(gdb: int): int {
+    const s = readFile("/proc/" + toStr(gdb) + "/task/" + toStr(gdb) + "/children") catch "";
+    for (w in strSplit(s, " ")) {
+        const n = number(w);
+        if (n > 0) { return n; }
+    }
+    return 0;
+}
+
+// "#3  0x00000000004012ab in name (...)" 或 "#0  name (...)" → name。
+function frameName(line: string): string {
+    let i = 1;
+    while (i < len(line) && (byteAt(line, i) ?? 0) != 32) { i = i + 1; }
+    while (i < len(line) && (byteAt(line, i) ?? 0) == 32) { i = i + 1; }
+    let rest = strSlice(line, i, len(line));
+    if (startsWith(rest, "0x")) {
+        const at = strFind(rest, " in ");
+        if (at >= 0) { rest = strSlice(rest, at + 4, len(rest)); }
+    }
+    const paren = strFind(rest, " (");
+    if (paren >= 0) { rest = strSlice(rest, 0, paren); }
+    return rest;
+}
+
+function add(m: Map<string, int>, k: string): void {
+    mapSet(m, k, (mapGet(m, k) ?? 0) + 1);
+}
+
+function printTop(m: Map<string, int>, top: int): void {
+    // 选择排序取前 top 名（同数按名字的字节序）。
+    const used: Map<string, int> = mapNew();
+    let n = 0;
+    while (n < top) {
+        let best = "";
+        let bestCount = -1;
+        for (k in mapKeys(m)) {
+            if (mapHas(used, k)) { continue; }
+            const c = mapGet(m, k) ?? 0;
+            if (c > bestCount || (c == bestCount && strCompare(k, best) < 0)) { best = k; bestCount = c; }
+        }
+        if (bestCount < 0) { break; }
+        mapSet(used, best, 1);
+        let shown = toStr(bestCount);
+        while (len(shown) < 7) { shown = " " + shown; }
+        print(shown + " " + best);
+        n = n + 1;
+    }
+}
+
+function summarize(stacks: string, top: int): void {
+    const tops: Map<string, int> = mapNew();
+    const firstUser: Map<string, int> = mapNew();
+    let samples = 0;
+    let found = "";
+    for (raw in strSplit(stacks, "\n")) {
+        let line = raw;
+        if (len(line) > 0 && (byteAt(line, len(line) - 1) ?? 0) == 13) { line = strSlice(line, 0, len(line) - 1); }
+        if (startsWith(line, "----")) {
+            if (len(found) > 0) { add(firstUser, found); }
+            found = "";
+            continue;
+        }
+        if (!startsWith(line, "#")) { continue; }
+        const name = frameName(line);
+        if (startsWith(line, "#0 ")) { add(tops, name); samples = samples + 1; }
+        if (len(found) == 0 && !startsWith(name, "__tx_") && !startsWith(name, "??")) { found = name; }
+    }
+    if (len(found) > 0) { add(firstUser, found); }
+    print("样本 " + toStr(samples));
+    print("== 栈顶函数");
+    printTop(tops, top);
+    print("== 最近的非运行时函数（每个样本取第一个不以 __tx_ 开头的帧）");
+    printTop(firstUser, top);
+}
+
+export function main(argv: []string): int {
+    const o = parseOpts(argv) catch (e) {
+        return usage(e.message);
+    };
+    if (hostTarget() != "linux") { return usage("只支持 Linux（经 gdb 与 /proc）"); }
+    const gdb = findInPath("gdb");
+    const kill = findInPath("kill");
+    if (len(gdb) == 0 || len(kill) == 0) { return usage("PATH 里须有 gdb 与 kill"); }
+    mkdirs(nat(o.out));
+    const script = join(o.out, "cmds.gdb");
+    const cmds = "set pagination off\nset confirm off\nhandle SIGINT stop nopass print\nrun\nwhile 1\n  bt " + toStr(o.frames)
+    + "\n  echo ----\\n\n  continue\nend\n";
+    writeFile(nat(script), cmds) catch (e) {
+        eprint("写不了 " + script + "：" + e.message);
+        return 1;
+    };
+    const args: List<string> = listNew();
+    listPush(args, "-batch");
+    listPush(args, "-x");
+    listPush(args, nat(script));
+    listPush(args, "--args");
+    for (a in o.command) { listPush(args, a); }
+    const h = procSpawn(gdb, args, "", 0) catch (e) {
+        eprint("起不了 gdb：" + e.message);
+        return 1;
+    };
+    const gdbPid = procPid(h);
+    const stacks = bytesNew(0);
+    const errs = bytesNew(0);
+    const buf = bytesNew(65536);
+    let outOpen = true;
+    let errOpen = true;
+    let ended = false;
+    let sampling = len(o.from) == 0;
+    let stopped = false;
+    let inferior = 0;
+    let signals = 0;
+    let last = monoNs();
+    while (!ended || outOpen || errOpen) {
+        if (!ended) {
+            const w = procWait(h, 0);
+            if (w != None) { ended = true; }
+        }
+        if (outOpen) {
+            const n = procRead(h, 1, buf);
+            if (n < 0) { outOpen = false; } else if (n > 0) { bytesAppend(stacks, bytesSlice(buf, 0, n)); }
+        }
+        if (errOpen) {
+            const n = procRead(h, 2, buf);
+            if (n < 0) { errOpen = false; } else if (n > 0) { bytesAppend(errs, bytesSlice(buf, 0, n)); }
+        }
+        if (!sampling && !stopped && len(o.from) > 0 && strFind(bytesToStr(errs) catch "", o.from) >= 0) { sampling = true; }
+        if (sampling && !stopped && len(o.to) > 0 && strFind(bytesToStr(errs) catch "", o.to) >= 0) { stopped = true; }
+        if (!ended && inferior == 0) { inferior = inferiorOf(gdbPid); }
+        if (!ended && sampling && !stopped && inferior > 0 && monoNs() - last >= o.intervalMs * 1000000) {
+            last = monoNs();
+            const ka: List<string> = listNew();
+            listPush(ka, "-INT");
+            listPush(ka, toStr(inferior));
+            const code = runProcess(kill, ka, "") catch -1;
+            if (code == 0) { signals = signals + 1; }
+        }
+        if (outOpen || errOpen) {
+            let mask = 0;
+            if (outOpen) { mask = mask | 2; }
+            if (errOpen) { mask = mask | 4; }
+            const ready = ioWait(h, mask, 20);
+        } else if (!ended) {
+            const w = procWait(h, 20);
+            if (w != None) { ended = true; }
+        }
+    }
+    procClose(h);
+    writeFileBytes(nat(join(o.out, "stacks.txt")), stacks) catch (e) {};
+    writeFileBytes(nat(join(o.out, "program.err")), errs) catch (e) {};
+    print("发出 SIGINT " + toStr(signals) + " 次");
+    summarize(bytesToStr(stacks) catch "", o.top);
+    return 0;
+}

@@ -1,0 +1,113 @@
+// std/fetch 的异步取页（fetchAsync）：服务端任务与客户端跑在同一个线程里——fetchAsync 要是阻塞了线程，服务端接不了连接，
+// 客户端只能等到截止。覆盖跳转、chunked 分帧、正文超上限、跳转循环、不跟随跳转、截止、两个取页并发，以及外层 timeout 取消后
+// 连接关闭、服务端照常服务下一个请求。只用 127.0.0.1，端口取 0（系统分配）；断言只取与时序无关的结果。
+// 运行：taixu test tests/fetch-await.tx
+import { fetchAsync, fetchDefaults, FetchOptions, FetchResponse } from "std/fetch";
+import { listenTcp, accept, read, writeAll, close, tcpListenerClose, tcpListenerAddr, TcpListener, TcpConn } from "std/net";
+import { timeout } from "std/task";
+
+// 读到请求头结束，取请求行里的路径。
+async function requestPath(c: TcpConn): string {
+    let raw = "";
+    while (strFind(raw, "\r\n\r\n") < 0) {
+        const part = (await read(c, 4096, 0)) catch (e) { return ""; };
+        if (bytesLen(part) == 0) { return ""; }
+        raw = raw + (bytesToStr(part) catch "");
+    }
+    const sp1 = strFind(raw, " ");
+    const rest = strSlice(raw, sp1 + 1, len(raw));
+    return strSlice(rest, 0, strFind(rest, " "));
+}
+
+function reply(path: string): string {
+    if (path == "/redir") { return "HTTP/1.1 302 Found\r\nLocation: /chunked\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"; }
+    if (path == "/chunked") {
+        return "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+        + "6\r\nhello \r\n5\r\nfetch\r\n0\r\n\r\n";
+    }
+    if (path == "/big") {
+        let body = "";
+        while (len(body) < 2000) { body = body + "0123456789"; }
+        return "HTTP/1.1 200 OK\r\nContent-Length: 2000\r\nConnection: close\r\n\r\n" + body;
+    }
+    if (path == "/loop") { return "HTTP/1.1 301 Moved\r\nLocation: /loop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"; }
+    if (path == "/a") { return "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\nA"; }
+    if (path == "/b") { return "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\nB"; }
+    return "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+}
+
+// 服务 count 个连接（同线程的任务）；/slow 不回应，读到客户端关闭为止。
+async function serve(l: TcpListener, count: int): int {
+    let i = 0;
+    while (i < count) {
+        const c = (await accept(l, 0)) catch (e) { return -1; };
+        const path = await requestPath(c) catch "";
+        if (path == "/slow") {
+            const rest = (await read(c, 1, 0)) catch bytesNew(0);
+        } else {
+            (await writeAll(c, bytesFromStr(reply(path)), 0)) catch (e) { return -2; };
+        }
+        close(c);
+        i = i + 1;
+    }
+    tcpListenerClose(l);
+    return i;
+}
+
+function options(timeoutMs: int, maxBody: int, redirects: int): FetchOptions {
+    return FetchOptions { timeoutMs: timeoutMs, maxBodyBytes: maxBody, maxRedirects: redirects, roots: listNew() };
+}
+
+async function body(url: string, o: FetchOptions): string {
+    const r = (await fetchAsync(url, o)) catch (e) { return "error: " + e.message; };
+    return toStr(r.status) + " " + (bytesToStr(r.body) catch "?") + " redirects=" + toStr(r.redirects);
+}
+
+async function cancelledByTimeout(url: string): string {
+    (await timeout(fetchAsync(url, fetchDefaults()), 100)) catch (e) { return "cancelled"; };
+    return "finished";
+}
+
+async function failure(url: string, o: FetchOptions): string {
+    (await fetchAsync(url, o)) catch (e) { return "failed"; };
+    return "ok";
+}
+
+test "fetchAsync：同线程的服务端，跳转、分帧、上限、循环与截止" {
+    const l = (await listenTcp("127.0.0.1:0", 8)) catch (e) { panic(e.message); };
+    const base = "http://127.0.0.1:" + toStr(tcpListenerAddr(l).port);
+    // /redir 与 /chunked 两个连接、/big、/loop、/slow 各一个。
+    const server = serve(l, 5);
+    assert(((await body(base + "/redir", fetchDefaults())) catch "") == "200 hello fetch redirects=1", "redirect then chunked");
+    assert(((await failure(base + "/big", options(30000, 100, 10))) catch "") == "failed", "body over the limit");
+    assert(((await failure(base + "/loop", fetchDefaults())) catch "") == "failed", "redirect loop");
+    assert(((await failure(base + "/slow", options(200, 1000, 10))) catch "") == "failed", "deadline");
+    assert(((await server) catch -9) == 5, "server served every connection in the same thread");
+}
+
+test "fetchAsync：不跟随跳转时原样返回 3xx，两个取页并发" {
+    const l = (await listenTcp("127.0.0.1:0", 8)) catch (e) { panic(e.message); };
+    const base = "http://127.0.0.1:" + toStr(tcpListenerAddr(l).port);
+    const server = serve(l, 3);
+    const r = (await fetchAsync(base + "/redir", options(30000, 1000, 0))) catch (e) { panic(e.message); };
+    assert(r.status == 302 && r.redirects == 0, "3xx returned as is");
+    const fa = body(base + "/a", fetchDefaults());
+    const fb = body(base + "/b", fetchDefaults());
+    assert(((await fa) catch "") == "200 A redirects=0", "first concurrent fetch");
+    assert(((await fb) catch "") == "200 B redirects=0", "second concurrent fetch");
+    assert(((await server) catch -9) == 3, "server");
+}
+
+test "fetchAsync：外层 timeout 取消后连接关闭，服务端照常服务下一个" {
+    const l = (await listenTcp("127.0.0.1:0", 8)) catch (e) { panic(e.message); };
+    const base = "http://127.0.0.1:" + toStr(tcpListenerAddr(l).port);
+    const server = serve(l, 2);
+    assert(((await cancelledByTimeout(base + "/slow")) catch "") == "cancelled", "timeout cancelled the fetch");
+    assert(((await body(base + "/a", fetchDefaults())) catch "") == "200 A redirects=0", "next request after cancellation");
+    assert(((await server) catch -9) == 2, "server saw the cancelled connection close");
+}
+
+test "fetchAsync：参数检查" {
+    assert(((await failure("http://127.0.0.1:1/", options(0, 1000, 10))) catch "") == "failed", "timeoutMs out of range");
+    assert(((await failure("ftp://example.com/", fetchDefaults())) catch "") == "failed", "unsupported scheme");
+}

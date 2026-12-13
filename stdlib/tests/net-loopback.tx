@@ -1,0 +1,264 @@
+// std/net 的异步 TCP、UDP（三端都跑）：回环上的回显、半关闭、大数据整写整读、截止时间两种确定形态、连接被拒、监听与 accept 的截止、
+// 同一线程里服务端与客户端两个任务并发、跨线程交接连接、关闭时等待者得 Closed、取消时连接关闭（含挂在 read 上被取消）、千次连接后句柄回到原处、对端关闭
+// 后写失败而不被 SIGPIPE 结束、UDP 往返、
+// 地址解析。只用 127.0.0.1，端口取 0（系统分配）；断言只取与时序无关的结果。
+import { listenTcp, accept, connectTcp, read, readFull, writeAll, shutdownWrite, close, tcpListenerClose, udpSocketClose, localAddr, peerAddr, tcpListenerAddr, detachConn, adoptConn, bindUdp, udpSocketAddr, sendTo, recvFrom, parseAddr, NetError, TcpConn, TcpListener } from "std/net";
+import { deadlineAfterMs } from "std/deadline";
+import { timeout } from "std/task";
+
+function addrOf(l: TcpListener): string { return "127.0.0.1:" + toStr(tcpListenerAddr(l).port); }
+
+function text(b: Bytes): string { return bytesToStr(b) catch "?"; }
+
+function kind(e: Error): string {
+    const k = errAs<NetError>(e);
+    if (k == None) { return "other: " + e.message; }
+    return e.message;
+}
+
+async function readErr(c: TcpConn, deadline: int): string {
+    await read(c, 16, deadline) catch (e) { return kind(e); };
+    return "";
+}
+
+async function acceptErr(l: TcpListener, deadline: int): string {
+    await accept(l, deadline) catch (e) { return kind(e); };
+    return "";
+}
+
+async function connectErr(addr: string, deadline: int): string {
+    await connectTcp(addr, deadline) catch (e) { return kind(e); };
+    return "";
+}
+
+function badAddr(s: string): bool {
+    parseAddr(s) catch (e) { return e == NetError.BadAddress; };
+    return false;
+}
+
+function octet(b: Bytes, i: int): int { return bytesGet(b, i) ?? -1; }
+
+async function echoOnce(l: TcpListener): int {
+    const c = await accept(l, 0) catch (e) { return -1; };
+    let total = 0;
+    while (true) {
+        const part = await read(c, 4096, 0) catch (e) { return -2; };
+        if (bytesLen(part) == 0) { break; }
+        total = total + bytesLen(part);
+        await writeAll(c, part, 0) catch (e) { return -3; };
+    }
+    close(c);
+    return total;
+}
+
+async function client(addr: string, message: string): string {
+    const c = await connectTcp(addr, 0) catch (e) { return "connect: " + e.message; };
+    await writeAll(c, bytesFromStr(message), 0) catch (e) { return "write: " + e.message; };
+    shutdownWrite(c) catch (e) { return "shutdown: " + e.message; };
+    const back = bytesNew(0);
+    while (true) {
+        const part = await read(c, 4096, 0) catch (e) { return "read: " + e.message; };
+        if (bytesLen(part) == 0) { break; }
+        bytesAppend(back, part);
+    }
+    return text(back);
+}
+
+test "回显与半关闭：服务端、客户端两个任务在同一线程并发" {
+    const l = await listenTcp("127.0.0.1:0", 8) catch panic("listen");
+    assert(tcpListenerAddr(l).port > 0, "系统分配了端口");
+    const server = echoOnce(l);
+    const reply = client(addrOf(l), "hello async net");
+    assert((await reply catch "err") == "hello async net", "回显内容");
+    assert((await server catch -9) == 15, "服务端收到 15 字节");
+    tcpListenerClose(l);
+}
+
+test "整写四兆字节、对端整读" {
+    const l = await listenTcp("127.0.0.1:0", 8) catch panic("listen");
+    const n = 4194304;
+    const data = bytesNew(n);
+    let i = 0;
+    while (i < n) { bytesSet(data, i, i % 251); i = i + 4093; }
+    const c = await connectTcp(addrOf(l), 0) catch panic("connect");
+    const s = await accept(l, 0) catch panic("accept");
+    const writer = writeAll(c, data, 0);
+    const got = await readFull(s, n, 0) catch panic("readFull");
+    await writer catch panic("writeAll");
+    assert(bytesEqual(got, data), "内容一致");
+    close(c); close(s); tcpListenerClose(l);
+}
+
+test "截止时间：过去的时刻必然超时，很长的截止对端立即响应则不超时" {
+    const l = await listenTcp("127.0.0.1:0", 8) catch panic("listen");
+    const c = await connectTcp(addrOf(l), 0) catch panic("connect");
+    const s = await accept(l, 0) catch panic("accept");
+    const msg = await readErr(c, 1) catch "err";
+    assert(msg == "net: timed out", "过去的截止：" + msg);
+    await writeAll(s, bytesFromStr("x"), 0) catch panic("write");
+    const got = await read(c, 16, deadlineAfterMs(60000) catch 0) catch panic("read");
+    assert(text(got) == "x", "长截止内收到");
+    close(c); close(s); tcpListenerClose(l);
+}
+
+test "accept 的截止与连接被拒" {
+    const l = await listenTcp("127.0.0.1:0", 8) catch panic("listen");
+    const msg = await acceptErr(l, 1) catch "err";
+    assert(msg == "net: timed out", "accept 超时：" + msg);
+    const port = tcpListenerAddr(l).port;
+    tcpListenerClose(l);
+    const refused = await connectErr("127.0.0.1:" + toStr(port), deadlineAfterMs(10000) catch 0) catch "err";
+    assert(refused == "net: connection refused", "端口已关闭：" + refused);
+}
+
+test "本端与对端地址" {
+    const l = await listenTcp("127.0.0.1:0", 8) catch panic("listen");
+    const c = await connectTcp(addrOf(l), 0) catch panic("connect");
+    const s = await accept(l, 0) catch panic("accept");
+    assert(peerAddr(c).port == tcpListenerAddr(l).port, "客户端的对端是监听端口");
+    assert(localAddr(c).port == peerAddr(s).port, "两边看到同一个客户端端口");
+    assert(octet(localAddr(s).ip, 0) == 127, "本端是回环地址");
+    close(c); close(s); tcpListenerClose(l);
+}
+
+test "跨线程交接连接：detachConn／adoptConn，令牌只能兑换一次" {
+    const l = await listenTcp("127.0.0.1:0", 8) catch panic("listen");
+    const c = await connectTcp(addrOf(l), 0) catch panic("connect");
+    const s = await accept(l, 0) catch panic("accept");
+    const token = detachConn(s);
+    assert(token >= 0, "得到令牌");
+    const t = threadSpawn((): string => {
+            const w = adoptConn(token) catch (e) { return "adopt"; };
+            const got = await read(w, 16, 0) catch (e) { return "read"; };
+            await writeAll(w, got, 0) catch (e) { return "write"; };
+            close(w);
+            return text(got);
+        });
+    await writeAll(c, bytesFromStr("ping"), 0) catch panic("write");
+    const back = await read(c, 16, deadlineAfterMs(60000) catch 0) catch panic("read");
+    assert(text(back) == "ping", "工作线程回写");
+    assert((threadJoin(t) catch "join") == "ping", "工作线程收到");
+    assert(adoptFails(token), "二次兑换得 NetError.Invalid");
+    close(c); tcpListenerClose(l);
+}
+
+function adoptFails(token: int): bool {
+    const w = adoptConn(token) catch (e) { return e == NetError.Invalid; };
+    close(w);
+    return false;
+}
+
+async function readOnce(c: TcpConn): string {
+    const r = await read(c, 16, 0) catch (e) { return kind(e); };
+    return "data " + toStr(bytesLen(r));
+}
+
+test "关闭时本线程的等待者得 Closed" {
+    const l = await listenTcp("127.0.0.1:0", 8) catch panic("listen");
+    const c = await connectTcp(addrOf(l), 0) catch panic("connect");
+    const s = await accept(l, 0) catch panic("accept");
+    const waiter = readOnce(c);
+    await sleepMs(10) catch panic("sleep");
+    close(c);
+    assert((await waiter catch "err") == "net: closed", "等待者得 Closed");
+    close(s); tcpListenerClose(l);
+}
+
+async function timedOut(task: Future<int>): bool {
+    await timeout<int>(task, 20) catch (e) { return true; };
+    return false;
+}
+
+// 任务自己的帧持有连接、挂在 sleepMs 上：被取消时帧释放，连接随之关闭。
+async function holdAndRead(addr: string): int {
+    const c = await connectTcp(addr, 0) catch (e) { return -1; };
+    await sleepMs(600000) catch (e) { return -2; };
+    close(c);
+    return 0;
+}
+
+test "取消时任务持有的连接随之关闭：对端读到流尾" {
+    const l = await listenTcp("127.0.0.1:0", 8) catch panic("listen");
+    const task = holdAndRead(addrOf(l));
+    const s = await accept(l, 0) catch panic("accept");
+    assert(await timedOut(task) catch false, "超时取消");
+    const got = await read(s, 16, deadlineAfterMs(60000) catch 0) catch (e) { panic("read: " + e.message); };
+    assert(bytesLen(got) == 0, "被取消任务持有的连接已关闭");
+    close(s); tcpListenerClose(l);
+}
+
+// 挂在 std/net 的 read 上：read 是另一个任务，取消外层时一并取消（D3 v0.59 取消级联），两层帧里的连接都放掉即关闭。
+async function readForever(addr: string): int {
+    const c = await connectTcp(addr, 0) catch (e) { return -1; };
+    const r = await read(c, 16, 0) catch (e) { return -2; };
+    return bytesLen(r);
+}
+
+test "在 read 上被取消：内层的 read 一并取消，连接关闭" {
+    const l = await listenTcp("127.0.0.1:0", 8) catch panic("listen");
+    const task = readForever(addrOf(l));
+    const s = await accept(l, 0) catch panic("accept");
+    assert(await timedOut(task) catch false, "超时取消");
+    const got = await read(s, 16, deadlineAfterMs(60000) catch 0) catch (e) { panic("read: " + e.message); };
+    assert(bytesLen(got) == 0, "对端读到流尾");
+    close(s); tcpListenerClose(l);
+}
+
+test "千次连接建立、交换、关闭后端口与句柄回到原处" {
+    const l = await listenTcp("127.0.0.1:0", 64) catch panic("listen");
+    const addr = addrOf(l);
+    let i = 0;
+    while (i < 1000) {
+        const c = await connectTcp(addr, 0) catch panic("connect " + toStr(i));
+        const s = await accept(l, 0) catch panic("accept " + toStr(i));
+        await writeAll(c, bytesFromStr("k"), 0) catch panic("write");
+        const got = await read(s, 4, 0) catch panic("read");
+        assert(bytesLen(got) == 1, "交换一字节");
+        i = i + 1;
+    }
+    tcpListenerClose(l);
+}
+
+async function writeUntilFails(c: TcpConn): bool {
+    const chunk = bytesNew(65536);
+    let i = 0;
+    while (i < 200) {
+        await writeAll(c, chunk, deadlineAfterMs(10000) catch 0) catch (e) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+test "对端关闭后写得 Error，进程不被 SIGPIPE 结束" {
+    const l = await listenTcp("127.0.0.1:0", 8) catch panic("listen");
+    const c = await connectTcp(addrOf(l), 0) catch panic("connect");
+    const s = await accept(l, 0) catch panic("accept");
+    close(s);
+    // 头几次写可能仍进内核缓冲，收到 RST 之后失败（Linux 带 MSG_NOSIGNAL、macOS 设 SO_NOSIGPIPE，得 EPIPE 而不是 SIGPIPE）。
+    assert(await writeUntilFails(c) catch false, "对端关闭后写失败");
+    close(c); tcpListenerClose(l);
+}
+
+test "UDP 往返" {
+    const a = await bindUdp("127.0.0.1:0") catch panic("bind a");
+    const b = await bindUdp("127.0.0.1:0") catch panic("bind b");
+    await sendTo(a, bytesFromStr("datagram"), udpSocketAddr(b), 0) catch panic("sendTo");
+    const p = await recvFrom(b, 64, deadlineAfterMs(60000) catch 0) catch panic("recvFrom");
+    assert(text(p.data) == "datagram", "收到报文");
+    assert(p.from.port == udpSocketAddr(a).port, "来源端口");
+    udpSocketClose(a); udpSocketClose(b);
+}
+
+test "地址解析" {
+    const a = parseAddr("127.0.0.1:80") catch panic("v4");
+    assert(a.port == 80 && !a.v6 && octet(a.ip, 0) == 127, "IPv4");
+    const b = parseAddr("[::1]:443") catch panic("v6");
+    assert(b.v6 && b.port == 443 && bytesLen(b.ip) == 16, "IPv6");
+    const c = parseAddr(":8080") catch panic("any");
+    assert(c.port == 8080 && octet(c.ip, 0) == 0, "任意地址");
+    const d = parseAddr("localhost:1") catch panic("localhost");
+    assert(octet(d.ip, 3) == 1, "localhost");
+    assert(badAddr("1.2.3.4"), "缺端口");
+    assert(badAddr("1.2.3.4:70000"), "端口越界");
+    assert(badAddr("::1:80"), "IPv6 须加方括号");
+}

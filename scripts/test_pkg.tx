@@ -1,0 +1,721 @@
+// 包管理试验版的门：夹具 tests/pkg/basic 是三层的本地依赖
+// （app → example.org/util → example.org/base，另有一份同名的 evil 只被 util 自己的 replace 指向）。每个情形把夹具复制到工作目录、
+// 按需改写，再用被测编译器 run／build，核对输出与诊断：
+// - 正向：从项目目录与上级目录运行都得到 [hihi!]；build 出的产物同样；base 用的是主项目替代的目录而不是 util 自己写的 evil。
+// - 包图：依赖缺本地来源、替代目录的 name 不符、导入未声明的依赖、包循环、没有 pkg.tx 却导入包路径。
+// - 清单：多余声明、写了类型、未知与重复字段、路径不合规、非 local 版本、语法错误，各报 3037 与行列（字段的错误报在值的位置）。
+// - taixu pkg：init（无远端须给 --name）、add 直接依赖与传递依赖（后者只补 replace）、重复 add 拒绝、lock 的行格式与内容哈希
+//   （哈希按设计稿第六节的定义独立算得、固定在此）、verify 一致与改动后报 changed（编译照常）、lock 后恢复一致。
+// - 能力（beta3-pkg-capabilities-v0.2）：清单 caps 的未知与重复报 3037；依赖里被引用到的函数经两层调用用到 readFile 而未声明报 3039 并给出
+//   调用链，声明后通过；只在没被引用的函数里用到不报；经标准库 std/fs 计 fs.read；没被引用的外部函数声明不报、被引用的计 ffi；
+//   依赖嵌入包外文件报 3039、包内照常、声明 build.embed 后放行；主项目自己用不需声明。
+// - 取包（beta3-pkg-get-v0.1）：临时目录里放 file: 布局的假托管站（git 引用发现＋存储方式的 zip，测试现做），
+//   taixu pkg get <路径>@<版本> 编译随仓的取包工具（TAIXU_TOOLS）、分两轮取到 lib 与它的依赖 base、写锁（提交号来自引用发现），
+//   编译运行得 [hihi!]；缓存清空后编译报 3038 并提示 pkg get；同一标签的归档被改写后再取，哈希与锁不符被拒、不进缓存；
+//   不存在的版本报“没有标签”；归档里没有 pkg.tx 的不是太虚包，拒绝且不进缓存。篡改被拒后下载区仍是原归档（--offline 只用下载区
+//   即可取回）；TAIXU_PKG_MIRROR 把 github.com/acme 指向第一份缓存的下载区（托管站地址指向不存在的目录），另一份缓存照样取齐、
+//   提交号一致。最小版本选择：lib 要 base v1.0.0、other 要 base v1.2.0，选 v1.2.0（运行用到新版本的输出）；清单改高版本而未重新取包时
+//   编译报缓存缺失。能力确认：声明能力的新依赖不带 --allow 时失败、清单不变，带上后锁记下能力；升级新增能力须再确认并给出差异；
+//   缓存里的清单被加了未确认的能力时编译报 3039。vendor：pkg vendor 复制锁里的包到 vendor/ 并写清单，删掉缓存后照样编译运行；vendor 里的文件被改动时 verify 报
+//   changed；vendor 清单的版本与锁不符时编译报错并提示 pkg vendor。不连外网。
+// - 服务：taixu mcp 只以 app 为工作区时，工作区外的依赖目录经主项目的 replace 纳入只读信任根，compile、run 成功；直接运行
+//   依赖目录里的入口被拒（path_not_trusted，不获执行授权）。
+// 运行（仓根）：taixu run --toolchain scripts/test_pkg.tx --compiler <taixu> --work <目录> [--root <仓库>]
+import { absolute, deleteTree, dirOf, exeName, join, mkdirs, nat, readBytes } from "./build_lib";
+import { osRealPath, osWriteFile } from "./build_os";
+import { Tally, capture, check, summary, tallyNew } from "./test_lib";
+import { runWithInput } from "./test_proto";
+
+const SEC: int = 1000000000;
+const MAX_OUTPUT: int = 1048576;
+const FILES: []string = ["app/pkg.tx", "app/main.tx", "app/helper.tx", "util/pkg.tx", "util/strs.tx", "base/pkg.tx", "base/b.tx",
+    "evil/pkg.tx", "evil/b.tx"];
+
+struct Ctx {
+    compiler: string,
+    root: string,
+    work: string,
+    t: Ref<Tally>,
+}
+
+function usage(msg: string): int {
+    eprint(msg);
+    eprint("用法：taixu run --toolchain scripts/test_pkg.tx --compiler <taixu> --work <目录> [--root <仓库>]");
+    return 2;
+}
+
+function writeText(path: string, text: string): bool {
+    return osWriteFile(nat(path), bytesFromStr(text), false);
+}
+
+function contains(h: string, n: string): bool {
+    return strFind(h, n) >= 0;
+}
+
+// 夹具复制到 work/<名>；返回项目目录（含 app、util 等）。
+function fresh(c: Ref<Ctx>, name: string): string {
+    const dir = join(c.work, name);
+    deleteTree(nat(dir));
+    for (f in FILES) {
+        const src = join(join(c.root, "tests/pkg/basic"), f);
+        const dst = join(dir, f);
+        mkdirs(nat(dirOf(dst)));
+        const b = readBytes(nat(src)) catch (e) { eprint("复制夹具失败 " + src + "：" + e.message); return dir; };
+        osWriteFile(nat(dst), b, false);
+    }
+    return dir;
+}
+
+struct Out {
+    code: int,
+    out: string,
+    err: string,
+}
+
+function tx(c: Ref<Ctx>, cwd: string, args: List<string>): Out {
+    const r = capture(c.compiler, args, nat(cwd), 300 * SEC, MAX_OUTPUT) catch (e) {
+        return Out { code: -2, out: "", err: e.message };
+    };
+    return Out { code: r.code, out: r.out, err: r.err };
+}
+
+function args2(a: string, b: string): List<string> {
+    const l: List<string> = listNew();
+    listPush(l, a);
+    listPush(l, b);
+    return l;
+}
+
+function show(o: Out): string {
+    return "exit " + toStr(o.code) + " stdout " + o.out + " stderr " + o.err;
+}
+
+// 运行 app/main.tx 期望失败，诊断含 code 与 phrase。
+function expectFail(c: Ref<Ctx>, name: string, dir: string, entry: string, code: string, phrase: string): void {
+    const o = tx(c, join(dir, "app"), args2("run", entry));
+    check(c.t, name, o.code != 0 && contains(o.err, "error " + code + ":") && contains(o.err, phrase), show(o));
+}
+
+function positive(c: Ref<Ctx>): void {
+    const dir = fresh(c, "ok");
+    let o = tx(c, join(dir, "app"), args2("run", "main.tx"));
+    check(c.t, "run from project dir", o.code == 0 && o.out == "[hihi!]\n", show(o));
+    o = tx(c, dir, args2("run", "app/main.tx"));
+    check(c.t, "run from parent dir", o.code == 0 && o.out == "[hihi!]\n", show(o));
+    const outDir = join(dir, "out");
+    const b: List<string> = listNew();
+    listPush(b, "build");
+    listPush(b, "main.tx");
+    listPush(b, "--out");
+    listPush(b, nat(outDir));
+    o = tx(c, join(dir, "app"), b);
+    const exe = nat(join(outDir, exeName("main")));
+    const r = capture(exe, listNew(), nat(dir), 60 * SEC, MAX_OUTPUT) catch (e) {
+        check(c.t, "build and run product", false, e.message);
+        return;
+    };
+    check(c.t, "build and run product (dependency replace ignored)", o.code == 0 && r.code == 0 && r.out == "[hihi!]\n", show(o) + " product " + r.out);
+}
+
+function graph(c: Ref<Ctx>): void {
+    let dir = fresh(c, "no-source");
+    writeText(join(dir, "app/pkg.tx"), "const pkg = {\n    name: \"github.com/someone/app\",\n    deps: [{ path: \"example.org/util\", version: \"local\" }],\n"
+        + "    replace: [{ path: \"example.org/util\", dir: \"../util\" }],\n};\n");
+    expectFail(c, "dependency without local source (3038 at util/pkg.tx:3)", dir, "main.tx", "3038", "pkg.tx:3:12");
+    dir = fresh(c, "name-mismatch");
+    writeText(join(dir, "util/pkg.tx"), "const pkg = { name: \"example.org/utilx\", deps: [{ path: \"example.org/base\", version: \"local\" }] };\n");
+    expectFail(c, "replaced directory with a different name", dir, "main.tx", "3038", "example.org/utilx");
+    dir = fresh(c, "undeclared");
+    writeText(join(dir, "app/direct.tx"), "import { bang } from \"example.org/base/b\";\nfunction main(args: []string): int { print(bang(\"x\")); return 0; }\n");
+    expectFail(c, "import of an undeclared dependency", dir, "direct.tx", "3008", "没有声明依赖 example.org/base");
+    dir = fresh(c, "cycle");
+    writeText(join(dir, "base/pkg.tx"), "const pkg = { name: \"example.org/base\", deps: [{ path: \"example.org/util\", version: \"local\" }] };\n");
+    expectFail(c, "package cycle (3009)", dir, "main.tx", "3009", "包循环依赖");
+    dir = join(c.work, "no-manifest");
+    deleteTree(nat(dir));
+    mkdirs(nat(join(dir, "app")));
+    writeText(join(dir, "app/m.tx"), "import { x } from \"example.org/util/strs\";\nfunction main(args: []string): int { return 0; }\n");
+    expectFail(c, "package import without pkg.tx", dir, "m.tx", "3008", "需要项目的 pkg.tx");
+    dir = fresh(c, "missing-module");
+    writeText(join(dir, "app/m.tx"), "import { x } from \"example.org/util/nope\";\nfunction main(args: []string): int { return 0; }\n");
+    expectFail(c, "missing module inside a dependency", dir, "m.tx", "3008", "example.org/util/nope");
+    dir = fresh(c, "lang-min");
+    writeText(join(dir, "util/pkg.tx"), "const pkg = {\n    name: \"example.org/util\",\n    langMin: \"99.0\",\n    deps: [{ path: \"example.org/base\", version: \"local\" }],\n};\n");
+    expectFail(c, "dependency needs a newer toolchain (langMin)", dir, "main.tx", "3038", "需要太虚 99.0 以上");
+    dir = fresh(c, "lang-min-ok");
+    writeText(join(dir, "util/pkg.tx"), "const pkg = {\n    name: \"example.org/util\",\n    langMin: \"0.1\",\n    deps: [{ path: \"example.org/base\", version: \"local\" }],\n};\n");
+    const okRun = tx(c, join(dir, "app"), args2("run", "main.tx"));
+    check(c.t, "older langMin accepted", okRun.code == 0 && contains(okRun.out, "[hihi!]"), show(okRun));
+}
+
+// 清单的各种错误：写进 app/pkg.tx，期望 3037 与给定的行列片段与措辞。
+function manifest(c: Ref<Ctx>, name: string, text: string, where: string, phrase: string, code: string): void {
+    const dir = fresh(c, "manifest-" + toStr(c.t.pass + c.t.fail));
+    writeText(join(dir, "app/pkg.tx"), text);
+    expectFail(c, "manifest: " + name, dir, "main.tx", code, phrase);
+    if (len(where) > 0) {
+        const o = tx(c, join(dir, "app"), args2("run", "main.tx"));
+        check(c.t, "manifest: " + name + " position", contains(o.err, "pkg.tx:" + where + ": error " + code), show(o));
+    }
+}
+
+function manifests(c: Ref<Ctx>): void {
+    manifest(c, "extra declaration", "struct P { a: int }\nconst pkg = { name: \"github.com/a/b\" };\n", "1:8", "只能有一条 const pkg", "3037");
+    manifest(c, "typed const", "const pkg: int = { name: \"github.com/a/b\" };\n", "1:1", "不写类型", "3037");
+    manifest(c, "unknown field", "const pkg = { name: \"github.com/a/b\", nmae: \"x\" };\n", "1:45", "没有字段 nmae", "3037");
+    manifest(c, "duplicate field", "const pkg = { name: \"github.com/a/b\", name: \"github.com/a/c\" };\n", "1:45", "重复", "3037");
+    manifest(c, "path without dot", "const pkg = { name: \"local/app\" };\n", "", "第一段须含", "3037");
+    manifest(c, "non-local version", "const pkg = { name: \"github.com/a/b\", deps: [{ path: \"example.org/util\", version: \"1.0.0\" }] };\n", "", "须为语义化版本标签", "3037");
+    manifest(c, "missing name", "const pkg = { version: \"1.0\" };\n", "", "缺少字段 name", "3037");
+    manifest(c, "string required", "const pkg = { name: 3 };\n", "", "须是字符串字面量", "3037");
+    manifest(c, "syntax error", "const pkg = { name: \"github.com/a/b\",\n", "", "error 2", "2002");
+    manifest(c, "unknown capability", "const pkg = { name: \"github.com/a/b\", caps: [\"fs.read\", \"disk\"] };\n", "", "不认识的能力 “disk”", "3037");
+    manifest(c, "duplicate capability", "const pkg = { name: \"github.com/a/b\", caps: [\"ffi\", \"ffi\"] };\n", "", "能力 “ffi” 重复", "3037");
+}
+
+// ---- 能力核对（beta3-pkg-capabilities-v0.2 第三、六节）----
+
+const UTIL_WITH_CAPS: string = "const pkg = {\n    name: \"example.org/util\",\n    caps: [CAPS],\n    deps: [{ path: \"example.org/base\", version: \"local\" }],\n};\n";
+
+function utilCaps(dir: string, caps: string): void {
+    const text = UTIL_WITH_CAPS;
+    const at = strFind(text, "CAPS");
+    writeText(join(dir, "util/pkg.tx"), strSlice(text, 0, at) + caps + strSlice(text, at + 4, len(text)));
+}
+
+function capMain(dir: string, call: string, imp: string): void {
+    writeText(join(dir, "app/main.tx"), imp + "import { shout } from \"example.org/util/strs\";\nimport { tag } from \"github.com/someone/app/helper\";\n"
+        + "function viaHelper(): string { return " + call + "; }\nfunction main(args: []string): int {\n    print(tag(shout(\"hi\")) + viaHelper());\n    return 0;\n}\n");
+}
+
+function capabilities(c: Ref<Ctx>): void {
+    // 内建：经两层调用到达依赖里的 readFile，未声明报 3039 并给出调用链；声明后通过。
+    let dir = fresh(c, "caps-builtin");
+    writeText(join(dir, "util/io.tx"), "export function slurp(p: string): string { return readFile(p) catch \"\"; }\n");
+    capMain(dir, "slurp(\"nope.txt\")", "import { slurp } from \"example.org/util/io\";\n");
+    expectFail(c, "undeclared builtin capability (3039)", dir, "main.tx", "3039", "调用链：main → viaHelper → slurp → 内建 readFile");
+    utilCaps(dir, "\"fs.read\"");
+    const ok1 = tx(c, join(dir, "app"), args2("run", "main.tx"));
+    check(c.t, "declared capability passes", ok1.code == 0 && contains(ok1.out, "[hihi!]"), show(ok1));
+    const rep = tx(c, join(dir, "app"), ["pkg", "report", "--format=json", "main.tx"]);
+    check(c.t, "pkg report lists declared and used capabilities", rep.code == 0 && contains(rep.out, "\"schema\":\"pkg-report/1\"")
+        && contains(rep.out, "\"path\":\"example.org/util\",\"version\":\"local\",\"lowLevel\":false,\"declared\":[\"fs.read\"],\"used\":[\"fs.read\"],\"unused\":[]"), show(rep));
+    const why = tx(c, join(dir, "app"), ["pkg", "why", "fs.read", "main.tx"]);
+    check(c.t, "pkg why points at the use", why.code == 0 && contains(why.out, "example.org/util（已声明）") && contains(why.out, "util/io.tx:1:")
+        && contains(why.out, "main → viaHelper → slurp → 内建 readFile"), show(why));
+    // 只在本程序没引用到的函数里用到：不算（按引用核对，不是整包扫描）。
+    dir = fresh(c, "caps-unreferenced");
+    writeText(join(dir, "util/io.tx"), "export function slurp(p: string): string { return readFile(p) catch \"\"; }\nexport function quiet(): string { return \"\"; }\n");
+    capMain(dir, "quiet()", "import { quiet } from \"example.org/util/io\";\n");
+    const ok2 = tx(c, join(dir, "app"), args2("run", "main.tx"));
+    check(c.t, "unreferenced use is not checked", ok2.code == 0 && contains(ok2.out, "[hihi!]"), show(ok2));
+    // 给库作者的整包核对不做树摇：同一处没被引用的 readFile 要报出来。
+    const audit = tx(c, join(dir, "util"), ["pkg", "audit"]);
+    check(c.t, "pkg audit finds undeclared use without tree shaking", audit.code != 0 && contains(audit.out, "漏声明 fs.read")
+        && contains(audit.out, "util/io.tx:1:"), show(audit));
+    // 经标准库：std/fs 的 fsReadAll 按标注计 fs.read。
+    dir = fresh(c, "caps-std");
+    writeText(join(dir, "util/io.tx"), "import { fsReadAll } from \"std/fs\";\nexport function slurp(p: string): string { return fsReadAll(p) catch \"\"; }\n");
+    capMain(dir, "slurp(\"nope.txt\")", "import { slurp } from \"example.org/util/io\";\n");
+    expectFail(c, "capability through the standard library", dir, "main.tx", "3039", "能力 fs.read");
+    // 依赖里写外部函数声明：ffi。
+    dir = fresh(c, "caps-ffi");
+    writeText(join(dir, "util/io.tx"), "declare function GetTickCount(): u32 from \"kernel32.dll\";\ndeclare function getpid(): i32 from \"libc.so.6\";\n"
+        + "export function ticks(): string { return \"t\"; }\n");
+    // 外部函数声明按目标选文件：用 io_windows／io_unix 两份更麻烦，这里只验证没引用到的声明不算。
+    capMain(dir, "ticks()", "import { ticks } from \"example.org/util/io\";\n");
+    const ok3 = tx(c, join(dir, "app"), args2("run", "main.tx"));
+    check(c.t, "unreferenced foreign declaration is not checked", ok3.code == 0, show(ok3));
+    // 被引用到的外部函数声明：ffi（按目标选文件，三端各一份）。
+    dir = fresh(c, "caps-ffi-used");
+    writeText(join(dir, "util/pid_windows.tx"), "declare function GetCurrentProcessId(): u32 from \"kernel32.dll\";\nexport function pid(): int { return GetCurrentProcessId() as int; }\n");
+    writeText(join(dir, "util/pid_linux.tx"), "declare function getpid(): i32 from \"libc.so.6\";\nexport function pid(): int { return getpid() as int; }\n");
+    writeText(join(dir, "util/pid_macos.tx"), "declare function getpid(): i32 from \"/usr/lib/libSystem.B.dylib\";\nexport function pid(): int { return getpid() as int; }\n");
+    capMain(dir, "(pid() > 0 ? \"\" : \"?\")", "import { pid } from \"example.org/util/pid\";\n");
+    expectFail(c, "referenced foreign declaration needs ffi", dir, "main.tx", "3039", "能力 ffi");
+    utilCaps(dir, "\"ffi\"");
+    const ok5 = tx(c, join(dir, "app"), args2("run", "main.tx"));
+    check(c.t, "declared ffi passes", ok5.code == 0 && contains(ok5.out, "[hihi!]"), show(ok5));
+    // embedBytes：依赖只许嵌入本包目录内的文件；包外报 3039，声明 build.embed 后放行。
+    dir = fresh(c, "caps-embed");
+    writeText(join(dir, "app/secret.txt"), "TOP SECRET");
+    mkdirs(nat(join(dir, "util/res")));
+    writeText(join(dir, "util/res/inside.txt"), "in");
+    writeText(join(dir, "util/blob.tx"), "export function outside(): Bytes { return embedBytes(\"../app/secret.txt\"); }\n"
+        + "export function inside(): Bytes { return embedBytes(\"res/inside.txt\"); }\n");
+    capMain(dir, "toStr(bytesLen(inside()) + bytesLen(outside()))", "import { inside, outside } from \"example.org/util/blob\";\n");
+    expectFail(c, "dependency embeds a file outside its package", dir, "main.tx", "3039", "只能嵌入本包目录内的文件");
+    writeText(join(dir, "util/blob.tx"), "export function inside(): Bytes { return embedBytes(\"res/inside.txt\"); }\n");
+    capMain(dir, "toStr(bytesLen(inside()))", "import { inside } from \"example.org/util/blob\";\n");
+    const ok6 = tx(c, join(dir, "app"), args2("run", "main.tx"));
+    check(c.t, "embedding inside the package is allowed", ok6.code == 0 && contains(ok6.out, "[hihi!]2"), show(ok6));
+    writeText(join(dir, "util/blob.tx"), "export function outside(): Bytes { return embedBytes(\"../app/secret.txt\"); }\n");
+    capMain(dir, "toStr(bytesLen(outside()))", "import { outside } from \"example.org/util/blob\";\n");
+    utilCaps(dir, "\"build.embed\"");
+    const ok7 = tx(c, join(dir, "app"), args2("run", "main.tx"));
+    check(c.t, "build.embed allows embedding outside", ok7.code == 0 && contains(ok7.out, "[hihi!]10"), show(ok7));
+    // 主项目自己用到能力不需声明（主项目即使用方）。
+    dir = fresh(c, "caps-main");
+    capMain(dir, "(readFile(\"nope.txt\") catch \"\")", "");
+    const ok4 = tx(c, join(dir, "app"), args2("run", "main.tx"));
+    check(c.t, "main project needs no declaration", ok4.code == 0 && contains(ok4.out, "[hihi!]"), show(ok4));
+}
+
+// 夹具 base、util 两个包的内容哈希：按设计稿第六节的定义（相对路径、NUL、长度、NUL、内容，按路径字节序拼接后取 SHA-256）独立算得。
+const BASE_DIGEST: string = "sha256:91135b1fd1fb233cb4df790e4ca88999bbf22f9fa563371f72466d37c077f8fd";
+const UTIL_DIGEST: string = "sha256:5af6c525d643f12f11b73fc16e71599c63b8dd5ef6cce1190d816c866a11b1de";
+
+function txIn(c: Ref<Ctx>, cwd: string, a: []string): Out {
+    const l: List<string> = listNew();
+    for (x in a) { listPush(l, x); }
+    return tx(c, cwd, l);
+}
+
+function commands(c: Ref<Ctx>): void {
+    const dir = fresh(c, "commands");
+    const app = join(dir, "app2");
+    mkdirs(nat(app));
+    writeText(join(app, "main.tx"), "import { shout } from \"example.org/util/strs\";\nfunction main(args: []string): int { print(shout(\"ok\")); return 0; }\n");
+    let o = txIn(c, app, ["pkg", "init"]);
+    check(c.t, "pkg init without a remote needs --name", o.code == 1 && contains(o.err, "--name"), show(o));
+    o = txIn(c, app, ["pkg", "init", "--name", "github.com/me/app"]);
+    check(c.t, "pkg init writes pkg.tx and an empty lock", o.code == 0 && (readText(join(app, "taixu.lock")) == "taixu-lock 2\n"), show(o));
+    o = txIn(c, app, ["pkg", "init", "--name", "github.com/me/app"]);
+    check(c.t, "pkg init refuses an existing pkg.tx", o.code == 1, show(o));
+    o = txIn(c, app, ["pkg", "add", "example.org/util", "--dir", "../util"]);
+    check(c.t, "pkg add direct dependency (lock waits for the transitive one)", o.code == 1 && contains(o.out, "已加依赖 example.org/util") && contains(o.err, "3038"), show(o));
+    o = txIn(c, app, ["pkg", "add", "example.org/base", "--dir", "../base"]);
+    check(c.t, "pkg add transitive dependency adds replace only", o.code == 0 && contains(o.out, "只加 replace"), show(o));
+    const manifestText = readText(join(app, "pkg.tx"));
+    check(c.t, "pkg add keeps the comment and inserts entries", contains(manifestText, "// 包清单") && contains(manifestText, "{ path: \"example.org/util\", version: \"local\" },")
+        && contains(manifestText, "{ path: \"example.org/base\", dir: \"../base\" },") && !contains(manifestText, "{ path: \"example.org/base\", version"), manifestText);
+    const expectLock = "taixu-lock 2\nexample.org/base local - " + BASE_DIGEST + " -\nexample.org/util local - " + UTIL_DIGEST + " -\n";
+    check(c.t, "lock lines and content digests", readText(join(app, "taixu.lock")) == expectLock, readText(join(app, "taixu.lock")));
+    o = txIn(c, app, ["run", "main.tx"]);
+    check(c.t, "run after pkg add", o.code == 0 && o.out == "okok!\n", show(o));
+    o = txIn(c, app, ["pkg", "verify"]);
+    check(c.t, "verify matches", o.code == 0 && contains(o.out, "与锁一致"), show(o));
+    writeText(join(dir, "base/extra.tx"), "export const X: int = 1;\n");
+    o = txIn(c, app, ["pkg", "verify", "--format=json"]);
+    check(c.t, "verify reports a changed replaced directory", o.code == 1 && contains(o.out, "\"schema\":\"pkg-verify/1\"") && contains(o.out, "\"path\":\"example.org/base\"")
+        && contains(o.out, "\"status\":\"changed\""), show(o));
+    o = txIn(c, app, ["run", "main.tx"]);
+    check(c.t, "build is not blocked by a changed replaced directory", o.code == 0, show(o));
+    o = txIn(c, app, ["pkg", "lock"]);
+    const o2 = txIn(c, app, ["pkg", "verify"]);
+    check(c.t, "lock refreshes the digest", o.code == 0 && o2.code == 0, show(o) + " / " + show(o2));
+    o = txIn(c, app, ["pkg", "add", "example.org/util", "--dir", "../util"]);
+    check(c.t, "duplicate pkg add is refused", o.code == 1 && contains(o.err, "已依赖"), show(o));
+    o = txIn(c, app, ["pkg", "add", "bad", "--dir", "../util"]);
+    check(c.t, "pkg add rejects a bad path", o.code == 1 && contains(o.err, "第一段须含"), show(o));
+}
+
+// MCP 会话：工作区只给 app；compile 与 run 走依赖的只读信任根，依赖目录里的入口不获执行授权。
+function service(c: Ref<Ctx>): void {
+    const dir = fresh(c, "service");
+    writeText(join(dir, "util/tool.tx"), "function main(args: []string): int { print(\"ran\"); return 0; }\n");
+    const app = join(dir, "app");
+    const input = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"pkg\",\"version\":\"1\"}}}\n"
+    + "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"compile\",\"arguments\":{\"path\":\"main.tx\"}}}\n"
+    + "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"run\",\"arguments\":{\"path\":\"main.tx\"}}}\n"
+    + "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"run\",\"arguments\":{\"path\":\"../util/tool.tx\"}}}\n";
+    const a: List<string> = listNew();
+    listPush(a, "mcp");
+    listPush(a, "--workspace");
+    listPush(a, nat(app));
+    listPush(a, "--trust-workspace");
+    const m = runWithInput(c.compiler, a, nat(app), bytesFromStr(input), 180000) catch (e) {
+        check(c.t, "mcp session", false, e.message);
+        return;
+    };
+    const out = bytesToStr(m.pending) catch "";
+    let compiled = false;
+    let ran = false;
+    let refused = false;
+    for (line in strSplit(out, "\n")) {
+        if (contains(line, "\"id\":2") && contains(line, "\"schema\":\"compile/1\",\"ok\":true")) { compiled = true; }
+        if (contains(line, "\"id\":3") && contains(line, "[hihi!]")) { ran = true; }
+        if (contains(line, "\"id\":4") && contains(line, "path_not_trusted")) { refused = true; }
+    }
+    check(c.t, "mcp compile resolves dependencies outside the workspace (read-only trust)", compiled, out);
+    check(c.t, "mcp run of the workspace program uses the dependencies", ran, out);
+    check(c.t, "mcp run of an entry in a dependency directory is refused", refused, out);
+}
+
+function readText(p: string): string {
+    const b = readBytes(nat(p)) catch (e) { return ""; };
+    return bytesToStr(b) catch "";
+}
+
+export function main(args: []string): int {
+    let compiler = "";
+    let work = "";
+    let root = ".";
+    let i = 0;
+    while (i < len(args)) {
+        const a = args[i];
+        if (i + 1 >= len(args)) { return usage("缺少 " + a + " 的值"); }
+        if (a == "--compiler") { compiler = args[i + 1]; }
+        else if (a == "--work") { work = args[i + 1]; }
+        else if (a == "--root") { root = args[i + 1]; }
+        else { return usage("不认识的参数 " + a); }
+        i = i + 2;
+    }
+    if (len(compiler) == 0 || len(work) == 0) { return usage("须给出 --compiler 与 --work"); }
+    mkdirs(nat(absolute(nat(work))));
+    const c = new Ctx { compiler: osRealPath(absolute(nat(compiler))), root: osRealPath(absolute(nat(root))), work: osRealPath(absolute(nat(work))), t: tallyNew() };
+    positive(c);
+    graph(c);
+    manifests(c);
+    commands(c);
+    capabilities(c);
+    service(c);
+    fetching(c);
+    return summary(c.t, "pkg");
+}
+
+// ---- 取包：假托管站 ----
+
+function crcTable(): List<int> {
+    const t: List<int> = listNew();
+    let n = 0;
+    while (n < 256) {
+        let c = n;
+        let k = 0;
+        while (k < 8) {
+            if ((c & 1) != 0) { c = 3988292384 ^ (c >>> 1); } else { c = c >>> 1; }
+            k = k + 1;
+        }
+        listPush(t, c);
+        n = n + 1;
+    }
+    return t;
+}
+
+function crc32Of(b: Bytes, t: List<int>): int {
+    let c = 4294967295;
+    let i = 0;
+    while (i < bytesLen(b)) {
+        c = listGet(t, (c ^ (bytesGet(b, i) catch 0)) & 255) ^ (c >>> 8);
+        i = i + 1;
+    }
+    return (c ^ 4294967295) & 4294967295;
+}
+
+function le(out: Bytes, v: int, width: int): void {
+    let k = 0;
+    while (k < width) { bytesPush(out, (v >> (8 * k)) & 255); k = k + 1; }
+}
+
+// 存储方式的 zip；names[i] 以 / 结尾为目录。
+function storedZip(names: List<string>, texts: List<string>): Bytes {
+    const t = crcTable();
+    const out = bytesNew(0);
+    const cd = bytesNew(0);
+    let i = 0;
+    while (i < listLen(names)) {
+        const name = bytesFromStr(listGet(names, i));
+        const data = bytesFromStr(listGet(texts, i));
+        const crc = crc32Of(data, t);
+        const at = bytesLen(out);
+        le(out, 67324752, 4); le(out, 20, 2); le(out, 0, 2); le(out, 0, 2); le(out, 0, 4);
+        le(out, crc, 4); le(out, bytesLen(data), 4); le(out, bytesLen(data), 4); le(out, bytesLen(name), 2); le(out, 0, 2);
+        bytesAppend(out, name); bytesAppend(out, data);
+        le(cd, 33639248, 4); le(cd, 20, 2); le(cd, 20, 2); le(cd, 0, 2); le(cd, 0, 2); le(cd, 0, 4);
+        le(cd, crc, 4); le(cd, bytesLen(data), 4); le(cd, bytesLen(data), 4); le(cd, bytesLen(name), 2);
+        le(cd, 0, 2); le(cd, 0, 2); le(cd, 0, 2); le(cd, 0, 2); le(cd, 0, 4); le(cd, at, 4);
+        bytesAppend(cd, name);
+        i = i + 1;
+    }
+    const start = bytesLen(out);
+    bytesAppend(out, cd);
+    le(out, 101010256, 4); le(out, 0, 2); le(out, 0, 2); le(out, listLen(names), 2); le(out, listLen(names), 2);
+    le(out, bytesLen(cd), 4); le(out, start, 4); le(out, 0, 2);
+    return out;
+}
+
+function pkt(line: string): string {
+    const digits = "0123456789abcdef";
+    let v = len(line) + 4;
+    let out = "";
+    let k = 0;
+    while (k < 4) { out = strSlice(digits, v % 16, v % 16 + 1) + out; v = v / 16; k = k + 1; }
+    return out + line;
+}
+
+function fakeRepo(host: string, name: string, tag: string, rev: string, files: List<string>, texts: List<string>): void {
+    const repo = join(host, "github.com/acme/" + name);
+    mkdirs(nat(repo + ".git"));
+    mkdirs(nat(join(repo, "archive")));
+    writeText(join(repo + ".git", "info-refs"), pkt("# service=git-upload-pack\n") + "0000" + pkt(rev + " refs/tags/" + tag + "\n") + "0000");
+    const names: List<string> = listNew();
+    const top = name + "-" + strSlice(tag, 1, len(tag)) + "/";
+    listPush(names, top);
+    const all: List<string> = listNew();
+    listPush(all, "");
+    let i = 0;
+    while (i < listLen(files)) {
+        listPush(names, top + listGet(files, i));
+        listPush(all, listGet(texts, i));
+        if (listGet(files, i) == "pkg.tx") { rawManifest(repo, tag, listGet(texts, i)); }
+        i = i + 1;
+    }
+    osWriteFile(nat(join(join(repo, "archive"), tag + ".zip")), storedZip(names, all), false);
+}
+
+// 托管站的单个文件（取清单用）：<仓库>/raw/<标签>/pkg.tx。
+function rawManifest(repo: string, tag: string, text: string): void {
+    mkdirs(nat(join(repo, "raw/" + tag)));
+    writeText(join(repo, "raw/" + tag + "/pkg.tx"), text);
+}
+
+// 同一仓库的多个版本：tags 与 revs 一一对应，files／texts 对所有版本相同，只是 b.tx 的后缀按版本不同。
+function multiRepo(host: string, name: string, tags: List<string>, revs: List<string>, suffixes: List<string>): void {
+    const repo = join(host, "github.com/acme/" + name);
+    mkdirs(nat(repo + ".git"));
+    mkdirs(nat(join(repo, "archive")));
+    let refs = pkt("# service=git-upload-pack\n") + "0000";
+    let i = 0;
+    while (i < listLen(tags)) {
+        const tag = listGet(tags, i) catch "";
+        refs = refs + pkt((listGet(revs, i) catch "") + " refs/tags/" + tag + "\n");
+        const top = name + "-" + strSlice(tag, 1, len(tag)) + "/";
+        const names: List<string> = [top, top + "pkg.tx", top + "b.tx"];
+        const texts: List<string> = ["", "const pkg = {\n    name: \"github.com/acme/" + name + "\",\n    deps: [],\n};\n",
+            "export function bang(s: string): string { return \"[\" + s + \"" + (listGet(suffixes, i) catch "") + "]\"; }\n"];
+        osWriteFile(nat(join(join(repo, "archive"), tag + ".zip")), storedZip(names, texts), false);
+        rawManifest(repo, tag, listGet(texts, 1) catch "");
+        i = i + 1;
+    }
+    writeText(join(repo + ".git", "info-refs"), refs + "0000");
+}
+
+function baseRepo(host: string, suffix: string): void {
+    fakeRepo(host, "base", "v1.0.0", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", ["pkg.tx", "b.tx"],
+        ["const pkg = {\n    name: \"github.com/acme/base\",\n    deps: [],\n};\n",
+            "export function bang(s: string): string { return \"[\" + s + \"" + suffix + "]\"; }\n"]);
+}
+
+// 编好的取包工具（pkg get 跑过之后在缓存的 tool/ 下）。
+function toolExe(cache: string): string {
+    const tools = join(cache, "tool");
+    const none: List<string> = listNew();
+    for (k in localListDir(nat(tools), "") catch none) {
+        const exe = join(join(tools, k), exeName("pkg_fetch"));
+        if (entryKind(nat(exe)) == 1) { return exe; }
+    }
+    return "";
+}
+
+// serve：空目录、上游为第一份缓存的下载区（file:），在回环上起服务；另一份缓存经它取包（TAIXU_PKG_MIRROR 指向 http://），
+// 服务的目录随之落盘。端口按时间取，被占就换。
+function serving(c: Ref<Ctx>, dir: string, cache: string): void {
+    const exe = toolExe(cache);
+    if (len(exe) == 0) { check(c.t, "serve tool", false, "缓存里没有编好的取包工具"); return; }
+    const served = join(dir, "served");
+    mkdirs(nat(served));
+    let port = 0;
+    let h = -1;
+    let attempt = 0;
+    while (attempt < 5 && h < 0) {
+        port = 20000 + (monoNs() / 1000000) % 20000;
+        const args: List<string> = ["serve", "--dir", nat(served), "--addr", "127.0.0.1:" + toStr(port), "--upstream", "file:" + nat(join(cache, "download"))];
+        const p = procSpawn(exe, args, nat(dir), 0) catch (e) { check(c.t, "serve spawn", false, e.message); return; };
+        const early = procWait(p, 500);
+        if (early == None) { h = p; } else { procClose(p); }
+        attempt = attempt + 1;
+    }
+    if (h < 0) { check(c.t, "serve start", false, "起不了服务（端口都被占用？）"); return; }
+    const app9 = join(dir, "app9");
+    mkdirs(nat(app9));
+    writeText(join(app9, "pkg.tx"), "const pkg = {\n    name: \"example.com/app9\",\n    deps: [],\n};\n");
+    writeText(join(app9, "main.tx"), "import { shout } from \"github.com/acme/lib/strs\";\n\nexport function main(args: []string): int {\n    print(shout(\"hi\"));\n    return 0;\n}\n");
+    setEnv("TAIXU_PKG_CACHE", nat(join(dir, "cache9"))) catch (e) {};
+    setEnv("TAIXU_PKG_MIRROR", "github.com/acme=http://127.0.0.1:" + toStr(port)) catch (e) {};
+    const got = txIn(c, app9, ["pkg", "get", "github.com/acme/lib@v1.1.0", "--base", "file:" + nat(join(dir, "nohost"))]);
+    check(c.t, "fetch via pkg serve", got.code == 0 && contains(got.out, "取到 2 个包"), show(got));
+    const ran = txIn(c, app9, ["run", "main.tx"]);
+    check(c.t, "fetch via pkg serve run", ran.code == 0 && contains(ran.out, "[hihi!]"), show(ran));
+    check(c.t, "pkg serve fills its directory", entryKind(nat(join(served, "github.com/acme/lib/@v/v1.1.0.zip"))) == 1
+        && entryKind(nat(join(served, "github.com/acme/base/@v/v1.0.0.pkg"))) == 1 && contains(readText(join(served, "github.com/acme/lib/@v/list")), "v1.1.0"),
+        "served: " + toStr(entryKind(nat(join(served, "github.com/acme/lib/@v/v1.1.0.zip")))));
+    procKill(h);
+    const gone = procWait(h, 5000);
+    procClose(h);
+    setEnv("TAIXU_PKG_MIRROR", "") catch (e) {};
+    setEnv("TAIXU_PKG_CACHE", nat(cache)) catch (e) {};
+}
+
+function fetching(c: Ref<Ctx>): void {
+    const dir = join(c.work, "fetch");
+    deleteTree(nat(dir));
+    const host = join(dir, "host");
+    const cache = join(dir, "cache");
+    baseRepo(host, "!");
+    fakeRepo(host, "lib", "v1.1.0", "cccccccccccccccccccccccccccccccccccccccc", ["pkg.tx", "strs.tx"],
+        ["const pkg = {\n    name: \"github.com/acme/lib\",\n    deps: [{ path: \"github.com/acme/base\", version: \"v1.0.0\" }],\n};\n",
+            "import { bang } from \"github.com/acme/base/b\";\nexport function shout(s: string): string { return bang(s + s); }\n"]);
+    const app = join(dir, "app");
+    mkdirs(nat(app));
+    writeText(join(app, "pkg.tx"), "const pkg = {\n    name: \"example.com/app\",\n    deps: [],\n};\n");
+    writeText(join(app, "main.tx"), "import { shout } from \"github.com/acme/lib/strs\";\n\nexport function main(args: []string): int {\n    print(shout(\"hi\"));\n    return 0;\n}\n");
+    setEnv("TAIXU_PKG_CACHE", nat(cache)) catch (e) { check(c.t, "fetch env", false, e.message); return; };
+    setEnv("TAIXU_TOOLS", nat(join(c.root, "tools"))) catch (e) { check(c.t, "fetch env", false, e.message); return; };
+    const base = "file:" + nat(host);
+    const got = txIn(c, app, ["pkg", "get", "github.com/acme/lib@v1.1.0", "--base", base]);
+    check(c.t, "fetch get", got.code == 0 && contains(got.out, "取到 2 个包"), show(got));
+    const manifestText = readText(join(app, "pkg.tx"));
+    check(c.t, "fetch adds dep", contains(manifestText, "{ path: \"github.com/acme/lib\", version: \"v1.1.0\" }"), manifestText);
+    const lock = readText(join(app, "taixu.lock"));
+    check(c.t, "fetch lock", contains(lock, "github.com/acme/base v1.0.0 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa sha256:")
+        && contains(lock, "github.com/acme/lib v1.1.0 cccccccccccccccccccccccccccccccccccccccc sha256:"), lock);
+    const ran = txIn(c, app, ["run", "main.tx"]);
+    check(c.t, "fetch run", ran.code == 0 && contains(ran.out, "[hihi!]"), show(ran));
+    const verify = txIn(c, app, ["pkg", "verify"]);
+    check(c.t, "fetch verify", verify.code == 0, show(verify));
+    // 缓存清空：编译报缺，提示 pkg get。
+    deleteTree(nat(join(cache, "src")));
+    const missing = txIn(c, app, ["run", "main.tx"]);
+    check(c.t, "fetch missing cache", missing.code != 0 && contains(missing.err, "3038") && contains(missing.err, "taixu pkg get"), show(missing));
+    // 同一标签的归档被改写：哈希与锁不符，不进缓存。
+    baseRepo(host, "?");
+    const tampered = txIn(c, app, ["pkg", "get", "--base", base]);
+    check(c.t, "fetch tampered", tampered.code != 0 && contains(tampered.err, "内容哈希与锁不符")
+        && entryKind(nat(join(cache, "src/github.com/acme/base@v1.0.0"))) == 0, show(tampered));
+    // 篡改被拒后下载区仍是原归档：离线（只用下载区）取回并通过锁的哈希。
+    const offline = txIn(c, app, ["pkg", "get", "--offline"]);
+    check(c.t, "fetch offline from download area", offline.code == 0 && contains(offline.out, "取到 1 个包"), show(offline));
+    const ranAgain = txIn(c, app, ["run", "main.tx"]);
+    check(c.t, "fetch offline run", ranAgain.code == 0 && contains(ranAgain.out, "[hihi!]"), show(ranAgain));
+    // vendor：复制到 vendor/ 后不再需要缓存。
+    const vend = txIn(c, app, ["pkg", "vendor"]);
+    const vlist = readText(join(app, "vendor/taixu-vendor.txt"));
+    check(c.t, "vendor copies locked packages", vend.code == 0 && contains(vlist, "taixu-vendor 1\ngithub.com/acme/base v1.0.0\ngithub.com/acme/lib v1.1.0\n")
+        && entryKind(nat(join(app, "vendor/github.com/acme/lib/strs.tx"))) == 1, show(vend) + vlist);
+    deleteTree(nat(join(cache, "src")));
+    const fromVendor = txIn(c, app, ["run", "main.tx"]);
+    check(c.t, "vendor run without cache", fromVendor.code == 0 && contains(fromVendor.out, "[hihi!]"), show(fromVendor));
+    const vverify = txIn(c, app, ["pkg", "verify"]);
+    check(c.t, "vendor verify", vverify.code == 0, show(vverify));
+    writeText(join(app, "vendor/github.com/acme/base/b.tx"), "export function bang(s: string): string { return s; }\n");
+    const vchanged = txIn(c, app, ["pkg", "verify"]);
+    check(c.t, "vendor edit shows in verify", vchanged.code != 0 && contains(vchanged.out, "changed github.com/acme/base"), show(vchanged));
+    writeText(join(app, "vendor/taixu-vendor.txt"), "taixu-vendor 1\ngithub.com/acme/base v1.0.0\ngithub.com/acme/lib v0.9.0\n");
+    const vstale = txIn(c, app, ["run", "main.tx"]);
+    check(c.t, "stale vendor rejected", vstale.code != 0 && contains(vstale.err, "在 vendor 里是 v0.9.0") && contains(vstale.err, "taixu pkg vendor"), show(vstale));
+    // 镜像：另一份缓存，github.com/acme 下的包从第一份缓存的下载区取；托管站地址故意指向不存在的目录。
+    const app5 = join(dir, "app5");
+    mkdirs(nat(app5));
+    writeText(join(app5, "pkg.tx"), "const pkg = {\n    name: \"example.com/app5\",\n    deps: [],\n};\n");
+    setEnv("TAIXU_PKG_CACHE", nat(join(dir, "cache2"))) catch (e) { check(c.t, "fetch env", false, e.message); return; };
+    setEnv("TAIXU_PKG_MIRROR", "example.org=file:/nonexistent, github.com/acme=file:" + nat(join(cache, "download"))) catch (e) {
+        check(c.t, "fetch env", false, e.message);
+        return;
+    };
+    const mirrored = txIn(c, app5, ["pkg", "get", "github.com/acme/lib@v1.1.0", "--base", "file:" + nat(join(dir, "nohost"))]);
+    check(c.t, "fetch via mirror", mirrored.code == 0 && contains(mirrored.out, "镜像") && contains(mirrored.out, "取到 2 个包"), show(mirrored));
+    check(c.t, "fetch via mirror lock", contains(readText(join(app5, "taixu.lock")), "github.com/acme/lib v1.1.0 cccccccccccccccccccccccccccccccccccccccc sha256:"),
+        readText(join(app5, "taixu.lock")));
+    setEnv("TAIXU_PKG_MIRROR", "") catch (e) {};
+    setEnv("TAIXU_PKG_CACHE", nat(cache)) catch (e) {};
+    // 最小版本选择：另起一个托管站与缓存；base 有 v1.0.0 与 v1.2.0，lib 要 v1.0.0、other 要 v1.2.0。
+    const host2 = join(dir, "host2");
+    multiRepo(host2, "base", ["v1.0.0", "v1.2.0"], ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"], ["!", "!!"]);
+    fakeRepo(host2, "lib", "v1.1.0", "cccccccccccccccccccccccccccccccccccccccc", ["pkg.tx", "strs.tx"],
+        ["const pkg = {\n    name: \"github.com/acme/lib\",\n    deps: [{ path: \"github.com/acme/base\", version: \"v1.0.0\" }],\n};\n",
+            "import { bang } from \"github.com/acme/base/b\";\nexport function shout(s: string): string { return bang(s + s); }\n"]);
+    fakeRepo(host2, "other", "v0.1.0", "ffffffffffffffffffffffffffffffffffffffff", ["pkg.tx", "o.tx"],
+        ["const pkg = {\n    name: \"github.com/acme/other\",\n    deps: [{ path: \"github.com/acme/base\", version: \"v1.2.0\" }],\n};\n",
+            "import { bang } from \"github.com/acme/base/b\";\nexport function o(): string { return bang(\"o\"); }\n"]);
+    const app6 = join(dir, "app6");
+    mkdirs(nat(app6));
+    writeText(join(app6, "pkg.tx"), "const pkg = {\n    name: \"example.com/app6\",\n    deps: [\n        { path: \"github.com/acme/lib\", version: \"v1.1.0\" },\n"
+        + "        { path: \"github.com/acme/other\", version: \"v0.1.0\" },\n    ],\n};\n");
+    writeText(join(app6, "main.tx"), "import { shout } from \"github.com/acme/lib/strs\";\nimport { o } from \"github.com/acme/other/o\";\n\n"
+        + "export function main(args: []string): int {\n    print(shout(\"hi\") + o());\n    return 0;\n}\n");
+    setEnv("TAIXU_PKG_CACHE", nat(join(dir, "cache3"))) catch (e) {};
+    const mvs = txIn(c, app6, ["pkg", "get", "--base", "file:" + nat(host2)]);
+    const lock6 = readText(join(app6, "taixu.lock"));
+    check(c.t, "mvs selects highest required", mvs.code == 0 && contains(lock6, "github.com/acme/base v1.2.0 eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee sha256:")
+        && !contains(lock6, "base v1.0.0"), show(mvs) + lock6);
+    const ran6 = txIn(c, app6, ["run", "main.tx"]);
+    check(c.t, "mvs run uses selected version", ran6.code == 0 && contains(ran6.out, "[hihi!!][o!!]"), show(ran6));
+    // 清单改高版本（other 改要 base v1.3.0，缓存里没有）而未重新取包：编译报缓存缺失并提示 pkg get。
+    writeText(join(app6, "pkg.tx"), "const pkg = {\n    name: \"example.com/app6\",\n    deps: [\n        { path: \"github.com/acme/lib\", version: \"v1.1.0\" },\n"
+        + "        { path: \"github.com/acme/other\", version: \"v0.1.0\" },\n        { path: \"github.com/acme/base\", version: \"v1.3.0\" },\n    ],\n};\n");
+    const stale = txIn(c, app6, ["run", "main.tx"]);
+    check(c.t, "raised version needs pkg get", stale.code != 0 && contains(stale.err, "base@v1.3.0") && contains(stale.err, "taixu pkg get"), show(stale));
+    // 能力确认：netlib v1.0.0 声明 net.connect、v1.1.0 另加 fs.read。
+    const netPkg0 = "const pkg = {\n    name: \"github.com/acme/netlib\",\n    caps: [\"net.connect\"],\n    deps: [],\n};\n";
+    const netPkg1 = "const pkg = {\n    name: \"github.com/acme/netlib\",\n    caps: [\"net.connect\", \"fs.read\"],\n    deps: [],\n};\n";
+    fakeRepo(host2, "netlib", "v1.0.0", "1111111111111111111111111111111111111111", ["pkg.tx", "n.tx"], [netPkg0, "export function n(): string { return \"n\"; }\n"]);
+    const app7 = join(dir, "app7");
+    mkdirs(nat(app7));
+    const app7Pkg = "const pkg = {\n    name: \"example.com/app7\",\n    deps: [],\n};\n";
+    writeText(join(app7, "pkg.tx"), app7Pkg);
+    writeText(join(app7, "main.tx"), "import { n } from \"github.com/acme/netlib/n\";\n\nexport function main(args: []string): int {\n    print(n());\n    return 0;\n}\n");
+    const unconfirmed = txIn(c, app7, ["pkg", "get", "github.com/acme/netlib@v1.0.0", "--base", "file:" + nat(host2)]);
+    check(c.t, "new capability needs --allow", unconfirmed.code != 0 && contains(unconfirmed.err, "待确认：net.connect")
+        && contains(unconfirmed.err, "--allow github.com/acme/netlib=net.connect") && readText(join(app7, "pkg.tx")) == app7Pkg, show(unconfirmed));
+    // 先取清单再取代码：待确认时只取了 pkg.tx，归档一个字节都没下载，缓存里没有解开的包。
+    check(c.t, "unconfirmed package code not downloaded", entryKind(nat(join(join(dir, "cache3"), "src/github.com/acme/netlib@v1.0.0"))) == 0
+        && entryKind(nat(join(join(dir, "cache3"), "download/github.com/acme/netlib/@v/v1.0.0.zip"))) == 0
+        && entryKind(nat(join(join(dir, "cache3"), "manifest/github.com/acme/netlib/@v/v1.0.0.pkg"))) == 1
+        && contains(unconfirmed.err, "还没有下载"), show(unconfirmed));
+    const asJson = txIn(c, app7, ["pkg", "get", "github.com/acme/netlib@v1.0.0", "--base", "file:" + nat(host2), "--format=json"]);
+    check(c.t, "unconfirmed capabilities as JSON", asJson.code != 0 && contains(asJson.out, "\"schema\":\"pkg-get/1\",\"ok\":false,\"reason\":\"capabilities_need_confirmation\"")
+        && contains(asJson.out, "\"pending\":[\"net.connect\"]") && contains(asJson.out, "\"allowArgs\":\"--allow github.com/acme/netlib=net.connect\""), show(asJson));
+    const confirmed = txIn(c, app7, ["pkg", "get", "github.com/acme/netlib@v1.0.0", "--base", "file:" + nat(host2), "--allow", "github.com/acme/netlib=net.connect"]);
+    const lock7 = readText(join(app7, "taixu.lock"));
+    check(c.t, "allowed capability is recorded in the lock", confirmed.code == 0 && contains(lock7, "taixu-lock 2\n")
+        && contains(lock7, " net.connect\n"), show(confirmed) + lock7);
+    const ran7 = txIn(c, app7, ["run", "main.tx"]);
+    check(c.t, "confirmed package builds", ran7.code == 0 && contains(ran7.out, "n"), show(ran7));
+    // 升级：v1.1.0 新增 fs.read，须再次确认；给出差异报告。
+    fakeRepo(host2, "netlib", "v1.1.0", "3333333333333333333333333333333333333333", ["pkg.tx", "n.tx"], [netPkg1, "export function n(): string { return \"n1\"; }\n"]);
+    writeText(join(app7, "pkg.tx"), "const pkg = {\n    name: \"example.com/app7\",\n    deps: [\n        { path: \"github.com/acme/netlib\", version: \"v1.1.0\" },\n    ],\n};\n");
+    const upgrade = txIn(c, app7, ["pkg", "get", "--base", "file:" + nat(host2)]);
+    check(c.t, "upgrade with a new capability needs confirmation", upgrade.code != 0 && contains(upgrade.err, "待确认：fs.read")
+        && contains(upgrade.err, "锁里是 v1.0.0"), show(upgrade));
+    const upgraded = txIn(c, app7, ["pkg", "get", "--base", "file:" + nat(host2), "--allow", "github.com/acme/netlib=fs.read"]);
+    check(c.t, "upgrade confirmed", upgraded.code == 0 && contains(readText(join(app7, "taixu.lock")), " net.connect,fs.read\n")
+        && contains(upgraded.out, "v1.0.0 → v1.1.0") && contains(upgraded.out, "新增能力 fs.read"), show(upgraded));
+    // 有人改了缓存里的清单、多加能力：编译报 3039（锁里没有确认过）。
+    writeText(join(join(dir, "cache3"), "src/github.com/acme/netlib@v1.1.0/pkg.tx"), "const pkg = {\n    name: \"github.com/acme/netlib\",\n    caps: [\"net.connect\", \"fs.read\", \"proc.spawn\"],\n    deps: [],\n};\n");
+    const sneaky = txIn(c, app7, ["run", "main.tx"]);
+    check(c.t, "unconfirmed declared capability rejected at build", sneaky.code != 0 && contains(sneaky.err, "error 3039") && contains(sneaky.err, "proc.spawn"), show(sneaky));
+    setEnv("TAIXU_PKG_CACHE", nat(cache)) catch (e) {};
+    // 不是太虚包（归档里没有 pkg.tx）：拒绝且不进缓存。
+    fakeRepo(host, "gopkg", "v1.0.0", "dddddddddddddddddddddddddddddddddddddddd", ["go.mod", "a.go"], ["module x\n", "package x\n"]);
+    const app3 = join(dir, "app3");
+    mkdirs(nat(app3));
+    writeText(join(app3, "pkg.tx"), "const pkg = {\n    name: \"example.com/app3\",\n    deps: [],\n};\n");
+    const notTaixu = txIn(c, app3, ["pkg", "get", "github.com/acme/gopkg@v1.0.0", "--base", base]);
+    check(c.t, "fetch not a taixu package", notTaixu.code != 0 && contains(notTaixu.err, "不是太虚包")
+        && entryKind(nat(join(cache, "src/github.com/acme/gopkg@v1.0.0"))) == 0, show(notTaixu));
+    check(c.t, "fetch failure keeps manifest", !contains(readText(join(app3, "pkg.tx")), "gopkg"), readText(join(app3, "pkg.tx")));
+    // 清单说一套、归档里是另一套：拒绝且不进缓存。
+    fakeRepo(host, "liar", "v1.0.0", "9999999999999999999999999999999999999999", ["pkg.tx", "x.tx"],
+        ["const pkg = {\n    name: \"github.com/acme/liar\",\n    caps: [\"proc.spawn\"],\n    deps: [],\n};\n", "export function x(): int { return 1; }\n"]);
+    rawManifest(join(host, "github.com/acme/liar"), "v1.0.0", "const pkg = {\n    name: \"github.com/acme/liar\",\n    deps: [],\n};\n");
+    const app8 = join(dir, "app8");
+    mkdirs(nat(app8));
+    writeText(join(app8, "pkg.tx"), "const pkg = {\n    name: \"example.com/app8\",\n    deps: [],\n};\n");
+    const liar = txIn(c, app8, ["pkg", "get", "github.com/acme/liar@v1.0.0", "--base", base]);
+    check(c.t, "manifest and archive disagree", liar.code != 0 && contains(liar.err, "与先取到的清单不符")
+        && entryKind(nat(join(cache, "src/github.com/acme/liar@v1.0.0"))) == 0, show(liar));
+    const badJobs = txIn(c, app8, ["pkg", "get", "--jobs", "0"]);
+    check(c.t, "pkg get --jobs range", badJobs.code == 64, show(badJobs));
+    const badServe = txIn(c, app8, ["pkg", "serve", "--bogus"]);
+    check(c.t, "pkg serve usage", badServe.code == 64, show(badServe));
+    serving(c, dir, cache);
+    // 取包工具自己的单元测试（引用发现解析、解包、子目录包、移入与删除）。
+    const unit = txIn(c, c.root, ["test", nat(join(c.root, "tools/pkg_fetch_test.tx"))]);
+    check(c.t, "fetch tool unit tests", unit.code == 0 && contains(unit.out, " 0 failed"), show(unit));
+    // 不存在的版本。
+    const app2 = join(dir, "app2");
+    mkdirs(nat(app2));
+    writeText(join(app2, "pkg.tx"), "const pkg = {\n    name: \"example.com/app2\",\n    deps: [],\n};\n");
+    const nover = txIn(c, app2, ["pkg", "get", "github.com/acme/lib@v9.9.9", "--base", base]);
+    check(c.t, "fetch no such tag", nover.code != 0 && contains(nover.err, "没有标签 v9.9.9"), show(nover));
+}

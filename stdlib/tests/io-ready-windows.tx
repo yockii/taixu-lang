@@ -1,0 +1,170 @@
+// std/io_ready 与调度泵的 I/O 等待（Windows IOCP＋AFD）：回环 TCP 连接上的等待——先挂起、对端写入后唤醒；截止时间到期；无效句柄；
+// 同一套接字上两个等待者都被唤醒；写端立即可写；监听套接字在有连接进来时可读；没有就绪任务时主入口阻塞在完成端口上而不判死锁；
+// SysHandle 关闭时等待得 IO_CLOSED。只在 Windows 宿主上运行（verify 跳过名字以 -windows.tx 结尾的用例）。
+import { ioReady, IO_READ, IO_WRITE, IO_READY, IO_DEADLINE, IO_INVALID, IO_CLOSED } from "std/io_ready";
+import { sysHandleOf, sysHandleRaw, sysHandleClose, HANDLE_SOCKET } from "std/sys_handle";
+import { monotonicNs } from "std/deadline";
+
+declare function WSAStartup(version: u16, data: Bytes): i32 from "ws2_32";
+declare function socket(af: i32, kind: i32, proto: i32): isize from "ws2_32";
+declare function bind(s: isize, addr: Bytes, alen: i32): i32 from "ws2_32";
+declare function listen(s: isize, backlog: i32): i32 from "ws2_32";
+declare function getsockname(s: isize, addr: Bytes, alen: Bytes): i32 from "ws2_32";
+declare function connect(s: isize, addr: Bytes, alen: i32): i32 from "ws2_32";
+declare function accept(s: isize, addr: usize, alen: usize): isize from "ws2_32";
+declare function ioctlsocket(s: isize, cmd: i32, arg: Bytes): i32 from "ws2_32";
+declare function send(s: isize, buf: Bytes, n: i32, flags: i32): i32 from "ws2_32";
+declare function recv(s: isize, buf: Bytes, n: i32, flags: i32): i32 from "ws2_32";
+declare function closesocket(s: isize): i32 from "ws2_32";
+
+// FIONBIO
+const NONBLOCK: int = -2147195266;
+
+struct Pair { a: int, b: int }
+
+// 127.0.0.1:port 的 sockaddr_in。
+function loopback(port: int): Bytes {
+    const sa = bytesNew(16);
+    bytesSet(sa, 0, 2);
+    bytesSet(sa, 2, (port >> 8) & 255);
+    bytesSet(sa, 3, port & 255);
+    bytesSet(sa, 4, 127);
+    bytesSet(sa, 7, 1);
+    return sa;
+}
+
+function nonblock(s: int): void {
+    const one = bytesNew(4);
+    bytesSet(one, 0, 1);
+    ioctlsocket(s as isize, NONBLOCK as i32, one);
+}
+
+function listener(): int {
+    if (WSAStartup(514 as u16, bytesNew(512)) != (0 as i32)) { panic("WSAStartup"); }
+    const l = socket(2 as i32, 1 as i32, 6 as i32) as int;
+    if (bind(l as isize, loopback(0), 16 as i32) != (0 as i32)) { panic("bind"); }
+    if (listen(l as isize, 4 as i32) != (0 as i32)) { panic("listen"); }
+    return l;
+}
+
+function portOf(l: int): int {
+    const sa = bytesNew(16);
+    const n = bytesNew(4);
+    bytesSet(n, 0, 16);
+    getsockname(l as isize, sa, n);
+    return ((bytesGet(sa, 2) ?? 0) << 8) | (bytesGet(sa, 3) ?? 0);
+}
+
+function dial(port: int): int {
+    const c = socket(2 as i32, 1 as i32, 6 as i32) as int;
+    if (connect(c as isize, loopback(port), 16 as i32) != (0 as i32)) { panic("connect"); }
+    return c;
+}
+
+// 一对已连接的非阻塞套接字。
+function pair(): Pair {
+    const l = listener();
+    const c = dial(portOf(l));
+    const s = accept(l as isize, 0 as usize, 0 as usize) as int;
+    closesocket(l as isize);
+    nonblock(c);
+    nonblock(s);
+    return Pair { a: s, b: c };
+}
+
+function shut(p: Pair): void {
+    closesocket(p.a as isize);
+    closesocket(p.b as isize);
+}
+
+function put(s: int, text: string): int {
+    const b = bytesFromStr(text);
+    return send(s as isize, b, bytesLen(b) as i32, 0 as i32) as int;
+}
+
+async function writeLater(s: int, ms: int, text: string): int {
+    await sleepMs(ms) catch (e) { return -1; };
+    return put(s, text);
+}
+
+async function readWhenReady(s: int): string {
+    const code = await ioReady(s, IO_READ, 0) catch -1;
+    if (code != IO_READY) { return "code " + toStr(code); }
+    const b = bytesNew(64);
+    const n = recv(s as isize, b, 64 as i32, 0 as i32) as int;
+    if (n <= 0) { return "recv " + toStr(n); }
+    return bytesToStr(bytesSlice(b, 0, n)) catch "?";
+}
+
+test "等待挂起、对端写入后唤醒" {
+    const p = pair();
+    const reader = readWhenReady(p.a);
+    const writer = writeLater(p.b, 20, "hello");
+    assert((await reader catch "err") == "hello", "唤醒后读到数据");
+    assert((await writer catch -1) == 5, "写入 5 字节");
+    shut(p);
+}
+
+test "截止时间到期得 IO_DEADLINE" {
+    const p = pair();
+    const t0 = monotonicNs() catch 0;
+    const code = await ioReady(p.a, IO_READ, t0 + 30000000) catch -1;
+    const elapsed = (monotonicNs() catch 0) - t0;
+    assert(code == IO_DEADLINE, "截止码：" + toStr(code));
+    assert(elapsed >= 29000000, "至少等了约 30 毫秒：" + toStr(elapsed));
+    shut(p);
+}
+
+test "无效句柄得 IO_INVALID" {
+    assert((await ioReady(-1, IO_READ, 0) catch -1) == IO_INVALID, "负句柄");
+    assert((await ioReady(987654, IO_READ, 0) catch -1) == IO_INVALID, "不是套接字");
+}
+
+test "同一套接字两个等待者都被唤醒、写端立即可写" {
+    const p = pair();
+    const a = ioReady(p.a, IO_READ, 0);
+    const b = ioReady(p.a, IO_READ, 0);
+    assert((await ioReady(p.b, IO_WRITE, 0) catch -1) == IO_READY, "新连接可写");
+    const writer = writeLater(p.b, 10, "x");
+    assert((await a catch -1) == IO_READY && (await b catch -1) == IO_READY, "两个等待者");
+    assert((await writer catch -1) == 1, "写入");
+    assert((await ioReady(p.a, IO_READ, 0) catch -1) == IO_READY, "数据还在时立即就绪");
+    shut(p);
+}
+
+test "监听套接字在有连接进来时可读" {
+    const l = listener();
+    nonblock(l);
+    const port = portOf(l);
+    const w = ioReady(l, IO_READ, 0);
+    const t = threadSpawn((): int => {
+            await sleepMs(20) catch (e) { return -1; };
+            const c = dial(port);
+            closesocket(c as isize);
+            return 0;
+        });
+    assert((await w catch -1) == IO_READY, "accept 就绪");
+    assert((threadJoin(t) catch -1) == 0, "另一线程连进来");
+    closesocket(l as isize);
+}
+
+test "主入口直接等 I/O：没有任务与定时器时阻塞在完成端口上，不判死锁" {
+    const p = pair();
+    const s = p.b;
+    const t = threadSpawn((): int => {
+            await sleepMs(20) catch (e) { return -1; };
+            return put(s, "z");
+        });
+    assert((await ioReady(p.a, IO_READ, 0) catch -1) == IO_READY, "入口等到另一线程写入");
+    assert((threadJoin(t) catch -1) == 1, "线程写入 1 字节");
+    shut(p);
+}
+
+test "SysHandle 关闭时等待得 IO_CLOSED" {
+    const p = pair();
+    const h = sysHandleOf(p.a, HANDLE_SOCKET);
+    const w = ioReady(sysHandleRaw(h), IO_READ, 0);
+    sysHandleClose(h);
+    assert((await w catch -1) == IO_CLOSED, "等待者得 IO_CLOSED");
+    closesocket(p.b as isize);
+}

@@ -1,7 +1,7 @@
 # 太虚速查手册（quickref）
 
 写码时随手查的单文件手册：语言面、内建函数、诊断码、命令行子命令与标准库
-模块，对应 0.3.0-beta.2。与[入门教程](tutorial/README.md)配套——教程讲
+模块，对应 0.3.0-beta.3。与[入门教程](tutorial/README.md)配套——教程讲
 “怎么用”，本手册管“查细节”；语言的权威定义见
 语言规范。
 
@@ -83,6 +83,7 @@ function keyOf<T extends Hashable>(x: T): int { return x.hash(); }   // 约束�
 async function work(): int { ... }           // 着色异步：调用即排队，得 Future<int>
 const r = (await work()) catch 0;            // await 写在 async 体、main、test 块或 threadSpawn 实参箭头里；产 T | Error
 detach work();                               // 发后即忘（裸写 work(); 报 3005）；main 返回即取消未完成的任务
+const c = (await accept(l, 0))?;             // std/net：等 I/O 不算死锁，没人连就一直等；要限时传截止时间或用 timeout
 function* gen(): int { yield 1; }            // 生成器
 declare function f2(x: i32): i32 from "库名";  // 外部函数（或 from syscall "openat"：按目标架构查号表）
 ```
@@ -216,6 +217,7 @@ const (a, b) = xs;                           // 解构声明：每个都是 T?
 |---|---|---|
 | `threadSpawn`／`threadJoin` | `(() => T) Thread<T>`／`(Thread<T>) T \| Error` | 新线程运行无参函数值（捕获深拷贝）；每个线程只能 join 一次，第二次得错误 |
 | `sharedNew`／`sharedGet` | `(T) Shared<T>`／`(Shared<T>) T` | 跨线程只读共享（取出的对象图冻结，写入 4022） |
+| （std/channel）`channelNew`／`channelSend`／`channelRecv` | `(int) Channel<T>`／`(Channel<T>, T) void \| ChannelError`／`(Channel<T>) T \| ChannelError` | 线程间有界通道：深拷贝、满与空时阻塞线程、关闭后发送得 Closed（见 std/channel 行） |
 | `atomicNew`／`atomicLoad`／`atomicStore`／`atomicAdd`／`atomicCas` | 原子整数 | seqcst；`atomicAdd` 返回旧值，`atomicCas` 返回是否换成 |
 
 ### 测试与 FFI
@@ -235,7 +237,7 @@ const (a, b) = xs;                           // 解构声明：每个都是 T?
 
 ---
 
-## 3. 诊断码（`taixu explain [码]` 同源，共 72 个，含已退役的 4015）
+## 3. 诊断码（`taixu explain [码]` 同源，共 74 个，含已退役的 4015）
 
 编译期诊断形如 `文件:行:列: error 3006: 消息`，并提示
 `处置详见: taixu explain 3006`；运行期错误形如
@@ -299,6 +301,9 @@ const (a, b) = xs;                           // 解构声明：每个都是 T?
 | 3034 | fixed_width | 定宽数值用法不合法（字面量越界、无公共类型、无符号取负等） |
 | 3035 | not_sendable | 值不能跨线程发送（含 Weak、Future、Gen、Thread、平台句柄等） |
 | 3036 | dead_copy_write | 对 struct 拷贝的字段写入之后再没读取、传出或返回（拷贝不写回原处） |
+| 3037 | bad_manifest | 包清单 pkg.tx 不合规：只能有一条 `const pkg = { … }`，字段限 name、version、langMin、deps、replace，包路径第一段须含“.” |
+| 3038 | bad_package_graph | 包图不成立：写版本的依赖不在缓存里（运行 taixu pkg get）、vendor 版本不符、local 依赖没有 replace、目录里没有 pkg.tx 或其 name 与路径不同、langMin 高于工具链 |
+| 3039 | capability_undeclared | 程序引用到的依赖函数用到敏感能力而该包 pkg.tx 的 caps 未声明（给出包名、能力与调用链） |
 
 ### 代码生成 31xx
 
@@ -325,7 +330,7 @@ const (a, b) = xs;                           // 解构声明：每个都是 T?
 | 4011 | not_exhaustive | switch 跳转表未覆盖该变体 |
 | 4012 | corrupt_code | 产物或运行期状态损坏（如引用计数下溢） |
 | 4013 | extern | 宿主外部函数未注册（原生产物不提供宿主外部函数） |
-| 4014 | sched_deadlock | 入口等待时调度泵没有进展：所等的 Future 永不完成 |
+| 4014 | sched_deadlock | 入口等待时调度泵没有进展：所等的 Future 永不完成（有任务在等 I/O 时不算，泵阻塞等外部事件；要限时请设截止时间） |
 | 4015 | exit_pending | （已退役，v0.53 起不再发出；入口返回即取消未完成的任务） |
 | 4016 | shift_count | 移位计数不在 0..宽度−1（int 为 0..63） |
 | 4017 | gen_running | 生成器运行中再对它取值或关闭 |
@@ -350,7 +355,9 @@ const (a, b) = xs;                           // 解构声明：每个都是 T?
 | `taixu fmt [--check\|--write] <文件\|目录>...` | 保守格式化；不带选项时单文件输出到 stdout |
 | `taixu doc [--format=json] [--out-dir=<目录>] <文件\|目录>` | `///` 文档注释 → Markdown/JSON |
 | `taixu explain [码]` | 诊断码解释与修复建议（无参列全表） |
-| `taixu init <名> [--template=console\|library\|gui]` | 脚手架（也可 `taixu init <模板> <名>`）；console 只生成 `<名>/main.tx`，gui 另生成重放脚本与期望输出（要用外部 GUI 库） |
+| `taixu init <名> [--template=console\|library\|gui]` | 脚手架（也可 `taixu init <模板> <名>`）；三个模板都带 `<名>/pkg.tx`，console 另生成 `<名>/main.tx`，gui 另生成重放脚本与期望输出（要用外部 GUI 库） |
+| `taixu pkg init\|add\|lock\|verify` | 包管理试验版（本地依赖）：`init [--name <包路径>]` 写 pkg.tx 与锁；`add <包路径> --dir <目录>` 加依赖与主项目替代；`lock` 重写 taixu.lock；`verify [--format=json]` 与锁比较。见[教程第 06 章](tutorial/06-modules-stdlib.md) |
+| `taixu pkg get\|vendor\|serve` | `get [<包路径>@<版本>] [--allow <包路径>=<能力>] [--offline] [--jobs N]`：先取清单、确认能力后再下载代码（GitHub、GitLab、Bitbucket、Codeberg、Gitee），重试与续传；令牌 `TAIXU_PKG_AUTH` 或 netrc；镜像 `TAIXU_PKG_MIRROR`。`vendor` 复制进 vendor/。`serve [--addr 127.0.0.1:7070] [--upstream <基地址>] [--offline]`：把缓存当镜像提供，缺的按需回源（不带令牌） |
 | `taixu bench [--rounds N] <file.tx>` | 编译一次、多轮运行计时（中位／最小／最大） |
 | `taixu disasm [--target=…] <file.tx>` | 按函数和源码行显示生成的汇编（目前只有 x86_64） |
 | `taixu profile compile <file.tx>` | 编译画像（`taixu profile compile --help` 看用法） |
@@ -407,7 +414,13 @@ const (a, b) = xs;                           // 解构声明：每个都是 T?
 | `std/file` | fileOpen／fileRead／fileWrite／fileSeek／fileClose（流式读写，数据为 Bytes） |
 | `std/dir` | makeDirAll（递归建目录） |
 | `std/os` | getenv／getenvOr／setenv／args／argsLen／argAt |
-| `std/net` | tcpConnect／tcpListen／tcpAccept／tcpSend／tcpRecv／tcpClose＋parseUrl／httpGet／httpPost 等（最小 HTTP） |
+| `std/net` | 异步 TCP／UDP：listenTcp／accept／connectTcp／read／readFull／writeAll／shutdownWrite／close，bindUdp／sendTo／recvFrom，detachConn／adoptConn；都要 await，截止为 std/deadline 的绝对纳秒（0 不设），失败用 errAs<NetError> 区分 |
+| `std/channel` | 线程间有界通道：channelNew／channelSend／channelSendUntil／channelRecv／channelRecvUntil／channelTryRecv／channelClose，异步接收 channelRecvAsync／channelRecvAsyncUntil（await，只让出调度泵）；元素类型须可发送，收发阻塞线程，截止为 std/deadline 的绝对纳秒，失败用 errAs<ChannelError> 区分 |
+| `std/fetch` | fetch（http／https 同步取页：TLS 1.3、跟随跳转、chunked、gzip；缺省 30 秒、16 MiB）／fetchWith（选项与取消回调）／fetchUntil（绝对截止）；**阻塞调用线程**，界面程序放进工作线程；异步版 fetchAsync／fetchAsyncUntil（await，只让出调度泵，取消外层任务即关闭连接）；按 https_proxy／http_proxy／no_proxy 经 HTTP 代理（回环直连） |
+| `std/http_server` | 最小 HTTP/1.1 服务端（拉取式）：httpListen（async；httpServerDefaults 读请求 10 秒、空闲 60 秒、写 30 秒，头 64 KiB、正文 16 MiB、连接 1024）→ 循环 `await httpAccept(srv)` 得 HttpRequest（method、path、query、head、body），每个请求 `detach` 给自己的 async 函数，里面 await 任意事情，最后 `await httpRespond(req, HttpResponse { status, headers, body })` 恰一次；httpShutdown 优雅关闭；路由辅助 httpRouter／httpRoute（`{参数}`、末段 `*`）／httpMatch 只给路由名与参数，分派用 switch；keep-alive、chunked 请求正文、100-continue、408／413／431／400 自动处理；不做 TLS |
+| `std/conn` | connOpen（解析＋多地址连接＋可选 TLS 1.3）／connRead／connWrite／connShutdown／connClose，共用一个截止与取消回调 |
+| `std/proxy` | proxyFromEnv（按环境变量选代理）／proxyChoose／proxyParse／proxyBypassed；std/conn 的 connOpenProxied、connOpenRoute 用它 |
+| `std/dns` | dnsResolve（主机名 → 地址列表；Linux 不经 libc、macOS 经 DNSService、Windows 经 GetAddrInfoExW） |
 | `std/time` | timeNowMs／formatMs |
 | `std/datetime` | formatEpochMs／dateOf／timeOf／dayOfWeekEpoch／isLeap／daysInMonth |
 | `std/random` | randomNew（种子）／randomSeed／randomNext／randomRange／randomFloat（同种子同序列） |

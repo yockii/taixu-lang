@@ -9,23 +9,26 @@
 // 唤醒 futex）、已 join@56、clone 栈的基址@64、Linux x86_64 线程的 TLS 区@72（槽）/@80（自指的线程控制块，
 // 线程指针＝记录＋80）、形态@88（0 Windows 1 clone 2 pthread）、Linux aarch64 线程的 TLS 区@96（16 字节的线程控制块，
 // 线程指针＝记录＋96）/@112（槽，Variant I，见 linux_a64.tx）、参数转移块@512、结果转移块@520（第 3 步，
-// 闭包与堆引用结果经 nrt_send.tx 深拷贝；记录归还时一并归还未取走的块）。
+// 闭包与堆引用结果经 nrt_send.tx 深拷贝；记录归还时一并归还未取走的块）、trap 诊断正文的偏移@528 与长度@536、pthread 入口桩
+// 存的栈指针@544（thread_entry.tx 的 REC_ENTRY_SP）、诊断文本@1024 起。
 //
 // 平台形态（§五-5、§十一-5）：Windows CreateThread（8 MiB 保留）；Linux 静态产物 clone（自己 mmap 8 MiB
 // 栈并在低端留 64 KiB PROT_NONE 保护页）；Linux 动态产物（进程里有 libc）pthread_create（栈 8 MiB，经
 // 驱动登记的动态钩子槽取得函数地址；槽为 0 即静态产物，走 clone）。
 //
 // 进程级的存活线程数 __tx_thread_live：创建时加一、线程结束时减一；main 返回后等它归零再退出（§十三-4）。
-// 句柄被释放时线程照常运行到结束（§十三-5）。线程里 trap 经进程级致命锁终止整个进程（§四-2）。
+// 句柄被释放时线程照常运行到结束（§十三-5）。线程里的运行期 trap 只结束该线程（故障隔离设计稿第七、九节，__tx_thread_trap）：
+// threadJoin 得到带诊断的错误值；环境变量 TAIXU_TRAP=process 时、或 trap 发生在外部调用的回调里时，照旧经进程级致命锁终止整个进程。
 import { Operand, StructuredBuffer, asBufferLabel, asBufferZero, asBufferInstruction, asBufferFunctionEnd, asManualBegin, asManualLeaf, asStructuredMissing, asStructuredReg, asStructuredMem } from "./assemble";
 import { RtFn, RtOp, L, I, A, G, GAcq } from "./rtfn_base";
-import { rtBegin, rtSet, rtSetGlobal, rtSetRbx, rtOp, rtShift, rtLoad, rtStore, rtAddrOf, rtLabel, rtJump, rtIf, rtIf32, rtCall0, rtCall1, rtCall2, rtCall3, rtCall4, rtCall5, rtCall6, rtCallC, rtSyscall, rtAtomicAdd, rtRet, rtRetVoid } from "./rtfn";
+import { rtBegin, rtSet, rtSetGlobal, rtSetRbx, rtOp, rtShift, rtLoad, rtStore, rtAddrOf, rtLabel, rtJump, rtIf, rtIf32, rtCall0, rtCall1, rtCall2, rtCall3, rtCall4, rtCall5, rtCall6, rtCallC, rtCallList, rtSyscall, rtAtomicAdd, rtRet, rtRetVoid } from "./rtfn";
 import { check, text, arity, argTag, trapText, trapAt, ARITY, nrtTarget, nrtFailWith } from "./nrt_base";
 import { tSysV, tRawSyscall, tKernel32, tUnix, tMacos, tA64, tGenericLinux, ISA_X86_64 } from "./target";
 import { TP_TCB, TP_AFTER_TCB16, TP_SLOT, targetAbi } from "./target_abi";
 import { uxSys, uxMac, uxMapFlags } from "./unix_sys";
 import { abiThreadStubs } from "./abi_emit";
-import { TB_REGION, TB_RESERVATION, TB_MEM_PAGES, TB_BIG_CACHE, TB_BIG_LIST, PTHREAD_HOOKS } from "./thread_block_abi";
+import { REC_ENTRY_SP } from "./thread_entry";
+import { TB_REGION, TB_RESERVATION, TB_MEM_PAGES, TB_BIG_CACHE, TB_BIG_LIST, TB_OS_TID, PTHREAD_HOOKS } from "./thread_block_abi";
 
 const TAG_THREAD: int = 19;
 const REC_REFS: int = 0;
@@ -35,6 +38,11 @@ const REC_RTAG: int = 24;
 const REC_RVAL: int = 32;
 // 新线程没能建起自己的区域时的结果标签（值标签都是非负小数）：threadJoin 据此得“线程创建失败”。
 const RTAG_NOSTART: int = -1;
+// 线程因运行期 trap 结束（故障隔离设计稿第七节）：诊断文本在记录页 REC_MSG 起，正文的偏移与长度（不含文首与换行）在 REC_MSGOFF、REC_MSGLEN。
+const RTAG_TRAP: int = -2;
+const REC_MSGOFF: int = 528;
+const REC_MSGLEN: int = 536;
+const REC_MSG: int = 1024;
 const REC_OS: int = 40;
 const REC_CTID: int = 48;
 const REC_JOINED: int = 56;
@@ -249,8 +257,10 @@ export function emitNrtSpawn(b: Ref<StructuredBuffer>): void {
     // __tx_thread_drop_live()：线程结束、整堆归还之前，本线程槽表里仍活着的 Thread 句柄（模块级变量或由它
     // 可达的对象持有，不会经释放路径归零）逐个放手——否则对应线程的记录与系统资源（Windows 线程句柄、未分离
     // 的 pthread、clone 栈）要留到进程结束。共享块的计数同理（第 4c 步）：活着的 Shared 句柄（kind 14）与借用
-    // 载荷的对象（对象头位 32）各放掉一份。空闲槽的 payload kind 已被毒化，不会误认。
-    f = rtBegin(b, "__tx_thread_drop_live", "", "p n i o k", 2, "bootstrap/selfhost/nrt_spawn.tx");
+    // 载荷的对象（对象头位 32）各放掉一份。未关闭的 SysHandle（kind 16、载荷种类 13）经本线程的 __tx_sysh_hook 只关闭、不归还
+    // 槽位（对象仍有引用；系统句柄属于本线程，线程结束即关闭；本线程没建过 SysHandle 时钩子为 0、也不会有这种对象）。空闲槽的 payload kind 已被
+    // 毒化，不会误认。线程正常结束与 trap 收尾（__tx_thread_trap）都经这里。
+    f = rtBegin(b, "__tx_thread_drop_live", "", "p n i o k h", 2, "bootstrap/selfhost/nrt_spawn.tx");
     rtSet(f, "p", G("__tx_nrt_slots")); rtLoad(f, "n", L("p"), 16, 8);
     rtSet(f, "i", I(0));
     rtLabel(f, "scan");
@@ -258,6 +268,7 @@ export function emitNrtSpawn(b: Ref<StructuredBuffer>): void {
     rtCall1(f, "o", "__tx_native_object_address_v1", L("i"));
     rtLoad(f, "k", L("o"), 16, 4);
     rtIf(f, L("k"), "eq", I(11), "shared");
+    rtIf(f, L("k"), "eq", I(13), "sysh");
     rtIf(f, L("k"), "ugt", I(12), "next");
     rtIf(f, L("k"), "ne", I(10), "borrowed");
     rtLoad(f, "k", L("o"), 12, 4); rtIf(f, L("k"), "ne", I(13), "next");
@@ -268,6 +279,12 @@ export function emitNrtSpawn(b: Ref<StructuredBuffer>): void {
     rtLoad(f, "k", L("o"), 12, 4); rtIf(f, L("k"), "ne", I(14), "next");
     rtLoad(f, "k", L("o"), 32, 8);
     rtCall1(f, "", "__tx_shared_release", L("k"));
+    rtJump(f, "next");
+    rtLabel(f, "sysh");
+    rtLoad(f, "k", L("o"), 12, 4); rtIf(f, L("k"), "ne", I(16), "next");
+    rtLoad(f, "k", L("o"), 40, 8); rtIf(f, L("k"), "eq", I(0), "next");
+    rtSet(f, "h", G("__tx_sysh_hook")); rtIf(f, L("h"), "eq", I(0), "next");
+    rtCall2(f, "", "*h", L("i"), I(1));
     rtJump(f, "next");
     rtLabel(f, "borrowed");
     rtLoad(f, "k", L("o"), 0, 4); rtOp(f, "k", L("k"), "and", I(32)); rtIf(f, L("k"), "eq", I(0), "next");
@@ -284,6 +301,9 @@ export function emitNrtSpawn(b: Ref<StructuredBuffer>): void {
     rtIf(f, L("tb"), "eq", I(0), "noregion");
     rtSetRbx(f, L("tb"));
     rtCall0(f, "", "__tx_nrt_thread_bind");
+    // 线程级故障隔离：此后本线程的运行期 trap 经钩子只结束本线程（__tx_thread_trap）。
+    rtSetGlobal(f, "__tx_thread_rec", L("rec"));
+    rtSetGlobal(f, "__tx_trap_hook", A("__tx_thread_trap"));
     rtCall1(f, "", "__tx_nrt_thread_state", I(0));
     rtCall0(f, "", "__tx_nrt_module_inits");
     // 与 main 相同（D3 v0.53）：入口窗口在值槽栈底，实参位置的箭头可直接 await（就地跑本线程的泵）；函数返回后取消
@@ -315,6 +335,8 @@ export function emitNrtSpawn(b: Ref<StructuredBuffer>): void {
     rtLabel(f, "scalar");
     rtStore(f, L("rec"), REC_RTAG, L("tag"), 8); rtStore(f, L("rec"), REC_RVAL, L("v"), 8);
     rtLabel(f, "stored");
+    // 结果已交出：此后的收尾不再有用户代码，其中的 trap 只可能是运行时缺陷，摘掉钩子按进程级处理（不重入 __tx_thread_trap）。
+    rtSetGlobal(f, "__tx_trap_hook", I(0));
     // 泄漏检查（开启时）：放开结果槽与本线程的模块级变量后扫描本线程的对象表（nrt_leak.tx）。
     rtCall0(f, "", "__tx_leak_thread");
     rtCall0(f, "", "__tx_thread_drop_live");
@@ -340,6 +362,72 @@ export function emitNrtSpawn(b: Ref<StructuredBuffer>): void {
     // 内存（参数转移块随记录释放）。
     rtStore(f, L("rec"), REC_RTAG, I(RTAG_NOSTART), 8);
     rtCall1(f, "", "__tx_thread_finish", L("rec"));
+    rtRetVoid(f); check(f);
+
+    // __tx_thread_trap(fn, pc, code, mp, ml)：子线程里的运行期 trap（__tx_trap 经线程块钩子调来）。环境变量 TAIXU_TRAP=process 时、
+    // 或 trap 发生在外部调用的回调里（回调窗口非 0：其间运行的太虚代码只能是回调；跳过外部代码的帧会丢掉它持有的锁与清理项）时
+    // 返回，由调用方走进程级致命路径。否则先摘掉钩子（收尾期间再 trap 即按进程级处理，不重入），把诊断（文首“线程 <系统线程号>: ”）
+    // 写进本线程的记录页并一次写到 stderr——不取进程级致命锁，那把锁先到者永久持有——再在 trap 处收尾，同 __tx_thread_main 的
+    // 末尾（跳过泄漏检查）：关闭本线程的 I/O 轮询器，放手本线程仍持有的 Thread 句柄与共享区引用、关闭 SysHandle
+    // （__tx_thread_drop_live），归还堆与区域；结果标签记 RTAG_TRAP，经 __tx_thread_finish 后按形态结束本线程：clone 在其中
+    // exit；Windows ExitThread；pthread 形态经 __tx_thread_resume 回到入口桩、正常返回（thread_entry.tx，不经 pthread_exit）。
+    // 不执行 defer、不跑剩余任务。入口桩存的栈指针在 finish 之前读出（finish 放手之后记录可能已被句柄一方归还）。
+    const trapVar = "TAIXU_TRAP";
+    const trapHead = "线程 ";
+    const trapVarL = text(b, trapVar);
+    const trapHeadL = text(b, trapHead);
+    const trapSepL = text(b, ": ");
+    f = rtBegin(b, "__tx_thread_trap", "fn pc code mp ml", "rec q o n x buf pos p0 tb res sp h", 6, "bootstrap/selfhost/nrt_spawn.tx");
+    rtSet(f, "rec", G("__tx_thread_rec"));
+    rtIf(f, L("rec"), "eq", I(0), "process");
+    rtSet(f, "x", G("__tx_ffi_cb_win"));
+    rtIf(f, L("x"), "ne", I(0), "process");
+    rtCall2(f, "q", "__tx_rt_env_get", A(trapVarL), I(len(trapVar)));
+    rtIf(f, L("q"), "eq", I(0), "isolate");
+    // 值恰为 "process"（7 字节，按小端分三段比：“proc”“es”“s”）。
+    rtCall1(f, "o", "__tx_native_object_address_v1", L("q"));
+    rtLoad(f, "n", L("o"), 40, 8);
+    rtIf(f, L("n"), "ne", I(7), "isolate");
+    rtLoad(f, "o", L("o"), 32, 8);
+    rtLoad(f, "x", L("o"), 0, 4); rtIf(f, L("x"), "ne", I(1668248176), "isolate");
+    rtLoad(f, "x", L("o"), 4, 2); rtIf(f, L("x"), "ne", I(29541), "isolate");
+    rtLoad(f, "x", L("o"), 6, 1); rtIf(f, L("x"), "ne", I(115), "isolate");
+    rtLabel(f, "process"); rtRetVoid(f);
+    rtLabel(f, "isolate");
+    rtSetGlobal(f, "__tx_trap_hook", I(0));
+    rtOp(f, "buf", L("rec"), "add", I(REC_MSG));
+    rtCall4(f, "pos", "__tx_nrt_put", L("buf"), I(0), A(trapHeadL), I(len(trapHead)));
+    rtSet(f, "x", A("__tx_nrt_tb")); rtLoad(f, "x", L("x"), TB_OS_TID, 4);
+    rtCall3(f, "pos", "__tx_nrt_put_udec", L("buf"), L("pos"), L("x"));
+    rtCall4(f, "pos", "__tx_nrt_put", L("buf"), L("pos"), A(trapSepL), I(2));
+    rtSet(f, "p0", L("pos"));
+    rtOp(f, "x", L("buf"), "add", L("pos"));
+    rtCall6(f, "n", "__tx_trap_format", L("x"), L("fn"), L("pc"), L("code"), L("mp"), L("ml"));
+    rtOp(f, "pos", L("pos"), "add", L("n"));
+    rtCall3(f, "", "__tx_nrt_write_die", I(2), L("buf"), L("pos"));
+    rtStore(f, L("rec"), REC_MSGOFF, L("p0"), 8);
+    rtOp(f, "n", L("n"), "sub", I(1)); rtStore(f, L("rec"), REC_MSGLEN, L("n"), 8);
+    // I/O 轮询器（模式 3，同泵出口）：放掉等待节点，撤掉 epoll／kqueue 或取消在途的 AFD 轮询、等完成包后关 AFD 与完成端口；
+    // 本线程没用过 I/O 时钩子为 0。之后的 SysHandle 关闭不再通知轮询器（关闭例程已清钩子）。
+    rtSet(f, "h", G("__tx_io_hook"));
+    rtIf(f, L("h"), "eq", I(0), "noio");
+    rtCallList(f, "", "*h", sysArgs(I(3), I(0)));
+    rtLabel(f, "noio");
+    rtCall0(f, "", "__tx_thread_drop_live");
+    rtCall0(f, "", "__tx_thread_heap_free");
+    rtSet(f, "tb", A("__tx_nrt_tb")); rtLoad(f, "res", L("tb"), TB_RESERVATION, 8);
+    rtCall1(f, "", "__tx_tls_tb_set", I(0));
+    // 归还区域（线程块与值槽栈）。此后不再访问线程块。
+    if (tUnix(t)) { uxSys(f, t, "", 11, sysArgs(L("tb"), I(TB_REGION))); }
+    else { rtCall3(f, "", "VirtualFree", L("res"), I(0), I(32768)); }
+    rtLoad(f, "sp", L("rec"), REC_ENTRY_SP, 8);
+    rtStore(f, L("rec"), REC_RTAG, I(RTAG_TRAP), 8);
+    rtCall1(f, "", "__tx_thread_finish", L("rec"));
+    if (tKernel32(t)) {
+        rtCall1(f, "", "ExitThread", I(0));
+    } else {
+        rtCall1(f, "", "__tx_thread_resume", L("sp"));
+    }
     rtRetVoid(f); check(f);
 
     // __tx_nrt_call_closure(h)：以闭包环境 h（Ref；调用方已持一份引用，移交给窗口）为 R0，在值槽栈底调用闭包体。
@@ -520,6 +608,7 @@ export function emitNrtSpawn(b: Ref<StructuredBuffer>): void {
     rtCall1(f, "", "__tx_thread_os_wait", L("rec"));
     rtLoad(f, "t", L("rec"), REC_RTAG, 8);
     rtIf(f, L("t"), "eq", I(RTAG_NOSTART), "failed");
+    rtIf(f, L("t"), "eq", I(RTAG_TRAP), "trapped");
     rtLoad(f, "t", L("rec"), REC_RBLK, 8);
     rtIf(f, L("t"), "ne", I(0), "block");
     rtLoad(f, "t", L("rec"), REC_RTAG, 8); rtLoad(f, "h", L("rec"), REC_RVAL, 8);
@@ -538,6 +627,13 @@ export function emitNrtSpawn(b: Ref<StructuredBuffer>): void {
     rtRetVoid(f);
     rtLabel(f, "failed");
     rtCall3(f, "o", "__tx_nrt_str_copy", A(failedL), I(len(failed)), I(2));
+    rtCall4(f, "", "__tx_nrt_set_new", L("win"), L("a"), I(5), L("o"));
+    rtRetVoid(f);
+    // 线程因运行期 trap 结束：错误消息为它的诊断正文（位置、运行期码名与说明）。
+    rtLabel(f, "trapped");
+    rtLoad(f, "h", L("rec"), REC_MSGOFF, 8); rtOp(f, "h", L("h"), "add", L("rec")); rtOp(f, "h", L("h"), "add", I(REC_MSG));
+    rtLoad(f, "t", L("rec"), REC_MSGLEN, 8);
+    rtCall3(f, "o", "__tx_nrt_str_copy", L("h"), L("t"), I(2));
     rtCall4(f, "", "__tx_nrt_set_new", L("win"), L("a"), I(5), L("o"));
     rtRetVoid(f);
     rtLabel(f, "arity"); trapText(b, f, 4010, ARITY);

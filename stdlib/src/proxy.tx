@@ -1,0 +1,140 @@
+// HTTP 代理的选择（std/proxy）：按环境变量决定一次连接是否经代理、经哪个代理，供 std/conn 与 std/fetch 使用。
+//
+// 环境变量（小写优先，同 curl、Go）：https 目标看 https_proxy／HTTPS_PROXY，http 目标看 http_proxy／HTTP_PROXY；
+// 设了 REQUEST_METHOD（CGI 环境）时不读大写的 HTTP_PROXY——请求头 Proxy: 会被 CGI 转成这个变量（httpoxy）。
+// no_proxy／NO_PROXY：逗号分隔；"*" 表示全部直连；"example.com" 或 ".example.com" 匹配该域及其子域；IP 字面量按原样匹配；
+// 条目里的端口忽略。回环地址（localhost、*.localhost、127.0.0.0/8、::1）一律直连，不看任何变量。
+//
+// 代理地址形如 http://[用户:密码@]主机[:端口][/]，也可省略 http://；端口缺省 80。只支持 http 代理（到代理这一段为明文；
+// https 目标经 CONNECT 隧道，TLS 仍端到端到目标站）；https://、socks5:// 等报错，不静默直连。
+import { getenv } from "./os";
+import { parseUri, decodePercent } from "./url";
+import { parseIp } from "./ip";
+import { b64Encode } from "./base64";
+import { httpLower, httpNumber } from "./http_fields";
+
+export struct ProxySetting {
+    // false 表示直连，其余字段无意义。
+    use: bool,
+    host: string,
+    port: int,
+    // 已编好的 Proxy-Authorization 头的值（"Basic …"）；代理地址不带凭据时为空串。
+    authorization: string,
+}
+
+function direct(): ProxySetting { return ProxySetting { use: false, host: "", port: 0, authorization: "" }; }
+
+function trim(s: string): string {
+    let a = 0; let b = len(s);
+    while (a < b && (byteAt(s, a) == 32 || byteAt(s, a) == 9)) { a = a + 1; }
+    while (b > a && (byteAt(s, b - 1) == 32 || byteAt(s, b - 1) == 9)) { b = b - 1; }
+    return strSlice(s, a, b);
+}
+
+function endsWith(s: string, suffix: string): bool {
+    return len(s) >= len(suffix) && strSlice(s, len(s) - len(suffix), len(s)) == suffix;
+}
+
+/// 主机是否为回环地址（localhost、*.localhost、127.0.0.0/8、::1）。host 不带方括号与端口。
+export function proxyLoopback(host: string): bool {
+    const h = httpLower(host);
+    if (h == "localhost" || endsWith(h, ".localhost")) { return true; }
+    const ip = parseIp(h) catch bytesNew(0);
+    if (bytesLen(ip) == 4) { return (bytesGet(ip, 0) catch 0) == 127; }
+    if (bytesLen(ip) == 16) {
+        let i = 0; let zero = true;
+        while (i < 15) { if ((bytesGet(ip, i) catch 1) != 0) { zero = false; } i = i + 1; }
+        return zero && (bytesGet(ip, 15) catch 0) == 1;
+    }
+    return false;
+}
+
+// 去掉条目里的端口（"host:port"、"[v6]:port"）；不含端口的 IPv6 字面量原样返回。
+function entryHost(entry: string): string {
+    if (len(entry) > 0 && byteAt(entry, 0) == 91) {
+        const end = strFind(entry, "]");
+        if (end > 0) { return strSlice(entry, 1, end); }
+        return entry;
+    }
+    const colon = strFind(entry, ":");
+    if (colon >= 0 && strFind(strSlice(entry, colon + 1, len(entry)), ":") < 0) { return strSlice(entry, 0, colon); }
+    return entry;
+}
+
+/// no_proxy 的值是否让 host 直连。
+export function proxyBypassed(host: string, noProxy: string): bool {
+    const h = httpLower(host);
+    for (raw in strSplit(noProxy, ",")) {
+        const entry = httpLower(trim(raw));
+        if (len(entry) == 0) { continue; }
+        if (entry == "*") { return true; }
+        let name = entryHost(entry);
+        if (len(name) > 0 && byteAt(name, 0) == 46) { name = strSlice(name, 1, len(name)); }
+        if (len(name) == 0) { continue; }
+        if (h == name || endsWith(h, "." + name)) { return true; }
+    }
+    return false;
+}
+
+/// 解析代理地址；凭据经百分号解码后编成 Basic 认证。
+export function proxyParse(value: string): ProxySetting | Error {
+    let text = trim(value);
+    if (strFind(text, "://") < 0) { text = "http://" + text; }
+    const uri = parseUri(text) catch (e) { return err("proxy: 代理地址无法解析：" + value); };
+    if (httpLower(uri.scheme) != "http") { return err("proxy: 只支持 http:// 代理，不支持 " + uri.scheme + "://"); }
+    let authority = uri.authority ?? "";
+    let authorization = "";
+    const at = strFind(authority, "@");
+    if (at >= 0) {
+        const userinfo = strSlice(authority, 0, at);
+        authority = strSlice(authority, at + 1, len(authority));
+        let user = userinfo; let password = "";
+        const colon = strFind(userinfo, ":");
+        if (colon >= 0) { user = strSlice(userinfo, 0, colon); password = strSlice(userinfo, colon + 1, len(userinfo)); }
+        const u = bytesToStr(decodePercent(user, false)?)?;
+        const p = bytesToStr(decodePercent(password, false)?)?;
+        authorization = "Basic " + b64Encode(u + ":" + p);
+    }
+    if (len(authority) == 0) { return err("proxy: 代理地址缺少主机：" + value); }
+    let host = authority; let port = 80;
+    if (byteAt(authority, 0) == 91) {
+        const end = strFind(authority, "]");
+        if (end < 1) { return err("proxy: 代理地址的 IPv6 缺少 ]：" + value); }
+        host = strSlice(authority, 1, end);
+        if (end + 1 < len(authority)) {
+            if (byteAt(authority, end + 1) != 58) { return err("proxy: 代理地址的端口无效：" + value); }
+            port = httpNumber(strSlice(authority, end + 2, len(authority)), 10, 65535) catch (e) { return err("proxy: 代理地址的端口无效：" + value); };
+        }
+    } else {
+        const colon = strFind(authority, ":");
+        if (colon >= 0) {
+            host = strSlice(authority, 0, colon);
+            port = httpNumber(strSlice(authority, colon + 1, len(authority)), 10, 65535) catch (e) { return err("proxy: 代理地址的端口无效：" + value); };
+        }
+    }
+    if (len(host) == 0 || port == 0) { return err("proxy: 代理地址无效：" + value); }
+    return ProxySetting { use: true, host: httpLower(host), port: port, authorization: authorization };
+}
+
+/// 按 env（变量名 → 值，未设置为空串）为连接 host 选代理；secure 为目标是否 https。
+export function proxyChoose(host: string, secure: bool, env: (string) => string): ProxySetting | Error {
+    if (proxyLoopback(host)) { return direct(); }
+    let value = "";
+    if (secure) {
+        value = env("https_proxy");
+        if (len(value) == 0) { value = env("HTTPS_PROXY"); }
+    } else {
+        value = env("http_proxy");
+        if (len(value) == 0 && len(env("REQUEST_METHOD")) == 0) { value = env("HTTP_PROXY"); }
+    }
+    if (len(trim(value)) == 0) { return direct(); }
+    let noProxy = env("no_proxy");
+    if (len(noProxy) == 0) { noProxy = env("NO_PROXY"); }
+    if (proxyBypassed(host, noProxy)) { return direct(); }
+    return proxyParse(value);
+}
+
+/// 按本进程的环境变量为连接 host 选代理。
+export function proxyFromEnv(host: string, secure: bool): ProxySetting | Error {
+    return proxyChoose(host, secure, (name: string): string => getenv(name));
+}

@@ -1,8 +1,10 @@
 # 08 异步与任务
 
 **本章你将学到**：async/await 着色；调用即排队与确定性 FIFO 调度；main 里直接
-await 与 `detach`；TaskGroup 并发上限；定时器与超时、组级取消。
-（样例 [samples/08-tasks.tx](samples/08-tasks.tx)、[samples/08-timers.tx](samples/08-timers.tx)）
+await 与 `detach`；TaskGroup 并发上限；定时器与超时、组级取消；用 std/net 收发
+TCP，等 I/O 时调度泵怎样工作。
+（样例 [samples/08-tasks.tx](samples/08-tasks.tx)、[samples/08-timers.tx](samples/08-timers.tx)、
+[samples/08-net.tx](samples/08-net.tx)）
 
 ## 着色规则
 
@@ -43,7 +45,7 @@ done:50
 **main 返回即结束程序**：还没完成的任务按取消处理（挂起中的先执行已登记的
 `defer`），没有 join 的线程也一并结束——所以要等的任务一定要在 main 里 `await`。
 如果剩下的任务互相等待、谁也推进不了（await 等待环），程序以运行期错误 4014
-（`sched_deadlock`）结束，退出码 3。
+（`sched_deadlock`）结束，退出码 3。有任务在等网络 I/O 时不算死锁，见本章最后一节。
 
 ## 发后即忘
 
@@ -115,4 +117,142 @@ cancelled: task cancelled
 woke-a
 woke-b
 timeout err: timeout
+```
+
+## 网络（std/net）
+
+`std/net` 的 TCP、UDP 接口全是 async 函数，没有阻塞版：读写挂起时任务让出，调度
+泵照常运行别的任务。下面是样例 08-net 的骨架（同一线程里一个服务端任务、一个
+客户端任务）：
+
+```tx
+async function echoOnce(l: TcpListener): int {
+    const c = (await accept(l, 0))?;             // 0：不设截止时间
+    let total = 0;
+    while (true) {
+        const part = (await read(c, 4096, 0))?;
+        if (bytesLen(part) == 0) { break; }      // 空 Bytes：对端关了写端
+        total += bytesLen(part);
+        (await writeAll(c, part, 0))?;
+    }
+    c.close();
+    return total;
+}
+
+function main(args: []string): int | Error {
+    const l = (await listenTcp("127.0.0.1:0", 8))?;      // 端口 0：系统分配
+    const addr = "127.0.0.1:" + toStr(l.addr().port);
+    const server = echoOnce(l);                          // 调用即排队
+    const reply = ask(addr, "hello, taixu");             // 连上、写、shutdownWrite、读完
+    print("reply: " + (await reply)?);
+    ...
+}
+```
+
+- `await` 是前缀运算：`await f()?` 会把 `?` 作用在 `Future` 上，要写
+  `(await f())?`，或者 `await f() catch …`；
+- 失败侧是 `Error`，值是 `NetError` 的变体（`TimedOut`、`Refused`、`Closed`
+  等），用 `errAs<NetError>(e)` 认出种类；
+- 截止时间是 `std/deadline` 的单调钟绝对值（`deadlineAfterMs(50)?`），`0` 表示
+  不设；到期得 `NetError.TimedOut`，连接本身不受影响，可以再读。也可以照常用
+  `timeout(f, ms)` 包住整个操作；
+- `c.close()`、`l.addr()` 是方法写法，找的是导入了的 `close`、`tcpListenerAddr`，
+  所以要把它们一并导入；
+- 连接里放的是运行时的系统句柄：最后一个引用释放时自动关闭；持有它的任务被取消
+  时（含 `timeout` 到期、取消向内层级联）也随之关闭。句柄不能发送到别的线程，
+  要交接就在原线程 `detachConn(c)` 得一个令牌（`int`），在目标线程
+  `adoptConn(token)` 换回连接，每个令牌只能换一次；
+- `connectTcp` 也收主机名（`"example.com:80"`），解析目前是阻塞调用。只想取一个
+  网页时用 `std/fetch`：`fetch` 是同步接口，会阻塞调用线程；在有异步任务的线程里用
+  `await fetchAsync(url, fetchDefaults())`，等网络时只让出调度泵。
+- 要写 HTTP 服务端用 `std/http_server`：`httpListen` 之后循环 `await httpAccept(srv)`，
+  每个请求 `detach` 给自己的 async 函数处理，最后 `await httpRespond(req, resp)`。
+  处理函数不作为函数值传进服务端——函数值里不能 await，拉取式让处理函数就是普通
+  async 函数。路由用 `httpRouter`／`httpRoute`／`httpMatch` 取路由名再 `switch`。
+
+### 等 I/O 不算死锁
+
+调度泵每轮先收割到期的定时器（包括 I/O 的截止时间），本线程有任务在等 I/O、
+又有就绪任务时，顺带不等待地查一次 I/O，然后按 FIFO 跑一轮任务。就绪队空时：
+有任务在等 I/O，就阻塞在 I/O 上等外部事件，最长等到最早的定时器到期；只有定时
+器，就等到它到期；两者都没有才是死锁（4014）。
+
+所以 `main` 里 `await accept(l, 0)` 而一直没人来连，程序就一直等着——等的是外部
+事件，不是等待环。要限时，给操作传截止时间：
+
+```tx
+const dl = deadlineAfterMs(50)?;
+await accept(l, dl) catch (e) {          // 50 毫秒没人连：得 NetError.TimedOut
+    print("accept: " + kind(e));
+    l.close();
+    return 0;
+};
+```
+
+数据什么时候到、分成几批到，取决于外部。网络程序的测试只断言与时序无关的结果：
+用回环地址、端口取 0，靠“截止时间一定会到”“对端关闭时读到空 Bytes”这类确定的
+形态，不比较两个连接谁先收到数据。
+
+实跑输出（08-net 样例）：
+
+```text
+port assigned: true
+reply: hello, taixu
+server got: 12 bytes
+read: TimedOut
+server saw close: 0 bytes
+accept: TimedOut
+```
+
+## 线程间通道（std/channel）
+
+`async` 任务只在本线程里调度；要把数据交给别的线程，除了 `threadSpawn` 的捕获与 `threadJoin` 的结果，就用标准库
+`std/channel` 的有界通道（D3 §6.22-15）：
+
+- `channelNew(容量)` 建通道，容量 1..16777216，没有无界通道。元素类型由类型实参或期望类型给出：
+  `const ch: Channel<Job> = channelNew(64);`。
+- `channelSend(ch, v)` 把 `v` 深拷贝进通道，满时阻塞调用线程；`channelRecv(ch)` 取一个值，空时阻塞。
+  带 `Until` 的两个变体接受截止时间（std/deadline 的绝对纳秒），到期得 `ChannelError.TimedOut`；
+  `channelTryRecv(ch)` 不等，空时得 `None`，适合界面程序每帧轮询。
+- `channelClose(ch)` 任一方都可以关，重复关闭无害：之后发送得 `ChannelError.Closed`，接收先取完余量，取空后得
+  `ChannelError.Closed`——工作线程据此退出循环。
+- 元素类型须可发送（同 `threadSpawn` 的捕获）：`Channel<Weak<Node>>` 在 `channelNew` 的调用处报 3035。通道句柄
+  本身可发送，可以随捕获、结果、消息发到别的线程，比如把“回执通道”放进请求里。
+- `channelSend`／`channelRecv` 阻塞的是**线程**。在有异步任务的线程里（界面线程、异步服务端）接收用
+  `await channelRecvAsync(ch)` 或带截止的 `channelRecvAsyncUntil`：空时只让出本线程的调度泵，别的任务照常运行，发送方放值或
+  关闭时经本线程的轮询器唤醒；等通道来值和等网络一样不算死锁。要限时就用带截止的变体，别在外面套 `timeout`。发送仍是同步的。
+- 没人关闭、也没有截止时间时，阻塞的线程会一直等，`main` 返回后进程会等它结束。
+
+一个两线程的工作池（`samples/08-channel.tx`）：
+
+```tx
+const jobs: Channel<Job> = channelNew(8);
+const results: Channel<int> = channelNew(8);
+const workers: List<Thread<int>> = listNew();
+for (w in range(0, 2)) {
+    listPush(workers, threadSpawn((): int => {
+            let done = 0;
+            while (true) {
+                const job = channelRecv(jobs) catch (e) { break; };    // 关闭且取空：退出
+                channelSend(results, len(job.text)) catch (e) { return -1; };
+                done = done + 1;
+            }
+            return done;
+        }));
+}
+const words = ["channel", "thread", "send", "recv", "close"];
+for (i in range(0, len(words))) {
+    channelSend(jobs, Job { id: i, text: words[i] })?;
+}
+channelClose(jobs);
+```
+
+主线程派完活就关闭任务通道，再从结果通道收齐五个结果。哪个工作线程处理了哪一件取决于调度，输出只取与此无关的
+总数与总和：
+
+```text
+jobs handled: 5
+total letters: 26
+send after close: channel: closed
+recv with deadline: channel: timed out
 ```

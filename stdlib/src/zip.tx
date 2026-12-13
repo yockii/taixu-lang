@@ -1,0 +1,147 @@
+// zip 归档读取（std/zip），PKWARE APPNOTE 6.3：只读、整块读入内存、有界。供取包工具解开托管站与镜像的归档。
+//
+// 支持存储（方法 0）与 deflate（方法 8）；拒绝加密条目、zip64、多卷、其他压缩方法。以中心目录为准，逐条核对本地头的
+// 方法、CRC32 与长度（数据描述符情形以中心目录的值为准），解压后核对 CRC32 与长度。
+// 路径安全：名字须为合法 UTF-8、用 / 分隔；拒绝空名、绝对路径（/ 开头）、盘符（X:）、反斜杠、NUL、"." 与 ".." 段、重复名字
+// （按原样比较，大小写不同的同名在不分大小写的文件系统上另由调用方处理）。
+// 上限：条目数、解压总量由调用方给出（totalMaximum 至多 64 MiB，同 std/compress）；归档至多 64 MiB。
+import { inflatePart, crc32 } from "./compress";
+
+export struct ZipEntry {
+    // 归档内的相对路径；目录以 / 结尾。
+    name: string,
+    directory: bool,
+    data: Bytes,
+}
+
+export struct ZipLimits { maxEntries: int, totalMaximum: int }
+
+/// 缺省上限：65535 个条目、解压总量 64 MiB。
+export function zipDefaultLimits(): ZipLimits { return ZipLimits { maxEntries: 65535, totalMaximum: 67108864 }; }
+
+function at(data: Bytes, p: int): int { return bytesGet(data, p) catch panic("zip: internal bounds"); }
+
+function u16(data: Bytes, p: int): int | Error {
+    if (p < 0 || p > bytesLen(data) - 2) { return err("zip: truncated field"); }
+    return at(data, p) | (at(data, p + 1) << 8);
+}
+
+function u32(data: Bytes, p: int): int | Error {
+    if (p < 0 || p > bytesLen(data) - 4) { return err("zip: truncated field"); }
+    return at(data, p) | (at(data, p + 1) << 8) | (at(data, p + 2) << 16) | (at(data, p + 3) << 24);
+}
+
+// 找中心目录结束记录：从尾部向前，至多跨过 65535 字节的注释。
+function endRecord(data: Bytes): int | Error {
+    const n = bytesLen(data);
+    if (n < 22) { return err("zip: too short for an archive"); }
+    let p = n - 22;
+    const stop = n - 22 - 65535;
+    while (p >= 0 && p >= stop) {
+        if (at(data, p) == 80 && at(data, p + 1) == 75 && at(data, p + 2) == 5 && at(data, p + 3) == 6) {
+            if (p + 22 + u16(data, p + 20)? == n) { return p; }
+        }
+        p = p - 1;
+    }
+    return err("zip: end of central directory not found");
+}
+
+function localName(data: Bytes, local: int, length: int): string {
+    if (local + 30 + length > bytesLen(data)) { return ""; }
+    return bytesToStr(bytesSlice(data, local + 30, length)) catch "";
+}
+
+/// 归档内路径是否安全（见文件头）；directory 时允许以 / 结尾。
+export function zipNameSafe(name: string): bool {
+    const n = len(name);
+    if (n == 0 || n > 4096 || byteAt(name, 0) == 47) { return false; }
+    if (n >= 2 && byteAt(name, 1) == 58) { return false; }
+    let i = 0;
+    while (i < n) { const c = byteAt(name, i); if (c == 92 || c == 0) { return false; } i = i + 1; }
+    let body = name;
+    if (byteAt(name, n - 1) == 47) { body = strSlice(name, 0, n - 1); }
+    if (len(body) == 0) { return false; }
+    for (part in strSplit(body, "/")) {
+        if (len(part) == 0 || part == "." || part == "..") { return false; }
+    }
+    return true;
+}
+
+/// 解开整个归档。任何不符合文件头规则的输入都整体报错，不返回部分结果。
+export function zipRead(data: Bytes, limits: ZipLimits): List<ZipEntry> | Error {
+    if (bytesLen(data) > 67108864) { return err("zip: archive larger than 64 MiB"); }
+    if (limits.maxEntries < 1 || limits.maxEntries > 65535 || limits.totalMaximum < 0 || limits.totalMaximum > 67108864) {
+        return err("zip: invalid limits");
+    }
+    const end = endRecord(data)?;
+    if (u16(data, end + 4)? != 0 || u16(data, end + 6)? != 0) { return err("zip: multi-disk archives are not supported"); }
+    const count = u16(data, end + 10)?;
+    if (u16(data, end + 8)? != count) { return err("zip: inconsistent entry counts"); }
+    const size = u32(data, end + 12)?;
+    const offset = u32(data, end + 16)?;
+    if (count == 65535 || size == 4294967295 || offset == 4294967295) { return err("zip: zip64 archives are not supported"); }
+    if (count > limits.maxEntries) { return err("zip: too many entries"); }
+    if (offset > end || size > end - offset) { return err("zip: central directory out of range"); }
+    let values: List<int> = listNew();
+    let converted = false;
+    const out: List<ZipEntry> = listNew();
+    const names: Map<string, bool> = mapNew();
+    let total = 0;
+    let p = offset;
+    let k = 0;
+    while (k < count) {
+        if (u32(data, p)? != 33639248) { return err("zip: bad central directory entry"); }
+        const flags = u16(data, p + 8)?;
+        const method = u16(data, p + 10)?;
+        const crc = u32(data, p + 16)?;
+        const packed = u32(data, p + 20)?;
+        const unpacked = u32(data, p + 24)?;
+        const nameLength = u16(data, p + 28)?;
+        const extraLength = u16(data, p + 30)?;
+        const commentLength = u16(data, p + 32)?;
+        const local = u32(data, p + 42)?;
+        if (p + 46 + nameLength + extraLength + commentLength > offset + size) { return err("zip: central directory entry overruns"); }
+        if ((flags & 1) != 0 || (flags & 64) != 0) { return err("zip: encrypted entries are not supported"); }
+        if (method != 0 && method != 8) { return err("zip: unsupported compression method " + toStr(method)); }
+        if (packed == 4294967295 || unpacked == 4294967295 || local == 4294967295) { return err("zip: zip64 entries are not supported"); }
+        const name = bytesToStr(bytesSlice(data, p + 46, nameLength)) catch (e) { return err("zip: entry name is not UTF-8"); };
+        const directory = nameLength > 0 && byteAt(name, nameLength - 1) == 47;
+        if (!zipNameSafe(name)) { return err("zip: unsafe entry name: " + name); }
+        if (mapHas(names, name)) { return err("zip: duplicate entry name: " + name); }
+        mapSet(names, name, true);
+        if (directory && (unpacked != 0 || packed > 2)) { return err("zip: directory entry with data: " + name); }
+        if (unpacked > limits.totalMaximum - total) { return err("zip: uncompressed size limit exceeded"); }
+        total = total + unpacked;
+        // 本地头
+        if (local > offset - 30 || u32(data, local)? != 67324752) { return err("zip: bad local header for " + name); }
+        if (u16(data, local + 8)? != method) { return err("zip: local header method mismatch for " + name); }
+        if (u16(data, local + 26)? != nameLength || localName(data, local, nameLength) != name) {
+            return err("zip: local header name mismatch for " + name);
+        }
+        if ((flags & 8) == 0 && (u32(data, local + 14)? != crc || u32(data, local + 18)? != packed || u32(data, local + 22)? != unpacked)) {
+            return err("zip: local header sizes mismatch for " + name);
+        }
+        const start = local + 30 + nameLength + u16(data, local + 28)?;
+        if (start > offset || packed > offset - start) { return err("zip: entry data out of range for " + name); }
+        let content = bytesNew(0);
+        if (method == 0) {
+            if (packed != unpacked) { return err("zip: stored entry size mismatch for " + name); }
+            content = bytesSlice(data, start, packed);
+        } else if (unpacked > 0 || packed > 2) {
+            if (!converted) { values = listNew(); for (b in bytesAsList(data)) { listPush(values, b as int); } converted = true; }
+            const part = inflatePart(values, start, unpacked)?;
+            if (part.next > start + packed) { return err("zip: deflate stream overruns entry " + name); }
+            content = bytesNew(listLen(part.data));
+            let i = 0;
+            for (b in part.data) { bytesSet(content, i, b); i = i + 1; }
+        }
+        if (bytesLen(content) != unpacked) { return err("zip: size mismatch for " + name); }
+        let check: List<int> = listNew();
+        for (b in bytesAsList(content)) { listPush(check, b as int); }
+        if (crc32(check) != crc) { return err("zip: CRC mismatch for " + name); }
+        listPush(out, ZipEntry { name: name, directory: directory, data: content });
+        p = p + 46 + nameLength + extraLength + commentLength;
+        k = k + 1;
+    }
+    return out;
+}

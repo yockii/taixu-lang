@@ -1,0 +1,229 @@
+// NRT 的系统句柄对象 SysHandle（异步套接字§7.1、§7.2、§十一-3，
+// 实施 S4）。对象：Obj72 种类 16、载荷种类 13，系统值@32，种类@40（1 POSIX 描述符、2 Windows HANDLE、3 Windows SOCKET；
+// 0＝已关闭或已交出），值标签 22（仅 NRT）。引用计数归零时按种类关闭；不可发送（前端 3035，经函数值或接口值带入的运行期 4021）。
+//
+// __rt 内部内建（只供标准库模块）：
+//   __rtSysHandleNew(raw, kind): SysHandle   接管系统值；raw < 0 或种类不认识时 trap 4010（标准库的缺陷，不是运行期条件）。
+//   __rtSysHandleRaw(s): int                 系统值；已关闭或已交出为 −1。
+//   __rtSysHandleDetach(s): int              把所有权交给进程级句柄表（nrt_rt.tx），得一次性令牌，原对象作废（之后 Raw 得 −1）；
+//                                            已关闭或已交出的为 −1，表满为 −1（对象不变）。
+//   __rtSysHandleAdopt(token): SysHandle | Error  在任意线程兑换令牌；每个令牌只能兑换一次（句柄表的代数保证）。
+//   __rtSysHandleClose(s): void              立即关闭（之后 Raw 得 −1）；已关闭或已交出的不动作。
+// 令牌在句柄表里存“种类×2^48＋系统值”（系统值须 < 2^48）。
+//
+// 关闭（归零与 Close 同一路径 __tx_sysh_close）：先经 __tx_io_hook 以模式 4 通知本线程的 I/O 轮询器——这一句柄上的全部等待以码 2
+// 终结并撤掉登记（§7.2；本线程没用过 I/O 时钩子为 0、跳过），再按种类关闭。句柄不可发送，等待者只可能在本线程。
+//
+// 不用 SysHandle 的程序产物不变：对象归零的级联（nrt.tx 的 __tx_rc_zero_cascade）与线程结束时的收尾（nrt_spawn.tx 的
+// __tx_thread_drop_live）只经线程块里的 __tx_sysh_hook 间接调用 __tx_sysh_drop，钩子由 New／Adopt 填上；只有建过 SysHandle 的线程才会有这种对象。程序不用这组内建时本模块不被链入。
+// Windows 的 closesocket 不静态导入：内核对象也会被整块链进 C 写的检测驱动（heap-check），那里不带 ws2_32；有套接字时 ws2_32
+// 必已加载，关闭时经 GetModuleHandleA／GetProcAddress 取（取不到即不动作）。
+import { StructuredBuffer, asBufferSection, asBufferLabel, asBufferByte } from "./assemble";
+import { RtFn, RtOp, L, I, A, G } from "./rtfn_base";
+import { rtBegin, rtSet, rtSetGlobal, rtOp, rtShift, rtLoad, rtStore, rtAddrOf, rtLabel, rtJump, rtIf, rtCall0, rtCall1, rtCall2, rtCall3, rtCall4, rtCallList, rtRet, rtRetVoid } from "./rtfn";
+import { ARITY, check, text, trapText, trapAt, arity, argTag, nrtTarget } from "./nrt_base";
+import { tUnix } from "./target";
+import { uxSys } from "./unix_sys";
+
+const MODULE: string = "bootstrap/selfhost/nrt_sysh.tx";
+const TAG_INT: int = 1;
+const TAG_NONE: int = 4;
+const TAG_ERR: int = 5;
+const TAG_SYSH: int = 22;
+const OBJ_KIND: int = 16;
+const PAYLOAD_KIND: int = 13;
+const SPEC_SYSH: int = 55834574848; // 载荷种类 13 在规格 u32@12
+const OFF_RAW: int = 32;
+const OFF_KIND: int = 40;
+const KIND_FD: int = 1;
+const KIND_HANDLE: int = 2;
+const KIND_SOCKET: int = 3;
+const TOKEN_SHIFT: int = 48;
+const RAW_MASK: int = 281474976710655;
+const H_SLOT_MASK: int = 16777215;
+const H_SLOT_BITS: int = 24;
+const H_GEN_MAX: int = 2147483647;
+
+export function emitNrtSysh(b: Ref<StructuredBuffer>): void {
+    const unix = tUnix(nrtTarget());
+    if (!unix) {
+        cstr(b, "__tx_sysh_ws2", "ws2_32.dll");
+        cstr(b, "__tx_sysh_closesocket", "closesocket");
+    }
+
+    // __tx_sysh_make(raw, kind) → 新对象的槽号（计数 1），并填上本线程的归零钩子。
+    let f = rtBegin(b, "__tx_sysh_make", "raw kind", "s0 s1 s2 s3 s4 s5 s6 s7 sp", 1, MODULE);
+    rtSet(f, "s0", I(OBJ_KIND)); rtSet(f, "s1", I(SPEC_SYSH)); rtSet(f, "s2", L("raw")); rtSet(f, "s3", L("kind"));
+    rtSet(f, "s4", I(0)); rtSet(f, "s5", I(0)); rtSet(f, "s6", I(TAG_NONE)); rtSet(f, "s7", I(0));
+    rtAddrOf(f, "sp", "s0");
+    rtCall1(f, "s0", "__tx_native_object_create_v1", L("sp"));
+    rtSetGlobal(f, "__tx_sysh_hook", A("__tx_sysh_drop"));
+    rtRet(f, L("s0")); check(f);
+
+    // __tx_sysh_close(raw, kind)：通知本线程的轮询器（模式 4），再按种类关闭；种类与目标不符的不动作。
+    f = rtBegin(b, "__tx_sysh_close", "raw kind", "h m", 2, MODULE);
+    rtSet(f, "h", G("__tx_io_hook"));
+    rtIf(f, L("h"), "eq", I(0), "close");
+    rtCallList(f, "", "*h", two(I(4), L("raw")));
+    rtLabel(f, "close");
+    if (unix) {
+        rtIf(f, L("kind"), "ne", I(KIND_FD), "out");
+        uxSys(f, nrtTarget(), "", 3, one(L("raw")));
+    } else {
+        rtIf(f, L("kind"), "eq", I(KIND_SOCKET), "sock");
+        rtIf(f, L("kind"), "ne", I(KIND_HANDLE), "out");
+        rtCall1(f, "", "CloseHandle", L("raw"));
+        rtJump(f, "out");
+        rtLabel(f, "sock");
+        rtCall1(f, "m", "GetModuleHandleA", A("__tx_sysh_ws2"));
+        rtIf(f, L("m"), "eq", I(0), "out");
+        rtCall2(f, "h", "GetProcAddress", L("m"), A("__tx_sysh_closesocket"));
+        rtIf(f, L("h"), "eq", I(0), "out");
+        rtCall1(f, "", "*h", L("raw"));
+    }
+    rtLabel(f, "out"); rtRetVoid(f); check(f);
+
+    // __tx_sysh_drop(idx, keep)：未关闭的先关闭。归零时（__tx_rc_zero_cascade 经 __tx_sysh_hook 调用，keep＝0）再归还槽位；
+    // 线程结束时（__tx_thread_drop_live，keep＝1）对象仍有引用，只关闭，槽位随本线程的堆整块归还。
+    f = rtBegin(b, "__tx_sysh_drop", "idx keep", "o raw kind", 2, MODULE);
+    rtCall1(f, "o", "__tx_native_object_address_v1", L("idx"));
+    rtLoad(f, "kind", L("o"), OFF_KIND, 8);
+    rtIf(f, L("kind"), "eq", I(0), "free");
+    rtLoad(f, "raw", L("o"), OFF_RAW, 8);
+    rtStore(f, L("o"), OFF_KIND, I(0), 8);
+    rtCall2(f, "", "__tx_sysh_close", L("raw"), L("kind"));
+    rtLabel(f, "free");
+    rtIf(f, L("keep"), "ne", I(0), "out");
+    rtCall1(f, "", "__tx_store_zero_tail", L("idx"));
+    rtLabel(f, "out");
+    rtRetVoid(f); check(f);
+
+    // __tx_sysh_obj(win, a0) 的公共前段：实参 0 须为 SysHandle，o 为对象地址。
+    // __rtSysHandleNew(raw, kind): SysHandle
+    f = rtBegin(b, "__tx_bi_rt_sysh_new", "win fn pc a nargs", "s t raw kind idx", 5, MODULE);
+    arity(b, f, 2);
+    argTag(f, 0, "s", "t", TAG_INT, "type"); rtLoad(f, "raw", L("s"), 8, 8);
+    argTag(f, 1, "s", "t", TAG_INT, "type"); rtLoad(f, "kind", L("s"), 8, 8);
+    rtIf(f, L("raw"), "lt", I(0), "value");
+    rtIf(f, L("raw"), "gt", I(RAW_MASK), "value");
+    rtIf(f, L("kind"), "lt", I(KIND_FD), "value");
+    rtIf(f, L("kind"), "gt", I(KIND_SOCKET), "value");
+    rtCall2(f, "idx", "__tx_sysh_make", L("raw"), L("kind"));
+    rtCall4(f, "", "__tx_nrt_set_new", L("win"), L("a"), I(TAG_SYSH), L("idx"));
+    rtRetVoid(f);
+    rtLabel(f, "arity"); trapText(b, f, 4010, ARITY);
+    trapAt(b, f, "type", 4010, "__rtSysHandleNew 的实参须为 int");
+    trapAt(b, f, "value", 4010, "__rtSysHandleNew：系统值须在 0..2^48−1，种类须为 1（POSIX 描述符）、2（Windows HANDLE）或 3（Windows SOCKET）");
+    rtRetVoid(f); check(f);
+
+    // __rtSysHandleRaw(s): int
+    f = rtBegin(b, "__tx_bi_rt_sysh_raw", "win fn pc a nargs", "s t o r", 5, MODULE);
+    arity(b, f, 1);
+    handleArg(f);
+    rtSet(f, "r", I(-1));
+    rtLoad(f, "t", L("o"), OFF_KIND, 8);
+    rtIf(f, L("t"), "eq", I(0), "out");
+    rtLoad(f, "r", L("o"), OFF_RAW, 8);
+    rtLabel(f, "out");
+    rtCall4(f, "", "__tx_nrt_set_new", L("win"), L("a"), I(TAG_INT), L("r"));
+    rtRetVoid(f);
+    rtLabel(f, "arity"); trapText(b, f, 4010, ARITY);
+    trapAt(b, f, "type", 4010, "__rtSysHandleRaw 的实参须为 SysHandle");
+    rtRetVoid(f); check(f);
+
+    // __rtSysHandleClose(s): void
+    f = rtBegin(b, "__tx_bi_rt_sysh_close", "win fn pc a nargs", "s t o raw kind", 5, MODULE);
+    arity(b, f, 1);
+    handleArg(f);
+    rtLoad(f, "kind", L("o"), OFF_KIND, 8);
+    rtIf(f, L("kind"), "eq", I(0), "out");
+    rtLoad(f, "raw", L("o"), OFF_RAW, 8);
+    rtStore(f, L("o"), OFF_KIND, I(0), 8);
+    rtStore(f, L("o"), OFF_RAW, I(-1), 8);
+    rtCall2(f, "", "__tx_sysh_close", L("raw"), L("kind"));
+    rtLabel(f, "out");
+    rtRetVoid(f);
+    rtLabel(f, "arity"); trapText(b, f, 4010, ARITY);
+    trapAt(b, f, "type", 4010, "__rtSysHandleClose 的实参须为 SysHandle");
+    rtRetVoid(f); check(f);
+
+    // __rtSysHandleDetach(s): int — 令牌经句柄表登记（同 __rtHandleAdd 的槽位与代数规则，nrt_rt.tx）。先登记、成功后才作废对象：
+    // 表满时对象不变、得 −1。交出前先通知本线程的轮询器（等待以码 2 终结、撤掉登记），系统值本身不关闭。
+    f = rtBegin(b, "__tx_bi_rt_sysh_detach", "win fn pc a nargs", "s t o raw kind v r h", 5, MODULE);
+    arity(b, f, 1);
+    handleArg(f);
+    rtSet(f, "r", I(-1));
+    rtLoad(f, "kind", L("o"), OFF_KIND, 8);
+    rtIf(f, L("kind"), "eq", I(0), "out");
+    rtLoad(f, "raw", L("o"), OFF_RAW, 8);
+    rtShift(f, "v", L("kind"), "shl", TOKEN_SHIFT); rtOp(f, "v", L("v"), "or", L("raw"));
+    rtCall1(f, "r", "__tx_rt_h_put", L("v"));
+    rtIf(f, L("r"), "lt", I(0), "out");
+    rtSet(f, "h", G("__tx_io_hook"));
+    rtIf(f, L("h"), "eq", I(0), "void");
+    rtCallList(f, "", "*h", two(I(4), L("raw")));
+    rtLabel(f, "void");
+    // 通知可能终结 Future、建对象（槽表可能搬移）：重新取址后作废。
+    argTag(f, 0, "s", "t", TAG_SYSH, "type");
+    rtLoad(f, "o", L("s"), 8, 4); rtCall1(f, "o", "__tx_native_object_address_v1", L("o"));
+    rtStore(f, L("o"), OFF_KIND, I(0), 8);
+    rtStore(f, L("o"), OFF_RAW, I(-1), 8);
+    rtLabel(f, "out");
+    rtCall4(f, "", "__tx_nrt_set_new", L("win"), L("a"), I(TAG_INT), L("r"));
+    rtRetVoid(f);
+    rtLabel(f, "arity"); trapText(b, f, 4010, ARITY);
+    trapAt(b, f, "type", 4010, "__rtSysHandleDetach 的实参须为 SysHandle");
+    rtRetVoid(f); check(f);
+
+    // __rtSysHandleAdopt(token): SysHandle | Error
+    const bad = "SysHandle 令牌无效或已兑换（每个令牌只能兑换一次）";
+    const badL = text(b, bad);
+    f = rtBegin(b, "__tx_bi_rt_sysh_adopt", "win fn pc a nargs", "s t h v raw kind idx", 5, MODULE);
+    arity(b, f, 1);
+    argTag(f, 0, "s", "t", TAG_INT, "type"); rtLoad(f, "h", L("s"), 8, 8);
+    rtCall1(f, "v", "__tx_rt_h_pull", L("h"));
+    rtIf(f, L("v"), "lt", I(0), "bad");
+    rtShift(f, "kind", L("v"), "shr", TOKEN_SHIFT);
+    rtOp(f, "raw", L("v"), "and", I(RAW_MASK));
+    rtIf(f, L("kind"), "lt", I(KIND_FD), "bad");
+    rtIf(f, L("kind"), "gt", I(KIND_SOCKET), "bad");
+    rtCall2(f, "idx", "__tx_sysh_make", L("raw"), L("kind"));
+    rtCall4(f, "", "__tx_nrt_set_new", L("win"), L("a"), I(TAG_SYSH), L("idx"));
+    rtRetVoid(f);
+    rtLabel(f, "bad");
+    rtCall3(f, "idx", "__tx_nrt_str_copy", A(badL), I(len(bad)), I(2));
+    rtCall4(f, "", "__tx_nrt_set_new", L("win"), L("a"), I(TAG_ERR), L("idx"));
+    rtRetVoid(f);
+    rtLabel(f, "arity"); trapText(b, f, 4010, ARITY);
+    trapAt(b, f, "type", 4010, "__rtSysHandleAdopt 的实参须为 int");
+    rtRetVoid(f); check(f);
+}
+
+// NUL 结尾的 ASCII 常量（.rdata）。
+function cstr(b: Ref<StructuredBuffer>, label: string, value: string): void {
+    asBufferSection(b, 1, 1);
+    asBufferLabel(b, label, 1);
+    let k = 0;
+    while (k < len(value)) { asBufferByte(b, byteAt(value, k) catch 0, 1); k = k + 1; }
+    asBufferByte(b, 0, 1);
+    asBufferSection(b, 0, 1);
+}
+
+// 实参 0 须为 SysHandle（标签 22）：s 为值槽，o 为对象地址；不符转 type。
+function handleArg(f: Ref<RtFn>): void {
+    argTag(f, 0, "s", "t", TAG_SYSH, "type");
+    rtLoad(f, "o", L("s"), 8, 4);
+    rtCall1(f, "o", "__tx_native_object_address_v1", L("o"));
+}
+
+function one(x: Ref<RtOp>): List<Ref<RtOp>> {
+    const out: List<Ref<RtOp>> = listNew();
+    listPush(out, x);
+    return out;
+}
+
+function two(x: Ref<RtOp>, y: Ref<RtOp>): List<Ref<RtOp>> {
+    const out: List<Ref<RtOp>> = listNew();
+    listPush(out, x); listPush(out, y);
+    return out;
+}

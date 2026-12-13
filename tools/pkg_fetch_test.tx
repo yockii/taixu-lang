@@ -1,0 +1,348 @@
+// 取包工具的测试：假托管站两种——临时目录里的 file: 布局（--base file:），与本测试进程里用 std/http_server 起的回环服务（--base http:）。
+// 按 git 引用发现的 pkt-line 格式给标签（含附注标签的剥皮行与非语义化标签），按归档地址给一个测试里现做的 zip（存储方式，含顶层目录与
+// 子目录），按 raw 地址给单个 pkg.tx。核对 list、manifest、get、get-many、commit（写出 .pkg）、旧缓存只有 .zip 时读清单、令牌的读取与
+// 各站的认证头、脱敏、重试（503 后成功）、断点续传（已有的 .part＋Range、传到一半断开后接着传）。不连外网。
+// 运行：taixu test tools/pkg_fetch_test.tx（需标准库）。
+import { Ctx, Repo, Tag, newCtx, loadCreds, redact, parseRepo, parseRefs, listTags, manifestOf, getVersionAsync, readJobs, getMany, commitDir, removeTree,
+    retryableError, retryableStatus, downloadFile } from "./pkg_fetch_lib";
+import { HttpServer, HttpRequest, HttpResponse, httpListen, httpServerDefaults, httpServerPort, httpAccept, httpRespond, httpShutdown } from "std/http_server";
+import { HttpHeader, httpHeaderText } from "std/http_wire";
+import { listenTcp, accept, read, writeAll, close, tcpListenerClose, tcpListenerAddr, TcpListener } from "std/net";
+import { crc32 } from "std/compress";
+import { makeDirAll } from "std/dir";
+import { fsRemove } from "std/fs";
+import { getenvOr } from "std/os";
+
+const REV_A: string = "1111111111111111111111111111111111111111";
+const REV_TAGOBJ: string = "2222222222222222222222222222222222222222";
+const REV_B: string = "3333333333333333333333333333333333333333";
+const MANIFEST: string = "const pkg = { name: \"github.com/acme/lib\" };\n";
+
+function pkt(line: string): string {
+    const n = len(line) + 4;
+    const digits = "0123456789abcdef";
+    let out = "";
+    let v = n;
+    let k = 0;
+    while (k < 4) { out = strSlice(digits, v % 16, v % 16 + 1) + out; v = v / 16; k = k + 1; }
+    return out + line;
+}
+
+function refsBody(): string {
+    return pkt("# service=git-upload-pack\n") + "0000"
+    + pkt(REV_A + " HEAD\u{0}multi_ack side-band-64k\n")
+    + pkt(REV_A + " refs/heads/main\n")
+    + pkt(REV_A + " refs/tags/v1.0.0\n")
+    + pkt(REV_TAGOBJ + " refs/tags/v1.1.0\n")
+    + pkt(REV_B + " refs/tags/v1.1.0^{}\n")
+    + pkt(REV_A + " refs/tags/nightly\n")
+    + "0000";
+}
+
+function u16(out: Bytes, v: int): void { bytesPush(out, v & 255); bytesPush(out, (v >> 8) & 255); }
+function u32(out: Bytes, v: int): void { u16(out, v & 65535); u16(out, (v >> 16) & 65535); }
+
+function ints(b: Bytes): List<int> {
+    const out: List<int> = listNew();
+    for (x in bytesAsList(b)) { listPush(out, x as int); }
+    return out;
+}
+
+// 存储方式的最小 zip：names 与 datas 一一对应；目录名以 / 结尾、内容为空。
+function makeZip(names: List<string>, datas: List<string>): Bytes {
+    const out = bytesNew(0);
+    const central = bytesNew(0);
+    let i = 0;
+    while (i < listLen(names)) {
+        const name = bytesFromStr(listGet(names, i));
+        const data = bytesFromStr(listGet(datas, i));
+        const crc = crc32(ints(data));
+        const offset = bytesLen(out);
+        u32(out, 67324752); u16(out, 20); u16(out, 0); u16(out, 0); u16(out, 0); u16(out, 0);
+        u32(out, crc); u32(out, bytesLen(data)); u32(out, bytesLen(data)); u16(out, bytesLen(name)); u16(out, 0);
+        bytesAppend(out, name); bytesAppend(out, data);
+        u32(central, 33639248); u16(central, 20); u16(central, 20); u16(central, 0); u16(central, 0); u16(central, 0); u16(central, 0);
+        u32(central, crc); u32(central, bytesLen(data)); u32(central, bytesLen(data)); u16(central, bytesLen(name));
+        u16(central, 0); u16(central, 0); u16(central, 0); u16(central, 0); u32(central, 0); u32(central, offset);
+        bytesAppend(central, name);
+        i = i + 1;
+    }
+    const at = bytesLen(out);
+    bytesAppend(out, central);
+    u32(out, 101010256); u16(out, 0); u16(out, 0); u16(out, listLen(names)); u16(out, listLen(names));
+    u32(out, bytesLen(central)); u32(out, at); u16(out, 0);
+    return out;
+}
+
+function archive(): Bytes {
+    return makeZip(["lib-1.1.0/", "lib-1.1.0/pkg.tx", "lib-1.1.0/src/a.tx", "lib-1.1.0/sub/pkg.tx", "lib-1.1.0/sub/b.tx"],
+        ["", MANIFEST, "export function a(): int { return 1; }\n",
+            "const pkg = { name: \"github.com/acme/lib/sub\" };\n", "export function b(): int { return 2; }\n"]);
+}
+
+// 假托管站：按 file: 布局把引用发现、单个 pkg.tx 与归档写进临时目录。
+function fakeHost(root: string): void {
+    makeDirAll(root + "/github.com/acme/lib.git") catch panic("建目录");
+    makeDirAll(root + "/github.com/acme/lib/archive") catch panic("建目录");
+    makeDirAll(root + "/github.com/acme/lib/raw/v1.1.0/sub") catch panic("建目录");
+    writeFile(root + "/github.com/acme/lib.git/info-refs", refsBody()) catch panic("写引用");
+    writeFileBytes(root + "/github.com/acme/lib/archive/v1.1.0.zip", archive()) catch panic("写归档");
+    writeFile(root + "/github.com/acme/lib/raw/v1.1.0/pkg.tx", MANIFEST) catch panic("写清单");
+}
+
+function tempRoot(tag: string): string {
+    let base = getenvOr("TMPDIR", getenvOr("TEMP", getenvOr("TMP", "/tmp")));
+    return base + "/taixu-pkg-fetch-" + tag + "-" + toStr(nowMs());
+}
+
+async function getError(ctx: Ref<Ctx>, path: string, version: string, staging: string): string {
+    (await getVersionAsync(ctx, path, version, staging)) catch (e) { return e.message; };
+    return "";
+}
+
+test "引用发现：语义化标签与附注标签剥皮" {
+    const tags = parseRefs(bytesFromStr(refsBody())) catch panic("parse");
+    assert(listLen(tags) == 2, "只取 v1.0.0 与 v1.1.0，nightly 与分支不算");
+    assert(listGet(tags, 0).tag == "v1.0.0" && listGet(tags, 0).rev == REV_A, "轻量标签");
+    assert(listGet(tags, 1).tag == "v1.1.0" && listGet(tags, 1).rev == REV_B, "附注标签取剥皮后的提交");
+    assert(refsFail("zz") && refsFail("00ff" + "abc"), "格式错误与截断");
+}
+
+function refsFail(body: string): bool {
+    const t = parseRefs(bytesFromStr(body)) catch (e) { return true; };
+    return false;
+}
+
+function repoError(path: string): string {
+    const r = parseRepo(path) catch (e) { return e.message; };
+    return "";
+}
+
+test "包路径" {
+    const r = parseRepo("github.com/acme/lib/sub/dir") catch panic("parse");
+    assert(r.host == "github.com" && r.owner == "acme" && r.name == "lib" && r.sub == "sub/dir", "子目录");
+    assert(len(repoError("gitee.com/a/b")) == 0, "Gitee 是已知托管站");
+    assert(strFind(repoError("example.com/a/b"), "暂不支持") >= 0, "未支持的托管站");
+    assert(len(repoError("github.com/a")) > 0 && len(repoError("github.com/a/b/../c")) > 0 && len(repoError("github.com/../b")) > 0, "过短与点段");
+}
+
+test "凭据：环境变量优先、netrc、脱敏" {
+    const ctx = newCtx("", "");
+    loadCreds(ctx, "github.com=ghp_envtoken, gitee.com=alice:gitee_secret",
+        "machine github.com login bob password ghp_netrc\nmachine mirror.example.com\n  login carol\n  password mirror_pw\ndefault login x password ignored_default");
+    assert(redact(ctx, "a ghp_envtoken b") == "a *** b", "环境变量的令牌");
+    assert(redact(ctx, "gitee_secret") == "***" && redact(ctx, "mirror_pw") == "***", "netrc 与带用户的令牌");
+    assert(strFind(redact(ctx, "ghp_netrc"), "ghp_netrc") >= 0, "同一主机以环境变量为准，netrc 的不收");
+    assert(redact(ctx, "https://gitee.com/api/v5/x?ref=v1&access_token=zzz&b=1") == "https://gitee.com/api/v5/x?ref=v1&access_token=***&b=1", "地址里的 access_token");
+    assert(retryableError("net: connection reset") && retryableError("net: timed out") && !retryableError("fetch: more than 10 redirects")
+        && !retryableError("http: body byte limit exceeded") && retryableError("http: incomplete message at EOF"), "可重试的错误");
+    assert(retryableStatus(503) && retryableStatus(429) && retryableStatus(408) && !retryableStatus(404) && !retryableStatus(401), "可重试的状态码");
+}
+
+test "file: 托管站：清单、取版本、子目录包、移入缓存写 .pkg、旧缓存只有 .zip" {
+    const root = tempRoot("get");
+    fakeHost(root);
+    const ctx = newCtx("file:" + root, "");
+    const m = (await manifestOf(ctx, "github.com/acme/lib", "v1.1.0", root + "/m/lib.pkg")) catch (e) { panic(e.message); };
+    assert(strFind(m, REV_B) > 0 && (readFile(root + "/m/lib.pkg") catch "") == MANIFEST, "只取清单：" + m);
+    const out = (await getVersionAsync(ctx, "github.com/acme/lib", "v1.1.0", root + "/tmp/st")) catch (e) { panic(e.message); };
+    assert(strFind(out, "\"rev\":\"" + REV_B + "\"") > 0 && strFind(out, "\"files\":4") > 0, "结果 JSON：" + out);
+    assert((readFile(root + "/tmp/st/src/a.tx") catch "") == "export function a(): int { return 1; }\n", "去掉顶层目录后的文件");
+    assert(strFind(readFile(root + "/tmp/st.info") catch "", REV_B) > 0 && entryKind(root + "/tmp/st.zip") == 1, "暂存旁的 .info 记提交号、.zip 是原归档");
+    const sub = (await getVersionAsync(ctx, "github.com/acme/lib/sub", "v1.1.0", root + "/tmp/st2")) catch (e) { panic(e.message); };
+    assert(strFind(sub, "\"files\":2") > 0 && (readFile(root + "/tmp/st2/b.tx") catch "") == "export function b(): int { return 2; }\n", "子目录包只取子目录");
+    assert(strFind((await getError(ctx, "github.com/acme/lib", "v1.0.0", root + "/tmp/x")) catch "", "下载归档失败") >= 0, "有标签但无归档");
+    assert(strFind((await getError(ctx, "github.com/acme/lib", "v2.0.0", root + "/tmp/x")) catch "", "没有标签") >= 0, "缺版本");
+    assert(strFind((await getError(ctx, "github.com/acme/lib", "latest", root + "/tmp/x")) catch "", "语义化版本") >= 0, "版本格式");
+    const dl = root + "/cache/download/github.com/acme/lib/@v";
+    commitDir(root + "/tmp/st", root + "/cache/src/github.com/acme/lib@v1.1.0", dl, "v1.1.0") catch (e) { panic(e.message); };
+    assert((readFile(dl + "/v1.1.0.pkg") catch "") == MANIFEST && entryKind(dl + "/v1.1.0.zip") == 1 && (readFile(dl + "/list") catch "") == "v1.1.0\n", "下载区有 .pkg／.zip／list");
+    // 旧缓存：下载区没有 .pkg，file: 镜像从本地归档读出清单。
+    fsRemoveFile(dl + "/v1.1.0.pkg");
+    const local = newCtx("", "file:" + root + "/cache/download");
+    (await manifestOf(local, "github.com/acme/lib", "v1.1.0", root + "/m/old.pkg")) catch (e) { panic(e.message); };
+    assert((readFile(root + "/m/old.pkg") catch "") == MANIFEST, "从本地归档读出 pkg.tx");
+    removeTree(root) catch (e) {};
+}
+
+function fsRemoveFile(p: string): void { fsRemove(p) catch (e) {}; }
+
+function commitFails(staging: string, target: string): bool {
+    const r = commitDir(staging, target, "", "") catch (e) { return true; };
+    return false;
+}
+
+test "移入缓存与删除暂存" {
+    const root = tempRoot("commit");
+    makeDirAll(root + "/stage/sub") catch panic("建目录");
+    writeFile(root + "/stage/sub/a.tx", "x") catch panic("写文件");
+    const ok = commitDir(root + "/stage", root + "/cache/src/github.com/acme/lib@v1.0.0", "", "") catch (e) { panic(e.message); };
+    assert((readFile(root + "/cache/src/github.com/acme/lib@v1.0.0/sub/a.tx") catch "") == "x", "改名移入");
+    assert(entryKind(root + "/stage") == 0, "暂存目录已不在");
+    makeDirAll(root + "/again") catch panic("建目录");
+    assert(commitFails(root + "/again", root + "/cache/src/github.com/acme/lib@v1.0.0"), "目标已存在即拒绝");
+    makeDirAll(root + "/junk/a/b") catch panic("建目录");
+    writeFile(root + "/junk/a/b/c.tx", "y") catch panic("写文件");
+    removeTree(root + "/junk") catch (e) { panic(e.message); };
+    assert(entryKind(root + "/junk") == 0, "递归删除");
+    removeTree(root) catch (e) {};
+}
+
+// ---- 回环的假托管站（std/http_server）----
+
+struct Seen { log: List<string>, fail503: int }
+
+function text(req: HttpRequest, name: string): string {
+    const t = httpHeaderText(req.head, name) catch (e) { return "?"; };
+    if (!t.present) { return "-"; }
+    return t.value;
+}
+
+function header(name: string, value: string): HttpHeader { return HttpHeader { name: name, value: bytesFromStr(value) }; }
+
+// 记下“路径 Authorization PRIVATE-TOKEN Range”；/github.com/acme/lib/raw/v1.0.0/pkg.tx 先回 fail503 次 503；归档认 Range（ETag "z1"）。
+async function hostHandle(seen: Ref<Seen>, req: HttpRequest): void | Error {
+    listPush(seen.log, req.target + " " + text(req, "Authorization") + " " + text(req, "PRIVATE-TOKEN") + " " + text(req, "Range"));
+    const headers: List<HttpHeader> = listNew();
+    let status = 200;
+    let body = bytesNew(0);
+    if (req.path == "/github.com/acme/lib.git/info/refs" || req.path == "/gitlab.com/acme/lib.git/info/refs" || req.path == "/gitee.com/acme/lib.git/info/refs") {
+        body = bytesFromStr(refsBody());
+    } else if (req.path == "/github.com/acme/lib/raw/v1.0.0/pkg.tx") {
+        if (seen.fail503 > 0) {
+            seen.fail503 = seen.fail503 - 1;
+            status = 503;
+            listPush(headers, header("Retry-After", "0"));
+        } else { body = bytesFromStr(MANIFEST); }
+    } else if (strFind(req.path, "/raw/v1.1.0/pkg.tx") > 0) {
+        body = bytesFromStr(MANIFEST);
+    } else if (req.path == "/github.com/acme/lib/archive/v1.1.0.zip" || req.path == "/gitlab.com/acme/lib/archive/v1.1.0.zip") {
+        const all = archive();
+        listPush(headers, header("ETag", "\"z1\""));
+        const range = text(req, "Range");
+        if (strFind(range, "bytes=") == 0 && text(req, "If-Range") == "\"z1\"") {
+            let from = 0;
+            for (c in strSlice(range, 6, len(range) - 1)) { from = from * 10 + (c - '0'); }
+            status = 206;
+            listPush(headers, header("Content-Range", "bytes " + toStr(from) + "-" + toStr(bytesLen(all) - 1) + "/" + toStr(bytesLen(all))));
+            body = bytesSlice(all, from, bytesLen(all) - from);
+        } else { body = all; }
+    } else {
+        status = 404;
+    }
+    (await httpRespond(req, HttpResponse { status: status, headers: headers, body: body }))?;
+}
+
+async function hostLoop(srv: Ref<HttpServer>, seen: Ref<Seen>): int {
+    let n = 0;
+    while (true) {
+        const req = (await httpAccept(srv)) catch (e) { return n; };
+        n = n + 1;
+        detach hostHandle(seen, req);
+    }
+    return n;
+}
+
+function logHas(seen: Ref<Seen>, needle: string): bool {
+    for (l in seen.log) { if (strFind(l, needle) >= 0) { return true; } }
+    return false;
+}
+
+test "回环托管站：认证头、只取清单、重试、续传、并发、脱敏" {
+    const srv = (await httpListen("127.0.0.1:0", httpServerDefaults())) catch (e) { panic(e.message); };
+    const seen = new Seen { log: listNew(), fail503: 2 };
+    const loop = hostLoop(srv, seen);
+    const root = tempRoot("http");
+    const ctx = newCtx("http://127.0.0.1:" + toStr(httpServerPort(srv)), "");
+    ctx.retryBaseMs = 1;
+    loadCreds(ctx, "github.com=ghp_T0KEN, gitlab.com=glpat_T0KEN, gitee.com=gitee_T0KEN", "");
+    // 只取清单：GitHub 的引用发现用 Basic x-access-token，单个文件用 Bearer；没有下载归档。
+    (await manifestOf(ctx, "github.com/acme/lib", "v1.1.0", root + "/m.pkg")) catch (e) { panic(e.message); };
+    assert(logHas(seen, ".git/info/refs?service=git-upload-pack Basic eC1hY2Nlc3MtdG9rZW46Z2hwX1QwS0VO"), "引用发现的 Basic：" + listGet(seen.log, 0));
+    assert(logHas(seen, "/raw/v1.1.0/pkg.tx Bearer ghp_T0KEN"), "清单的 Bearer");
+    assert(!logHas(seen, "/archive/"), "只取清单时不下载归档");
+    // GitLab 的 API 头。
+    (await manifestOf(ctx, "gitlab.com/acme/lib", "v1.1.0", root + "/g.pkg")) catch (e) { panic(e.message); };
+    assert(logHas(seen, "/gitlab.com/acme/lib/raw/v1.1.0/pkg.tx - glpat_T0KEN"), "GitLab 用 PRIVATE-TOKEN");
+    // 重试：前两次 503（Retry-After: 0），第三次成功。
+    (await manifestOf(ctx, "github.com/acme/lib", "v1.0.0", root + "/r.pkg")) catch (e) { panic(e.message); };
+    assert(seen.fail503 == 0 && (readFile(root + "/r.pkg") catch "") == MANIFEST, "503 后重试成功");
+    // 续传：已有前 100 字节的 .part 与元数据，带 Range＋If-Range 取其余部分。
+    const all = archive();
+    makeDirAll(root + "/tmp/part") catch panic("建目录");
+    const part = root + "/tmp/part/github.com_acme_lib@v1.1.0.zip.part";
+    writeFileBytes(part, bytesSlice(all, 0, 100)) catch panic("写 part");
+    writeFile(part + ".meta", ctx.base + "/github.com/acme/lib/archive/v1.1.0.zip\n\"z1\"\n") catch panic("写 meta");
+    const got = (await getVersionAsync(ctx, "github.com/acme/lib", "v1.1.0", root + "/tmp/st")) catch (e) { panic(e.message); };
+    assert(logHas(seen, "/archive/v1.1.0.zip Bearer ghp_T0KEN - bytes=100-") && strFind(got, "\"files\":4") > 0, "续传：" + got);
+    assert(bytesLen(readFileBytes(root + "/tmp/st.zip") catch bytesNew(0)) == bytesLen(all), "续传后归档完整");
+    assert(entryKind(part) == 0 && entryKind(part + ".meta") == 0, "成功后 .part 与元数据都不在了");
+    // 并发：三个任务，一个失败不影响别的，结果按任务顺序。
+    const jobsText = "github.com/acme/lib v1.1.0 " + root + "/tmp/j1\ngithub.com/acme/lib v9.9.9 " + root + "/tmp/j2\ngitlab.com/acme/lib v1.1.0 " + root + "/tmp/j3\n";
+    const jobs = readJobs(jobsText) catch (e) { panic(e.message); };
+    ctx.jobs = 2;
+    const many = (await getMany(ctx, jobs)) catch (e) { panic(e.message); };
+    const a1 = strFind(many, "\"path\":\"github.com/acme/lib\",\"version\":\"v1.1.0\"");
+    const a2 = strFind(many, "\"version\":\"v9.9.9\",\"error\"");
+    const a3 = strFind(many, "\"path\":\"gitlab.com/acme/lib\",\"version\":\"v1.1.0\",\"rev\"");
+    assert(a1 > 0 && a2 > a1 && a3 > a2, "按任务顺序、失败的带 error：" + many);
+    // 脱敏：Gitee 的令牌在查询参数里，出错时不外泄。
+    const giteeErr = (await getError(ctx, "gitee.com/acme/lib", "v1.1.0", root + "/tmp/gz")) catch "";
+    assert(strFind(giteeErr, "gitee_T0KEN") < 0 && strFind(giteeErr, "access_token=***") >= 0, "Gitee 的令牌打码：" + giteeErr);
+    (await httpShutdown(srv, 0)) catch (e) { panic(e.message); };
+    (await loop) catch 0;
+    removeTree(root) catch (e) {};
+}
+
+// 原样套接字的假站：第一个连接给完整长度与 ETag 却只发一半就断开；第二个连接须带 Range，回 206 给其余部分。
+async function flakyServe(l: TcpListener, all: Bytes, log: Ref<Seen>): int {
+    let n = 0;
+    while (n < 2) {
+        const c = (await accept(l, 0)) catch (e) { return -1; };
+        let raw = "";
+        while (strFind(raw, "\r\n\r\n") < 0) {
+            const part = (await read(c, 4096, 0)) catch (e) { break; };
+            if (bytesLen(part) == 0) { break; }
+            raw = raw + (bytesToStr(part) catch "");
+        }
+        listPush(log.log, raw);
+        const half = bytesLen(all) / 2;
+        if (n == 0) {
+            const head = "HTTP/1.1 200 OK\r\nContent-Length: " + toStr(bytesLen(all)) + "\r\nETag: \"e7\"\r\n\r\n";
+            const out = bytesFromStr(head);
+            bytesAppend(out, bytesSlice(all, 0, half));
+            (await writeAll(c, out, 0)) catch (e) {};
+        } else {
+            const at = strFind(raw, "Range: bytes=");
+            let from = 0;
+            if (at >= 0) { for (ch in strSlice(raw, at + 13, at + 13 + strFind(strSlice(raw, at + 13, len(raw)), "-"))) { from = from * 10 + (ch - '0'); } }
+            const head = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes " + toStr(from) + "-" + toStr(bytesLen(all) - 1) + "/" + toStr(bytesLen(all))
+            + "\r\nContent-Length: " + toStr(bytesLen(all) - from) + "\r\n\r\n";
+            const out = bytesFromStr(head);
+            bytesAppend(out, bytesSlice(all, from, bytesLen(all) - from));
+            (await writeAll(c, out, 0)) catch (e) {};
+        }
+        close(c);
+        n = n + 1;
+    }
+    tcpListenerClose(l);
+    return n;
+}
+
+test "传到一半断开：重试时从已写下的字节续传" {
+    const root = tempRoot("flaky");
+    makeDirAll(root) catch panic("建目录");
+    const l = (await listenTcp("127.0.0.1:0", 8)) catch (e) { panic(e.message); };
+    const log = new Seen { log: listNew(), fail503: 0 };
+    const all = archive();
+    const server = flakyServe(l, all, log);
+    const ctx = newCtx("http://127.0.0.1:" + toStr(tcpListenerAddr(l).port), "");
+    ctx.retryBaseMs = 1;
+    const dest = root + "/out.zip.part";
+    (await downloadFile(ctx, ctx.base + "/x.zip", listNew(), dest, 67108864, "测试")) catch (e) { panic(e.message); };
+    assert(bytesLen(readFileBytes(dest) catch bytesNew(0)) == bytesLen(all), "断开后续传得到完整归档");
+    assert(((await server) catch -1) == 2, "两个连接");
+    assert(strFind(listGet(log.log, 1), "Range: bytes=" + toStr(bytesLen(all) / 2) + "-") >= 0 && strFind(listGet(log.log, 1), "If-Range: \"e7\"") >= 0,
+        "第二次带 Range 与 If-Range：" + listGet(log.log, 1));
+    removeTree(root) catch (e) {};
+}

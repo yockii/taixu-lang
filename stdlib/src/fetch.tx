@@ -1,0 +1,347 @@
+// 同步 HTTP 取页（std/fetch）：按 URL 的 http／https 选明文或 TLS 1.3，解析主机名、多地址连接（std/conn），发 GET，按分帧收完
+// 响应（chunked、gzip 解码、大小上限由 std/http_client 处理），跟随至多 maxRedirects 次跳转（检测循环），全程共用一个绝对截止。
+//
+// 会阻塞调用线程，直到完成、出错、超时或 cancelled 返回真；界面程序应放到工作线程里调用（threadSpawn），用取消回调结束它。
+// 异步版 fetchAsync／fetchAsyncUntil（async）：等网络时只让出本线程的调度泵，别的任务照常运行（std/conn_async）；取消即任务取消
+// （外层 taskCancel 或 std/task 的 timeout），连接随之关闭。名字解析仍是阻塞调用。
+// fetchAsyncWith 另带请求头（如 Authorization、Range），跨源跳转时去掉凭据类的头；流式取 fetchOpenAsync／fetchReadAsync／fetchCloseAsync
+// 拿到响应头即返回、正文逐块读（大文件下载、进度、断点续传用）。
+// 证书：roots 为空时用操作系统的信任锚，非空时完全替换（同 std/tls13_client）。只发 GET；除 fetchAsyncWith／fetchOpenAsync 由调用方给的头外，不带 Cookie 与认证头。
+// 代理：按环境变量 https_proxy／http_proxy／no_proxy 选择（规则见 std/proxy），回环地址一律直连；https 经 CONNECT 隧道，TLS 端到端。
+import { HttpAddress, HttpClientResponse, httpAddress, httpRequestBytes, httpRequestBytesWith, httpClientReceiver, httpClientFeed, httpClientFinish, httpClientRedirect } from "./http_client";
+import { HttpHead, HttpHeader, HttpLimits, HttpParser, httpDefaultLimits, httpResponseParser, httpFeed } from "./http_wire";
+import { httpLower } from "./http_fields";
+import { uriString } from "./url";
+import { deadlineAfterMs } from "./deadline";
+import { dnsCheckpoint } from "./dns_addr";
+import { Conn, connOpenRoute, connWrite, connRead, connClose, connShutdown } from "./conn";
+import { AsyncConn, connOpenRouteAsync, connWriteAsync, connReadAsync, connCloseAsync, connShutdownAsync } from "./conn_async";
+
+export struct FetchOptions {
+    // 整次取页（含全部跳转）的时限，毫秒，1..600000。
+    timeoutMs: int,
+    // 响应正文（解码后）的字节上限，1..1 GiB。
+    maxBodyBytes: int,
+    // 跟随跳转的次数上限，0..20；0 表示不跟随，3xx 原样返回。
+    maxRedirects: int,
+    // 信任锚（DER 证书）；空表用操作系统的信任。
+    roots: List<Bytes>,
+}
+
+export struct FetchResponse {
+    // 最后一次请求的 URL（跟随跳转之后）。
+    url: string,
+    status: int,
+    head: Ref<HttpHead>,
+    body: Bytes,
+    redirects: int,
+}
+
+/// 缺省选项：30 秒、正文 16 MiB、跳转 10 次、系统信任。
+export function fetchDefaults(): FetchOptions {
+    return FetchOptions { timeoutMs: 30000, maxBodyBytes: 16777216, maxRedirects: 10, roots: listNew() };
+}
+
+/// 用缺省选项取一个 URL。
+export function fetch(url: string): FetchResponse | Error {
+    return fetchWith(url, fetchDefaults(), (): bool => false);
+}
+
+/// 按选项取一个 URL；cancelled 在每次等待前后检查，为真即放弃并关闭连接。
+export function fetchWith(url: string, options: FetchOptions, cancelled: () => bool): FetchResponse | Error {
+    if (options.timeoutMs < 1 || options.timeoutMs > 600000) { return err("fetch: timeoutMs 须为 1..600000"); }
+    if (options.maxBodyBytes < 1 || options.maxBodyBytes > 1073741824) { return err("fetch: maxBodyBytes 须为 1..1073741824"); }
+    if (options.maxRedirects < 0 || options.maxRedirects > 20) { return err("fetch: maxRedirects 须为 0..20"); }
+    return fetchUntil(url, deadlineAfterMs(options.timeoutMs)?, options, cancelled);
+}
+
+/// 同 fetchWith，截止为调用方给的绝对时刻（std/deadline），供与别的工作共用一个截止的调用方。
+export function fetchUntil(url: string, deadline: int, options: FetchOptions, cancelled: () => bool): FetchResponse | Error {
+    let limits = httpDefaultLimits();
+    limits.maxBodyBytes = options.maxBodyBytes;
+    let address = httpAddress(url)?;
+    const seen: Map<string, bool> = mapNew();
+    let redirects = 0;
+    while (true) {
+        dnsCheckpoint(deadline, cancelled)?;
+        let key = address.uri; key.fragment = None; const identity = uriString(key);
+        if (mapHas(seen, identity)) { return err("fetch: redirect loop at " + identity); }
+        mapSet(seen, identity, true);
+        const route = connOpenRoute(address.host, address.port, address.secure, deadline, options.roots, cancelled)?;
+        const conn = route.conn;
+        // 明文经代理：请求行用绝对形式（RFC 9112 §3.2.2），由代理去连目标站。
+        let request = address; if (route.proxied && !address.secure) { request.target = uriString(key); }
+        const received = exchange(conn, request, limits, deadline, cancelled) catch (e) { connClose(conn); return e; };
+        connClose(conn);
+        const next = (httpClientRedirect(address, received)?).next;
+        if (next == None || options.maxRedirects == 0) {
+            return FetchResponse { url: uriString(address.uri), status: received.head.status, head: received.head, body: received.body, redirects: redirects };
+        }
+        if (redirects >= options.maxRedirects) { return err("fetch: more than " + toStr(options.maxRedirects) + " redirects"); }
+        redirects = redirects + 1;
+        address = next ?? address;
+    }
+    return err("fetch: unreachable state");
+}
+
+function exchange(conn: Ref<Conn>, address: HttpAddress, limits: HttpLimits, deadline: int, cancelled: () => bool): HttpClientResponse | Error {
+    connWrite(conn, httpRequestBytes(address)?)?;
+    const receiver = httpClientReceiver("GET", limits)?;
+    while (!receiver.done) {
+        const data = connRead(conn, 65536)?;
+        httpClientFeed(receiver, data, bytesLen(data) == 0)?;
+    }
+    dnsCheckpoint(deadline, cancelled)?;
+    const result = httpClientFinish(receiver)?;
+    // 响应已按分帧确认完整；我方发 close_notify 失败（对端在 Connection: close 后直接 RST）不使已收的响应作废。
+    connShutdown(conn) catch (e) {};
+    return result;
+}
+
+function checkOptions(options: FetchOptions): void | Error {
+    if (options.timeoutMs < 1 || options.timeoutMs > 600000) { return err("fetch: timeoutMs 须为 1..600000"); }
+    if (options.maxBodyBytes < 1 || options.maxBodyBytes > 1073741824) { return err("fetch: maxBodyBytes 须为 1..1073741824"); }
+    if (options.maxRedirects < 0 || options.maxRedirects > 20) { return err("fetch: maxRedirects 须为 0..20"); }
+}
+
+/// 异步取一个 URL：选项同 fetchWith；等网络时只让出本线程的调度泵。要提前结束就取消外层任务（连接随之关闭）。
+export async function fetchAsync(url: string, options: FetchOptions): FetchResponse | Error {
+    checkOptions(options)?;
+    const r = (await fetchAsyncUntil(url, deadlineAfterMs(options.timeoutMs)?, options))?;
+    return r;
+}
+
+/// 同 fetchAsync，截止为调用方给的绝对时刻（std/deadline）。
+export async function fetchAsyncUntil(url: string, deadline: int, options: FetchOptions): FetchResponse | Error {
+    const r = (await fetchAsyncCore(url, deadline, options, listNew()))?;
+    return r;
+}
+
+/// 同 fetchAsync，另带请求头 headers（如 Authorization、Range、Accept）：给了 User-Agent、Accept、Accept-Encoding 的替换缺省值；
+/// Host、Connection、Content-Length、Transfer-Encoding、TE、Upgrade 不许给。跳转到别的源（协议、主机、端口有一项不同）时去掉
+/// Authorization、Proxy-Authorization 与 Cookie，凭据不跟着跳转外泄。
+export async function fetchAsyncWith(url: string, options: FetchOptions, headers: List<HttpHeader>): FetchResponse | Error {
+    checkOptions(options)?;
+    const r = (await fetchAsyncCore(url, deadlineAfterMs(options.timeoutMs)?, options, headers))?;
+    return r;
+}
+
+function sameOrigin(a: HttpAddress, b: HttpAddress): bool { return a.secure == b.secure && a.host == b.host && a.port == b.port; }
+
+// 跳转时要带的请求头：跨源时去掉凭据类的头。
+function redirectHeaders(headers: List<HttpHeader>, from: HttpAddress, to: HttpAddress): List<HttpHeader> {
+    if (sameOrigin(from, to)) { return headers; }
+    const kept: List<HttpHeader> = listNew();
+    for (h in headers) {
+        const lower = httpLower(h.name);
+        if (lower != "authorization" && lower != "proxy-authorization" && lower != "cookie") { listPush(kept, h); }
+    }
+    return kept;
+}
+
+async function fetchAsyncCore(url: string, deadline: int, options: FetchOptions, headers: List<HttpHeader>): FetchResponse | Error {
+    let limits = httpDefaultLimits();
+    limits.maxBodyBytes = options.maxBodyBytes;
+    let address = httpAddress(url)?;
+    let sent = headers;
+    const seen: Map<string, bool> = mapNew();
+    let redirects = 0;
+    while (true) {
+        dnsCheckpoint(deadline, (): bool => false)?;
+        let key = address.uri; key.fragment = None; const identity = uriString(key);
+        if (mapHas(seen, identity)) { return err("fetch: redirect loop at " + identity); }
+        mapSet(seen, identity, true);
+        const route = (await connOpenRouteAsync(address.host, address.port, address.secure, deadline, options.roots))?;
+        const conn = route.conn;
+        let request = address;
+        if (route.proxied && !address.secure) { request.target = uriString(key); }
+        const received = (await exchangeAsync(conn, request, sent, limits, deadline)) catch (e) { connCloseAsync(conn); return e; };
+        connCloseAsync(conn);
+        const next = (httpClientRedirect(address, received)?).next;
+        if (next == None || options.maxRedirects == 0) {
+            return FetchResponse { url: uriString(address.uri), status: received.head.status, head: received.head, body: received.body, redirects: redirects };
+        }
+        if (redirects >= options.maxRedirects) { return err("fetch: more than " + toStr(options.maxRedirects) + " redirects"); }
+        redirects = redirects + 1;
+        const target = next ?? address;
+        sent = redirectHeaders(sent, address, target);
+        address = target;
+    }
+    return err("fetch: unreachable state");
+}
+
+async function exchangeAsync(conn: Ref<AsyncConn>, address: HttpAddress, headers: List<HttpHeader>, limits: HttpLimits, deadline: int): HttpClientResponse | Error {
+    (await connWriteAsync(conn, httpRequestBytesWith(address, headers)?))?;
+    const receiver = httpClientReceiver("GET", limits)?;
+    while (!receiver.done) {
+        const data = (await connReadAsync(conn, 65536))?;
+        httpClientFeed(receiver, data, bytesLen(data) == 0)?;
+    }
+    dnsCheckpoint(deadline, (): bool => false)?;
+    const result = httpClientFinish(receiver)?;
+    (await connShutdownAsync(conn)) catch (e) {};
+    return result;
+}
+
+// ---------------------------------------------------------------------------
+// 流式取（大文件下载、进度、断点续传）：拿到最终响应头即返回，正文由调用方逐块读。
+// ---------------------------------------------------------------------------
+
+/// 流式取的响应：url 为跟随跳转后的地址，status、head 为最终响应的状态码与头；正文用 fetchReadAsync 逐块读。
+export struct FetchStream {
+    url: string,
+    status: int,
+    head: Ref<HttpHead>,
+    redirects: int,
+    conn: Ref<AsyncConn>?,
+    parser: Ref<HttpParser>,
+    pending: Bytes,
+    pendingAt: int,
+    leftover: Bytes,
+    ended: bool,
+}
+
+/// 流式取一个 URL：选项与请求头同 fetchAsyncWith（时限覆盖打开与全部读取，maxBodyBytes 限正文总长），跟随跳转，拿到最终响应头即返回。
+/// 请求带 `Accept-Encoding: identity`（调用方不能给 Accept-Encoding），正文按原样交出——只解 chunked 分帧，不解内容编码。
+/// 用完调 fetchCloseAsync（读到结束时连接已自动关闭）；取消外层任务时连接随之关闭。
+export async function fetchOpenAsync(url: string, options: FetchOptions, headers: List<HttpHeader>): Ref<FetchStream> | Error {
+    checkOptions(options)?;
+    for (h in headers) {
+        if (httpLower(h.name) == "accept-encoding") { return err("fetch: 流式取不解内容编码，Accept-Encoding 由 fetchOpenAsync 设为 identity"); }
+    }
+    const deadline = deadlineAfterMs(options.timeoutMs)?;
+    let limits = httpDefaultLimits();
+    limits.maxBodyBytes = options.maxBodyBytes;
+    let address = httpAddress(url)?;
+    let sent: List<HttpHeader> = listNew();
+    for (h in headers) { listPush(sent, h); }
+    listPush(sent, HttpHeader { name: "Accept-Encoding", value: bytesFromStr("identity") });
+    const seen: Map<string, bool> = mapNew();
+    let redirects = 0;
+    while (true) {
+        dnsCheckpoint(deadline, (): bool => false)?;
+        let key = address.uri; key.fragment = None; const identity = uriString(key);
+        if (mapHas(seen, identity)) { return err("fetch: redirect loop at " + identity); }
+        mapSet(seen, identity, true);
+        const route = (await connOpenRouteAsync(address.host, address.port, address.secure, deadline, options.roots))?;
+        const conn = route.conn;
+        let request = address;
+        if (route.proxied && !address.secure) { request.target = uriString(key); }
+        const s = (await openOn(conn, request, sent, limits)) catch (e) { connCloseAsync(conn); return e; };
+        s.url = uriString(address.uri);
+        s.redirects = redirects;
+        if (options.maxRedirects > 0) {
+            const next = (httpClientRedirect(address, HttpClientResponse { head: s.head, body: bytesNew(0), trailers: listNew() })?).next;
+            if (next != None) {
+                fetchCloseAsync(s);
+                if (redirects >= options.maxRedirects) { return err("fetch: more than " + toStr(options.maxRedirects) + " redirects"); }
+                redirects = redirects + 1;
+                const target = next ?? address;
+                sent = redirectHeaders(sent, address, target);
+                address = target;
+                continue;
+            }
+        }
+        return s;
+    }
+    return err("fetch: unreachable state");
+}
+
+// 发请求、读到最终响应头（跳过 1xx）；已到的正文留在 pending。
+async function openOn(conn: Ref<AsyncConn>, address: HttpAddress, headers: List<HttpHeader>, limits: HttpLimits): Ref<FetchStream> | Error {
+    (await connWriteAsync(conn, httpRequestBytesWith(address, headers)?))?;
+    let parser = httpResponseParser("GET", limits)?;
+    let informational = 0;
+    let data = bytesNew(0);
+    let eof = false;
+    while (true) {
+        if (bytesLen(data) == 0 && !eof) {
+            data = (await connReadAsync(conn, 65536))?;
+            eof = bytesLen(data) == 0;
+        }
+        const fed = httpFeed(parser, data, eof)?;
+        data = bytesSlice(data, fed.consumed, bytesLen(data) - fed.consumed);
+        const body = bytesNew(0);
+        let final = false;
+        for (ev in fed.events) {
+            if (ev.kind == "headers") {
+                const h = ev.head;
+                if (h == None) { return err("fetch: missing response headers"); }
+                if (h.status == 101 || h.tunnel) { return err("fetch: unsupported upgrade or tunnel"); }
+                if (h.status >= 200) {
+                    if (listLen(h.transferCodings) > 1 || (listLen(h.transferCodings) == 1 && listGet(h.transferCodings, 0) != "chunked")) {
+                        return err("fetch: unsupported transfer coding");
+                    }
+                    final = true;
+                }
+            } else if (ev.kind == "body") { bytesAppend(body, ev.data); }
+        }
+        if (final) {
+            const s = new FetchStream { url: "", status: parser.head.status, head: parser.head, redirects: 0, conn: conn, parser: parser, pending: body, pendingAt: 0,
+                leftover: data, ended: fed.done };
+            if (fed.done) { closeStreamConn(s); }
+            return s;
+        }
+        if (fed.done) {
+            informational = informational + 1;
+            if (informational > 16) { return err("fetch: informational response limit"); }
+            parser = httpResponseParser("GET", limits)?;
+            continue;
+        }
+        if (eof) { return err("fetch: connection closed before the response head"); }
+    }
+    return err("fetch: unreachable state");
+}
+
+function closeStreamConn(s: Ref<FetchStream>): void {
+    const c = s.conn;
+    if (c != None) { connCloseAsync(c); s.conn = None; }
+}
+
+/// 读正文的下一块（至多 max 字节，1..1048576）；得空 Bytes 表示正文结束（此时连接已关闭）。
+export async function fetchReadAsync(s: Ref<FetchStream>, max: int): Bytes | Error {
+    if (max < 1 || max > 1048576) { return err("fetch: invalid read limit"); }
+    while (true) {
+        const available = bytesLen(s.pending) - s.pendingAt;
+        if (available > 0) {
+            let count = available;
+            if (count > max) { count = max; }
+            const out = bytesSlice(s.pending, s.pendingAt, count);
+            s.pendingAt = s.pendingAt + count;
+            if (s.pendingAt == bytesLen(s.pending)) { s.pending = bytesNew(0); s.pendingAt = 0; }
+            return out;
+        }
+        if (s.ended) { return bytesNew(0); }
+        const conn = s.conn;
+        if (conn == None) { return err("fetch: stream closed"); }
+        let data = s.leftover;
+        s.leftover = bytesNew(0);
+        let eof = false;
+        if (bytesLen(data) == 0) {
+            data = (await connReadAsync(conn, 65536)) catch (e) { closeStreamConn(s); return e; };
+            eof = bytesLen(data) == 0;
+        }
+        const fed = httpFeed(s.parser, data, eof) catch (e) { closeStreamConn(s); return e; };
+        s.leftover = bytesSlice(data, fed.consumed, bytesLen(data) - fed.consumed);
+        for (ev in fed.events) {
+            if (ev.kind == "body") { bytesAppend(s.pending, ev.data); }
+        }
+        if (fed.done) {
+            s.ended = true;
+            closeStreamConn(s);
+        } else if (eof) {
+            closeStreamConn(s);
+            return err("fetch: connection closed before the body ended");
+        }
+    }
+    return err("fetch: unreachable state");
+}
+
+/// 关闭流（幂等）：没读完的正文丢弃。
+export function fetchCloseAsync(s: Ref<FetchStream>): void {
+    closeStreamConn(s);
+    s.ended = true;
+    s.pending = bytesNew(0);
+    s.pendingAt = 0;
+    s.leftover = bytesNew(0);
+}

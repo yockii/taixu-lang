@@ -1,0 +1,834 @@
+// 源码改写工具：把 `listGet(a, i) catch d`、`listGet(a, i) ?? d`（以及 listPop、byteAt）里的简单默认值去掉，
+// 改成不带默认值的调用（越界即 trap）。不能机械改写的位置只报告、不改。
+//
+// 运行：taixu run --toolchain scripts/migrate_idx_strict.tx [--write] [--self-test] <文件或目录>...
+// - 缺省只统计（dry-run）；--write 原地写回，除改写处外逐字节保持原样（含 CRLF／LF）。
+// - 目录则递归处理其中的 .tx（跳过 .git）。
+// - --self-test 跑内嵌的输入／期望对，全过退出 0，否则打印差异退出 1。
+// 退出码：0 正常；1 自测失败或有文件读写失败；2 参数不对。
+//
+// 识别规则（记号级，逐字节扫描，写法限制见仓库约定：不用三元、复合赋值、可选链）：
+// 1. 记号扫描器跳过 // 与 /* */ 注释；双引号串与字符字面量（反斜杠转义对整体跳过）；模板串按词法器的定界规则
+//    （反引号收口，\ 转义对整体跳过），其中 ${…} 内部是代码，递归扫描，并输出一对合成的 `{`、`}` 记号保持括号平衡。
+// 2. 标识符 listGet／listPop／byteAt，紧跟 `(`，前一记号不是 `.`、`function`；配对找到 `)`。
+// 3. `)` 之后：catch 或 ??（相邻两个 ?）→ 取处理式（到深度 0 的 , ) ] } ; 为止）；单个 ? → 传播，只报告；其余 → 裸用，只计数。
+// 4. 处理式是简单默认值才改写：删去从调用 `)` 之后到处理式末尾的全部文本；调用被纯分组括号包着且前一记号合适时，括号一并去掉。
+
+const KID: int = 1;
+const KNUM: int = 2;
+const KSTR: int = 3;
+const KCHR: int = 4;
+const KTPL: int = 5;
+const KPUN: int = 6;
+const KOTH: int = 7;
+
+const USAGE: string = "用法：taixu run --toolchain scripts/migrate_idx_strict.tx [--write] [--self-test] <文件或目录>...";
+
+// 一个文件的记号表（平行表）：类别、起止字节位、前面是否紧跟过注释、文本（只有标识符与标点有文本）。
+struct Lx {
+    b: Bytes,
+    n: int,
+    kind: List<int>,
+    st: List<int>,
+    en: List<int>,
+    cm: List<int>,
+    tx: List<string>,
+    pend: int,
+    ls: List<int>,
+}
+
+struct Stats {
+    fix: int,
+    bare: int,
+    skipped: int,
+    reasons: List<string>,
+    rcount: List<int>,
+    items: List<string>,
+}
+
+// ---- 字节与记号访问 ----
+
+function at(lx: Ref<Lx>, i: int): int {
+    if (i < 0 || i >= lx.n) {
+        return 0;
+    }
+    return bytesGet(lx.b, i) ?? 0;
+}
+
+function isIdStart(c: int): bool {
+    return (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95;
+}
+
+function isDig(c: int): bool {
+    return c >= 48 && c <= 57;
+}
+
+function isIdPart(c: int): bool {
+    return isIdStart(c) || isDig(c);
+}
+
+function sliceOf(lx: Ref<Lx>, s: int, e: int): string {
+    return bytesToStr(bytesSlice(lx.b, s, e - s)) catch "";
+}
+
+function push(lx: Ref<Lx>, k: int, s: int, e: int, t: string): void {
+    listPush(lx.kind, k);
+    listPush(lx.st, s);
+    listPush(lx.en, e);
+    listPush(lx.cm, lx.pend);
+    listPush(lx.tx, t);
+    lx.pend = 0;
+}
+
+function tk(lx: Ref<Lx>, i: int): string {
+    if (i < 0 || i >= listLen(lx.tx)) {
+        return "";
+    }
+    return listGet(lx.tx, i) catch "";
+}
+
+function kd(lx: Ref<Lx>, i: int): int {
+    if (i < 0 || i >= listLen(lx.kind)) {
+        return 0;
+    }
+    return listGet(lx.kind, i) catch 0;
+}
+
+function stOf(lx: Ref<Lx>, i: int): int {
+    if (i < 0 || i >= listLen(lx.st)) {
+        return -1;
+    }
+    return listGet(lx.st, i) catch -1;
+}
+
+function enOf(lx: Ref<Lx>, i: int): int {
+    if (i < 0 || i >= listLen(lx.en)) {
+        return -1;
+    }
+    return listGet(lx.en, i) catch -1;
+}
+
+function cmOf(lx: Ref<Lx>, i: int): int {
+    if (i < 0 || i >= listLen(lx.cm)) {
+        return 0;
+    }
+    return listGet(lx.cm, i) catch 0;
+}
+
+// ---- 记号扫描器 ----
+
+/// 扫描 [pos, limit) 里的代码，记号入表。inTpl 为真时（模板串 ${…} 内部）在深度 0 的 `}` 处返回其位置（不消费）。
+function lexCode(lx: Ref<Lx>, pos: int, limit: int, inTpl: bool): int {
+    let i: int = pos;
+    let depth: int = 0;
+    while (i < limit) {
+        const c = at(lx, i);
+        if (c == 32 || c == 9 || c == 10 || c == 13) {
+            i = i + 1;
+            continue;
+        }
+        if (c == 47 && i + 1 < limit && at(lx, i + 1) == 47) {
+            while (i < limit && at(lx, i) != 10) {
+                i = i + 1;
+            }
+            lx.pend = 1;
+            continue;
+        }
+        if (c == 47 && i + 1 < limit && at(lx, i + 1) == 42) {
+            i = i + 2;
+            while (i < limit && !(at(lx, i) == 42 && i + 1 < limit && at(lx, i + 1) == 47)) {
+                i = i + 1;
+            }
+            i = i + 2;
+            if (i > limit) {
+                i = limit;
+            }
+            lx.pend = 1;
+            continue;
+        }
+        if (isIdStart(c)) {
+            let j = i + 1;
+            while (j < limit && isIdPart(at(lx, j))) {
+                j = j + 1;
+            }
+            push(lx, KID, i, j, sliceOf(lx, i, j));
+            i = j;
+            continue;
+        }
+        if (isDig(c)) {
+            let j = i + 1;
+            const hex = c == 48 && (at(lx, j) == 120 || at(lx, j) == 88);
+            while (j < limit) {
+                const d = at(lx, j);
+                if (isIdPart(d)) {
+                    j = j + 1;
+                    continue;
+                }
+                if (d == 46 && isDig(at(lx, j + 1))) {
+                    j = j + 1;
+                    continue;
+                }
+                if ((d == 43 || d == 45) && !hex && (at(lx, j - 1) == 101 || at(lx, j - 1) == 69)) {
+                    j = j + 1;
+                    continue;
+                }
+                break;
+            }
+            push(lx, KNUM, i, j, "");
+            i = j;
+            continue;
+        }
+        if (c == 34 || c == 39) {
+            // 字符串与字符字面量：遇换行视为未闭合，不消费换行（同词法器）。
+            let j = i + 1;
+            while (j < limit && at(lx, j) != 10) {
+                const d = at(lx, j);
+                j = j + 1;
+                if (d == c) {
+                    break;
+                }
+                if (d == 92 && j < limit) {
+                    j = j + 1;
+                }
+            }
+            if (c == 34) {
+                push(lx, KSTR, i, j, "");
+            } else {
+                push(lx, KCHR, i, j, "");
+            }
+            i = j;
+            continue;
+        }
+        if (c == 96) {
+            // 模板串：先按词法器规则定界，再扫 ${…} 内部。
+            let q = i + 1;
+            while (q < limit && at(lx, q) != 10 && at(lx, q) != 96) {
+                if (at(lx, q) == 92 && q + 1 < limit) {
+                    q = q + 1;
+                }
+                q = q + 1;
+            }
+            let end = q;
+            if (q < limit && at(lx, q) == 96) {
+                end = q + 1;
+            }
+            push(lx, KTPL, i, end, "");
+            let k = i + 1;
+            while (k < q) {
+                const d = at(lx, k);
+                if (d == 92) {
+                    k = k + 2;
+                    continue;
+                }
+                if (d == 36 && k + 1 < q && at(lx, k + 1) == 123) {
+                    push(lx, KPUN, k, k + 2, "{");
+                    k = lexCode(lx, k + 2, q, true);
+                    if (k < q) {
+                        push(lx, KPUN, k, k + 1, "}");
+                        k = k + 1;
+                    }
+                    continue;
+                }
+                k = k + 1;
+            }
+            i = end;
+            continue;
+        }
+        // 标点
+        let c2 = 0;
+        if (i + 1 < limit) {
+            c2 = at(lx, i + 1);
+        }
+        if ((c == 61 && (c2 == 61 || c2 == 62)) || (c == 33 && c2 == 61) || (c == 60 && c2 == 61) || (c == 62 && c2 == 61)
+            || (c == 38 && c2 == 38) || (c == 124 && c2 == 124)) {
+            push(lx, KPUN, i, i + 2, sliceOf(lx, i, i + 2));
+            i = i + 2;
+            continue;
+        }
+        if (c >= 128) {
+            push(lx, KOTH, i, i + 1, "");
+            i = i + 1;
+            continue;
+        }
+        if (inTpl) {
+            if (c == 123) {
+                depth = depth + 1;
+            }
+            if (c == 125) {
+                if (depth == 0) {
+                    return i;
+                }
+                depth = depth - 1;
+            }
+        }
+        push(lx, KPUN, i, i + 1, sliceOf(lx, i, i + 1));
+        i = i + 1;
+    }
+    return i;
+}
+
+// ---- 判定 ----
+
+function isKeyword(t: string): bool {
+    return t == "export" || t == "function" || t == "struct" || t == "enum" || t == "let" || t == "const" || t == "if"
+    || t == "else" || t == "while" || t == "for" || t == "break" || t == "continue" || t == "return" || t == "switch"
+    || t == "case" || t == "test" || t == "import" || t == "true" || t == "false" || t == "new" || t == "catch"
+    || t == "as" || t == "defer" || t == "interface";
+}
+
+function isTarget(t: string): bool {
+    return t == "listGet" || t == "listPop" || t == "byteAt";
+}
+
+/// 处理式 [hs, he) 是否简单默认值：标识符（含 true/false）、数字／字符串／字符字面量、`.` 字段、一元负号，
+/// 以及实参同样简单的调用；其余一律不简单。
+function isSimple(lx: Ref<Lx>, hs: int, he: int): bool {
+    let prevOp: bool = false;
+    let afterDot: bool = false;
+    let justOpen: bool = false;
+    let depth: int = 0;
+    let j: int = hs;
+    while (j < he) {
+        const k = kd(lx, j);
+        const t = tk(lx, j);
+        if (k == KID) {
+            if (t == "None" || t == "err" || t == "panic") {
+                return false;
+            }
+            if (isKeyword(t) && t != "true" && t != "false") {
+                return false;
+            }
+            if (prevOp && !afterDot) {
+                return false;
+            }
+            prevOp = true;
+            afterDot = false;
+            justOpen = false;
+        } else if (k == KNUM || k == KSTR || k == KCHR || k == KTPL) {
+            if (prevOp || afterDot) {
+                return false;
+            }
+            prevOp = true;
+            justOpen = false;
+        } else if (k == KPUN) {
+            if (afterDot) {
+                return false;
+            }
+            if (t == ".") {
+                if (!prevOp) {
+                    return false;
+                }
+                prevOp = false;
+                afterDot = true;
+                justOpen = false;
+            } else if (t == "(") {
+                if (!prevOp) {
+                    return false;
+                }
+                depth = depth + 1;
+                prevOp = false;
+                justOpen = true;
+            } else if (t == ")") {
+                if (depth == 0) {
+                    return false;
+                }
+                if (!prevOp && !justOpen) {
+                    return false;
+                }
+                depth = depth - 1;
+                prevOp = true;
+                justOpen = false;
+            } else if (t == ",") {
+                if (depth == 0 || !prevOp) {
+                    return false;
+                }
+                prevOp = false;
+                justOpen = false;
+            } else if (t == "-") {
+                if (prevOp) {
+                    return false;
+                }
+                justOpen = false;
+            } else {
+                return false;
+            }
+        } else {
+            return false;
+        }
+        j = j + 1;
+    }
+    return depth == 0 && prevOp && !afterDot;
+}
+
+/// 分组括号前一记号是否允许去括号。
+function groupPrevOk(lx: Ref<Lx>, i: int): bool {
+    if (i < 0) {
+        return false;
+    }
+    const t = tk(lx, i);
+    if (kd(lx, i) == KID) {
+        return t == "return";
+    }
+    if (kd(lx, i) != KPUN) {
+        return false;
+    }
+    return t == "(" || t == "," || t == "=" || t == "==" || t == "!=" || t == "+" || t == "-" || t == "*" || t == "/"
+    || t == "%" || t == "<" || t == ">" || t == "<=" || t == ">=" || t == "&&" || t == "||" || t == "!" || t == "["
+    || t == ":" || t == "{" || t == ";";
+}
+
+// ---- 行列 ----
+
+function lineCol(lx: Ref<Lx>, pos: int): string {
+    if (listLen(lx.ls) == 0) {
+        listPush(lx.ls, 0);
+        let p = 0;
+        while (p < lx.n) {
+            if (at(lx, p) == 10) {
+                listPush(lx.ls, p + 1);
+            }
+            p = p + 1;
+        }
+    }
+    let lo = 0;
+    let hi = listLen(lx.ls) - 1;
+    while (lo < hi) {
+        const mid = (lo + hi + 1) / 2;
+        if ((listGet(lx.ls, mid) catch 0) <= pos) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    const start = listGet(lx.ls, lo) catch 0;
+    return toStr(lo + 1) + ":" + toStr(pos - start + 1);
+}
+
+/// 处理式原文：截前 60 字节（退到字符边界），换行换成空格。
+function handlerText(lx: Ref<Lx>, hs: int, he: int): string {
+    if (hs >= he) {
+        return "";
+    }
+    const s = stOf(lx, hs);
+    let e = enOf(lx, he - 1);
+    if (e < s) {
+        e = s;
+    }
+    if (e - s > 60) {
+        e = s + 60;
+        while (e > s && at(lx, e) >= 128 && at(lx, e) < 192) {
+            e = e - 1;
+        }
+    }
+    const raw = bytesSlice(lx.b, s, e - s);
+    let i = 0;
+    while (i < bytesLen(raw)) {
+        const c = bytesGet(raw, i) ?? 0;
+        if (c == 10 || c == 13 || c == 9) {
+            bytesSet(raw, i, 32);
+        }
+        i = i + 1;
+    }
+    return bytesToStr(raw) catch "";
+}
+
+// ---- 统计 ----
+
+function bump(st: Ref<Stats>, reason: string): void {
+    st.skipped = st.skipped + 1;
+    let i = 0;
+    while (i < listLen(st.reasons)) {
+        if ((listGet(st.reasons, i) catch "") == reason) {
+            listSet(st.rcount, i, (listGet(st.rcount, i) catch 0) + 1);
+            return;
+        }
+        i = i + 1;
+    }
+    listPush(st.reasons, reason);
+    listPush(st.rcount, 1);
+}
+
+function newStats(): Ref<Stats> {
+    return new Stats { fix: 0, bare: 0, skipped: 0, reasons: listNew(), rcount: listNew(), items: listNew() };
+}
+
+// ---- 主改写 ----
+
+/// 改写一个文件的内容：返回新内容（没有改动则返回原对象）；统计与报告项记入 st。
+function transform(path: string, src: Bytes, st: Ref<Stats>): Bytes {
+    const lx: Ref<Lx> = new Lx {
+        b: src,
+        n: bytesLen(src),
+        kind: listNew(),
+        st: listNew(),
+        en: listNew(),
+        cm: listNew(),
+        tx: listNew(),
+        pend: 0,
+        ls: listNew(),
+    };
+    lexCode(lx, 0, lx.n, false);
+    const nt = listLen(lx.kind);
+    const mark = bytesNew(lx.n);
+    let fixed = 0;
+    let i = 0;
+    while (i < nt) {
+        const name = tk(lx, i);
+        if (kd(lx, i) != KID || !isTarget(name) || tk(lx, i + 1) != "(") {
+            i = i + 1;
+            continue;
+        }
+        if (i > 0 && (tk(lx, i - 1) == "." || tk(lx, i - 1) == "function")) {
+            i = i + 1;
+            continue;
+        }
+        // 配对 `)`
+        let d = 0;
+        let close = -1;
+        let j = i + 1;
+        while (j < nt) {
+            const u = tk(lx, j);
+            if (u == "(" || u == "[" || u == "{") {
+                d = d + 1;
+            } else if (u == ")" || u == "]" || u == "}") {
+                d = d - 1;
+                if (d == 0) {
+                    close = j;
+                    break;
+                }
+            }
+            j = j + 1;
+        }
+        if (close < 0) {
+            i = i + 1;
+            continue;
+        }
+        const nx = close + 1;
+        const nxt = tk(lx, nx);
+        let hs = -1;
+        let isCatch = false;
+        if (nxt == "catch") {
+            hs = nx + 1;
+            isCatch = true;
+        } else if (nxt == "?") {
+            if (tk(lx, nx + 1) == "?" && enOf(lx, nx) == stOf(lx, nx + 1)) {
+                hs = nx + 2;
+            } else {
+                bump(st, "后缀 ?（传播）");
+                listPush(st.items, path + ":" + lineCol(lx, stOf(lx, i)) + " " + name + " 后缀 ?（传播） ");
+                i = i + 1;
+                continue;
+            }
+        } else {
+            st.bare = st.bare + 1;
+            i = i + 1;
+            continue;
+        }
+        // 处理式末尾：深度 0 的 , ) ] } ;
+        let e = hs;
+        let dd = 0;
+        while (e < nt) {
+            const u = tk(lx, e);
+            if (u == "(" || u == "[" || u == "{") {
+                dd = dd + 1;
+            } else if (u == ")" || u == "]" || u == "}") {
+                if (dd == 0) {
+                    break;
+                }
+                dd = dd - 1;
+            } else if (dd == 0 && (u == "," || u == ";")) {
+                break;
+            }
+            e = e + 1;
+        }
+        let reason = "";
+        if (hs >= e) {
+            reason = "处理式为空";
+        } else if (isCatch && tk(lx, hs) == "(" && kd(lx, hs + 1) == KID && tk(lx, hs + 2) == ")" && tk(lx, hs + 3) == "{") {
+            reason = "绑定形式 catch (e) {…}";
+        } else {
+            let hasNone = false;
+            let hasFlow = false;
+            let hasErr = false;
+            let hasBlock = false;
+            let hasNested = false;
+            let m = hs;
+            while (m < e) {
+                const t = tk(lx, m);
+                if (kd(lx, m) == KID) {
+                    if (t == "None") {
+                        hasNone = true;
+                    } else if (t == "return" || t == "break" || t == "continue") {
+                        hasFlow = true;
+                    } else if (t == "err" || t == "panic") {
+                        hasErr = true;
+                    } else if (t == "catch") {
+                        hasNested = true;
+                    }
+                } else if (t == "{") {
+                    hasBlock = true;
+                } else if (t == "?") {
+                    hasNested = true;
+                }
+                m = m + 1;
+            }
+            if (hasNone) {
+                reason = "含 None";
+            } else if (hasFlow) {
+                reason = "含 return/break/continue";
+            } else if (hasErr) {
+                reason = "含 err/panic";
+            } else if (hasBlock) {
+                reason = "含块 {（struct 字面量等）";
+            } else if (hasNested) {
+                reason = "含嵌套 catch/??/?";
+            } else if (!isSimple(lx, hs, e)) {
+                reason = "含非简单记号或运算";
+            } else {
+                let c = nx;
+                while (c < e) {
+                    if (cmOf(lx, c) == 1) {
+                        reason = "处理式区间含注释";
+                    }
+                    c = c + 1;
+                }
+            }
+        }
+        if (len(reason) > 0) {
+            bump(st, reason);
+            listPush(st.items, path + ":" + lineCol(lx, stOf(lx, i)) + " " + name + " " + reason + " " + handlerText(lx, hs, e));
+            i = i + 1;
+            continue;
+        }
+        // 改写：删 [`)` 末, 处理式末记号末)；分组括号一并去掉。
+        let p = enOf(lx, close);
+        const pe = enOf(lx, e - 1);
+        while (p < pe) {
+            bytesSet(mark, p, 1);
+            p = p + 1;
+        }
+        if (i > 0 && tk(lx, i - 1) == "(" && cmOf(lx, i) == 0 && tk(lx, e) == ")" && cmOf(lx, e) == 0 && groupPrevOk(lx, i - 2)) {
+            bytesSet(mark, stOf(lx, i - 1), 1);
+            bytesSet(mark, stOf(lx, e), 1);
+        }
+        fixed = fixed + 1;
+        st.fix = st.fix + 1;
+        i = i + 1;
+    }
+    if (fixed == 0) {
+        return src;
+    }
+    const out = bytesNew(0);
+    let a = 0;
+    while (a < lx.n) {
+        if ((bytesGet(mark, a) ?? 0) == 1) {
+            a = a + 1;
+            continue;
+        }
+        let z = a;
+        while (z < lx.n && (bytesGet(mark, z) ?? 0) == 0) {
+            z = z + 1;
+        }
+        bytesAppend(out, bytesSlice(src, a, z - a));
+        a = z;
+    }
+    return out;
+}
+
+// ---- 文件与目录 ----
+
+function endsWithTx(s: string): bool {
+    return len(s) > 3 && strSlice(s, len(s) - 3, len(s)) == ".tx";
+}
+
+function collect(path: string, out: List<string>): bool {
+    const k = entryKind(path);
+    if (k == 1) {
+        listPush(out, path);
+        return true;
+    }
+    if (k == 2) {
+        const names = listDir(path) catch (e) {
+            eprint("读不了目录 " + path + "：" + e.message);
+            return false;
+        };
+        let ok = true;
+        for (nm in names) {
+            if (nm == ".git") {
+                continue;
+            }
+            const sub = path + "/" + nm;
+            const sk = entryKind(sub);
+            if (sk == 2) {
+                if (!collect(sub, out)) {
+                    ok = false;
+                }
+            } else if (sk == 1 && endsWithTx(nm)) {
+                listPush(out, sub);
+            }
+        }
+        return ok;
+    }
+    eprint("不存在：" + path);
+    return false;
+}
+
+function processFile(path: string, write: bool, st: Ref<Stats>): bool {
+    const src = readFileBytes(path) catch (e) {
+        eprint("读不了 " + path + "：" + e.message);
+        return false;
+    };
+    const fix0 = st.fix;
+    const skip0 = st.skipped;
+    const out = transform(path, src, st);
+    const df = st.fix - fix0;
+    const ds = st.skipped - skip0;
+    if (df > 0 || ds > 0) {
+        print(path + "：可改写 " + toStr(df) + "，未改 " + toStr(ds));
+    }
+    if (write && df > 0) {
+        writeFileBytes(path, out) catch (e) {
+            eprint("写不了 " + path + "：" + e.message);
+            return false;
+        };
+    }
+    return true;
+}
+
+// ---- 自测 ----
+
+struct Case {
+    name: string,
+    input: string,
+    want: string,
+}
+
+function mk(cs: List<Ref<Case>>, name: string, input: string, want: string): void {
+    listPush(cs, new Case { name: name, input: input, want: want });
+}
+
+function runSelfTest(): int {
+    const cs: List<Ref<Case>> = listNew();
+    mk(cs, "catch", "x = listGet(xs, 0) catch 0;", "x = listGet(xs, 0);");
+    mk(cs, "??", "x = byteAt(s, i) ?? 0;", "x = byteAt(s, i);");
+    mk(cs, "listPop", "x = listPop(xs) catch 0;", "x = listPop(xs);");
+    mk(cs, "嵌套", "x = listGet(xs, listGet(ys, i) catch 0) catch 0;", "x = listGet(xs, listGet(ys, i));");
+    mk(cs, "分组括号去（等号后）", "const a = (listGet(args, 1) catch s.dummyE).s0;", "const a = listGet(args, 1).s0;");
+    mk(cs, "分组括号去（二元运算后）", "n = 1 + (byteAt(s, 0) catch 0) * 2;", "n = 1 + byteAt(s, 0) * 2;");
+    mk(cs, "分组括号去（return）", "return (listGet(a, 0) catch d).x;", "return listGet(a, 0).x;");
+    mk(cs, "括号留（调用实参）", "f(listGet(a, 0) catch 0);", "f(listGet(a, 0));");
+    mk(cs, "括号留（if）", "if (listGet(a, 0) catch 0) { y = 1; }", "if (listGet(a, 0)) { y = 1; }");
+    mk(cs, "括号留（while）", "while (byteAt(s, i) ?? 0) { i = i + 1; }", "while (byteAt(s, i)) { i = i + 1; }");
+    mk(cs, "括号留（前面是括号结尾）", "g()(listGet(a, 0) catch 0);", "g()(listGet(a, 0));");
+    mk(cs, "字符串里的假匹配", "const s = \"listGet(a, 0) catch 0\"; const t = \"a\\\"listGet(b, 1) ?? 0\";", "const s = \"listGet(a, 0) catch 0\"; const t = \"a\\\"listGet(b, 1) ?? 0\";");
+    mk(cs, "注释里的假匹配", "// listGet(a, 0) catch 0\n/* listGet(a, 0) catch 0 */ x = 1;\ny = listGet(a, 0) catch 0; // listGet(a, 1) catch 1", "// listGet(a, 0) catch 0\n/* listGet(a, 0) catch 0 */ x = 1;\ny = listGet(a, 0); // listGet(a, 1) catch 1");
+    mk(cs, "字符字面量", "c = '\"'; d = listGet(a, 0) catch 0; e = '\\'';", "c = '\"'; d = listGet(a, 0); e = '\\'';");
+    mk(cs, "模板串插值内真匹配", "const s = `v=${listGet(a, 0) catch 0}! listGet(b, 0) catch 1`;", "const s = `v=${listGet(a, 0)}! listGet(b, 0) catch 1`;");
+    mk(cs, "模板串插值内嵌分组", "const s = `${(listGet(a, 0) catch d).x}`;", "const s = `${listGet(a, 0).x}`;");
+    mk(cs, "处理式含 None", "x = listGet(a, 0) catch None;", "x = listGet(a, 0) catch None;");
+    mk(cs, "处理式含 return", "x = listGet(a, 0) catch return 1;", "x = listGet(a, 0) catch return 1;");
+    mk(cs, "处理式含 err", "x = listGet(a, 0) catch err(\"e\");", "x = listGet(a, 0) catch err(\"e\");");
+    mk(cs, "处理式含块", "x = listGet(a, 0) catch { return 1; };", "x = listGet(a, 0) catch { return 1; };");
+    mk(cs, "绑定形式", "x = listGet(a, 0) catch (e) { return 1; };", "x = listGet(a, 0) catch (e) { return 1; };");
+    mk(cs, "处理式含嵌套 catch", "x = listGet(a, 0) catch listGet(b, 0) catch 0;", "x = listGet(a, 0) catch listGet(b, 0);");
+    mk(cs, "处理式含二元运算", "x = listGet(a, 0) catch 0 + 1;", "x = listGet(a, 0) catch 0 + 1;");
+    mk(cs, "后缀 ?", "x = listGet(a, 0)?;", "x = listGet(a, 0)?;");
+    mk(cs, "x.listGet 不匹配", "x = s.listGet(a, 0) catch 0;", "x = s.listGet(a, 0) catch 0;");
+    mk(cs, "function listGet 不匹配", "function listGet(a: int): int { return 0; }", "function listGet(a: int): int { return 0; }");
+    mk(cs, "裸用不动", "x = listGet(a, 0); y = byteAt(s, 1) + 1;", "x = listGet(a, 0); y = byteAt(s, 1) + 1;");
+    mk(cs, "调用默认值", "x = listGet(a, 0) catch mkTy(0); y = listGet(b, 0) catch listNew(); z = byteAt(s, 0) catch -1;",
+        "x = listGet(a, 0); y = listGet(b, 0); z = byteAt(s, 0);");
+    mk(cs, "字段与字符串默认值", "x = listGet(a, 0) catch s.dummy; y = listGet(a, 1) catch \"\"; z = listGet(a, 2) catch true;",
+        "x = listGet(a, 0); y = listGet(a, 1); z = listGet(a, 2);");
+    mk(cs, "结构字面量内逗号收口", "p = Foo { a: listGet(x, 0) catch 0, b: listGet(y, 0) catch 1 };", "p = Foo { a: listGet(x, 0), b: listGet(y, 0) };");
+    mk(cs, "跨行处理式", "x = listGet(a, 0)\n    catch 0;\ny = 1;", "x = listGet(a, 0);\ny = 1;");
+    mk(cs, "CRLF 保持", "a = listGet(xs, 0) catch 0;\r\nb = 1;\r\nc = (byteAt(s, 0) ?? 0) + 1;\r\n", "a = listGet(xs, 0);\r\nb = 1;\r\nc = byteAt(s, 0) + 1;\r\n");
+    mk(cs, "中文与多字节保持", "// 注释：太虚\nx = listGet(a, 0) catch 0; // 尾注\n", "// 注释：太虚\nx = listGet(a, 0); // 尾注\n");
+    let bad = 0;
+    for (c in cs) {
+        const st = newStats();
+        const out = transform("<test>", bytesFromStr(c.input), st);
+        const got = bytesToStr(out) catch "<非法 UTF-8>";
+        if (got != c.want) {
+            bad = bad + 1;
+            print("自测失败：" + c.name);
+            print("  输入：" + c.input);
+            print("  期望：" + c.want);
+            print("  实得：" + got);
+        }
+    }
+    if (bad > 0) {
+        print("自测：" + toStr(bad) + " / " + toStr(listLen(cs)) + " 失败");
+        return 1;
+    }
+    print("自测：" + toStr(listLen(cs)) + " 项全部通过");
+    return 0;
+}
+
+// ---- 入口 ----
+
+function main(argv: []string): int {
+    let write = false;
+    let selfTest = false;
+    const paths: List<string> = listNew();
+    let i = 0;
+    while (i < len(argv)) {
+        const a = argv[i];
+        if (a == "--write") {
+            write = true;
+        } else if (a == "--self-test") {
+            selfTest = true;
+        } else if (len(a) >= 2 && strSlice(a, 0, 2) == "--") {
+            eprint("未知选项：" + a);
+            eprint(USAGE);
+            return 2;
+        } else {
+            listPush(paths, a);
+        }
+        i = i + 1;
+    }
+    if (selfTest) {
+        return runSelfTest();
+    }
+    if (listLen(paths) == 0) {
+        eprint(USAGE);
+        return 2;
+    }
+    const files: List<string> = listNew();
+    let failed = false;
+    for (p in paths) {
+        if (!collect(p, files)) {
+            failed = true;
+        }
+    }
+    const st = newStats();
+    for (f in files) {
+        if (!processFile(f, write, st)) {
+            failed = true;
+        }
+    }
+    if (listLen(st.items) > 0) {
+        print("—— 未改项（文件:行:列 函数 原因 处理式）——");
+        for (it in st.items) {
+            print(it);
+        }
+    }
+    print("—— 总计 ——");
+    print("文件 " + toStr(listLen(files)) + " 个");
+    if (write) {
+        print("已改写 " + toStr(st.fix));
+    } else {
+        print("可改写 " + toStr(st.fix) + "（dry-run，未写入）");
+    }
+    print("未改 " + toStr(st.skipped));
+    let r = 0;
+    while (r < listLen(st.reasons)) {
+        print("  " + (listGet(st.reasons, r) catch "") + "：" + toStr(listGet(st.rcount, r) catch 0));
+        r = r + 1;
+    }
+    print("裸用 " + toStr(st.bare));
+    if (failed) {
+        return 1;
+    }
+    return 0;
+}

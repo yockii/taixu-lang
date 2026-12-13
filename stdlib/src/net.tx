@@ -1,209 +1,345 @@
-// ============================================================================
-// std/net —— TCP 与最小 HTTP。宿主 extern
-// 直通薄封装（负值→Error）＋纯函数 HTTP 向量（确定性断言面）。
+// std/net：异步 TCP 与 UDP（核心仓异步套接字）。连接、监听器、UDP 套接字里放运行时的系统句柄对象 SysHandle：最后一个
+// 引用消失即关闭，任务被取消时随之关闭；不可发送，跨线程交接用 detachConn／adoptConn。读写挂起时经 std/io_ready 等句柄就绪，
+// 调度泵在等待期间照常运行别的任务；同步入口（main、test 块）里直接 await。
 //
-// 确定性红线：教程/e2e 断言面只用 loopback（127.0.0.1）＋固定响应；外网
-// 依赖禁用。https/UDP/IPv6/超时参数化不在面（边界）。
-//
-// D3 v0.23 平台层：TCP 系统调用经 import "./net_sys" 按目标解析为
-// net_sys_windows.tx（ws2_32）／net_sys_linux.tx（from syscall，无 libc）／net_sys_macos.tx（libSystem）。
-//
-// 2026-10-16 起（公共接口统一为 T | Error）：tcpRecv 返回 string | Error——""＝对端关闭，
-// Error＝失败（坏句柄、max ≤ 0、系统调用失败）。
-// ============================================================================
+// 截止时间：参数 deadline 为单调钟绝对纳秒（std/deadline 的 deadlineAfterMs 等），0 表示不设；到期得 NetError.TimedOut。
+// 也可以照常用 std/task 的 timeout<T> 包整个操作。
+// 方法写法（D3 §6.10-1）：作用在监听器、UDP 套接字上的函数按“类型名＋动词”命名（tcpListenerClose、udpSocketAddr 等），可写成
+// l.close()、u.addr()；作用在连接上的直接用动词（read、writeAll、close），c.read(…)、c.close() 同样可用。D3 不设重载。
+// 失败：async 函数的失败侧是 Error（D3 §6.17-10），值是 NetError 的变体，用 errAs<NetError>(e) 区分；同步函数直接返回 NetError。
+// 收发按 Bytes；文本由调用方经 bytesToStr／bytesFromStr 转换。read 得空 Bytes 表示对端已关闭写端。
+// 地址：parseAddr 收 "a.b.c.d:端口"、"[IPv6]:端口"、":端口"（任意 IPv4 地址）与 "localhost:端口"；connectTcp 另收主机名（经 std/dns 解析，
+// 解析本身目前仍是阻塞调用）。
+import { sysByteOpen, sysByteConnect, sysByteRead, sysByteWrite, sysByteError, sysNetHandleKind, sysByteBind, sysByteListen, sysByteAccept, sysByteAddr, sysByteShutdown, sysByteSendTo, sysByteRecvFrom, sysNetErrorKind } from "./net_socket_sys";
+import { sysHandleOf, sysHandleRaw, sysHandleClose, sysHandleDetach, sysHandleAdopt } from "./sys_handle";
+import { ioReady, IO_READ, IO_WRITE, IO_READY, IO_DEADLINE, IO_UNSUPPORTED } from "./io_ready";
+import { parseIp } from "./ip";
+import { dnsResolve } from "./dns";
 
-import { parseInt } from "std/strconv";
-import { indexOf } from "./string";
-
-import { sysTcpConnect, sysTcpListen, sysTcpAccept, sysTcpSend, sysTcpRecv, sysTcpClose } from "./net_sys";
-
-export struct HttpResp {
-    status: int,
-    headers: string,
-    body: string,
+export enum NetError extends Error {
+    Refused = "net: connection refused",
+    Reset = "net: connection reset",
+    TimedOut = "net: timed out",
+    Closed = "net: closed",
+    AddrInUse = "net: address in use",
+    Unreachable = "net: unreachable",
+    BadAddress = "net: bad address",
+    Invalid = "net: invalid argument",
+    Unsupported = "net: not supported on this platform",
+    Os(code: int) = `net: os error ${code}`,
 }
 
-export struct Url {
-    host: string,
-    port: int,
-    path: string,
+/// 套接字地址：ip 为 4 或 16 字节。
+export struct SockAddr { ip: Bytes, port: int, v6: bool }
+export struct TcpListener { s: SysHandle, v6: bool }
+export struct TcpConn { s: SysHandle }
+export struct UdpSocket { s: SysHandle, v6: bool }
+export struct UdpPacket { data: Bytes, from: SockAddr }
+
+const MAX_IO: int = 1048576;
+
+// 系统错误码（负值）换成 NetError。
+function netError(code: int): NetError {
+    const k = sysNetErrorKind(code);
+    if (k == 1) { return NetError.Refused; }
+    if (k == 2) { return NetError.Reset; }
+    if (k == 3) { return NetError.TimedOut; }
+    if (k == 4) { return NetError.AddrInUse; }
+    if (k == 5) { return NetError.Unreachable; }
+    if (k == 6) { return NetError.BadAddress; }
+    if (k == 7) { return NetError.Closed; }
+    return NetError.Os(-code);
 }
 
-const NET_ERR: string = "net: operation failed";
-const NET_PARSE: string = "net: bad url or response";
-
-// —— TCP 薄封装（负值→Error；句柄语义）——
-
-export function tcpConnect(host: string, port: int): int | Error {
-    const h = sysTcpConnect(host, port);
-    if (h < 0) {
-        return err(NET_ERR);
-    }
-    return h;
+// 等句柄 raw 可读或可写，至多到 deadline。
+async function waitReady(raw: int, interest: int, deadline: int): void | Error {
+    const code = await ioReady(raw, interest, deadline) catch (e) { return e; };
+    if (code == IO_READY) { return; }
+    if (code == IO_DEADLINE) { return NetError.TimedOut; }
+    if (code == IO_UNSUPPORTED) { return NetError.Unsupported; }
+    return NetError.Closed;
 }
 
-export function tcpListen(port: int): int | Error {
-    const l = sysTcpListen(port);
-    if (l < 0) {
-        return err(NET_ERR);
-    }
-    return l;
-}
-
-export function tcpAccept(l: int): int | Error {
-    const c = sysTcpAccept(l);
-    if (c < 0) {
-        return err(NET_ERR);
-    }
-    return c;
-}
-
-export function tcpSend(fd: int, data: string): int | Error {
-    const n = sysTcpSend(fd, data);
-    if (n < 0) {
-        return err(NET_ERR);
-    }
-    return n;
-}
-
-// 接收至多 max 字节；""＝对端关闭，失败为 Error。
-export function tcpRecv(fd: int, max: int): string | Error {
-    return sysTcpRecv(fd, max);
-}
-
-export function tcpClose(fd: int): void {
-    sysTcpClose(fd);
-}
-
-// —— URL 解析（http://host[:port]/path；仅 http）——
-
-// 2026-10-26：解析一律按字节偏移（std/string 的 indexOf 与 byteRange；分隔符都是 ASCII，切点恒在
-// 字符边界上）。此前拿 len 的字节数配按码点计的 strSub／strIndexOf，URL 或响应含中文即越界 trap。
-export function parseUrl(url: string): Url | Error {
-    const scheme: string = "http://";
-    if (len(url) <= len(scheme)) {
-        return err(NET_PARSE);
-    }
-    if (indexOf(url, scheme) != 0) {
-        return err(NET_PARSE);
-    }
-    const rest: string = byteRange(url, len(scheme), len(url));
-    const slash: int = indexOf(rest, "/");
-    let hostPart: string = rest;
-    let path: string = "/";
-    if (slash >= 0) {
-        hostPart = byteRange(rest, 0, slash);
-        path = byteRange(rest, slash, len(rest));
-    }
-    const colon: int = indexOf(hostPart, ":");
-    if (colon < 0) {
-        return Url { host: hostPart, port: 80, path: path };
-    }
-    const host: string = byteRange(hostPart, 0, colon);
-    const portStr: string = byteRange(hostPart, colon + 1, len(hostPart));
-    const portR: int | Error = parseInt(portStr);
-    // bare `catch {}` 块形不在实现面（探针同教训）——缺省值形＋范围判定。
-    const p: int = portR catch 0;
-    if (p <= 0 || p > 65535) {
-        return err(NET_PARSE);
-    }
-    return Url { host: host, port: p, path: path };
-}
-
-// s 的字节区间 [from, to)（两端须在字符边界上；本文件只在 ASCII 分隔符处切）。
-function byteRange(s: string, from: int, to: int): string {
-    return bytesToStr(bytesSlice(bytesFromStr(s), from, to - from)) catch "";
-}
-
-// —— 纯函数段（确定性向量锚——tests/net-fx.tx）——
-
-/// HTTP/1.0 请求行构造（Connection: close——单往返语义；Content-Length
-/// 仅带 body 时出现）。
-export function buildHttpRequest(method: string, path: string, host: string, body: string): string {
-    if (len(body) > 0) {
-        return method + " " + path + " HTTP/1.0\r\nHost: " + host + "\r\nConnection: close\r\nContent-Length: " + toStr(len(body)) + "\r\n\r\n" + body;
-    }
-    return method + " " + path + " HTTP/1.0\r\nHost: " + host + "\r\nConnection: close\r\n\r\n";
-}
-
-/// 响应解析：头与体按 \r\n\r\n 分割（缺席 body ＝""）。
-export function parseHttpResponse(raw: string): HttpResp | Error {
-    const sep: int = indexOf(raw, "\r\n\r\n");
-    let head: string = raw;
-    let body: string = "";
-    if (sep >= 0) {
-        head = byteRange(raw, 0, sep);
-        body = byteRange(raw, sep + 4, len(raw));
-    }
-    const sp1: int = indexOf(head, " ");
-    if (sp1 < 0) {
-        return err(NET_PARSE);
-    }
-    const rest: string = byteRange(head, sp1 + 1, len(head));
-    const sp2: int = indexOf(rest, " ");
-    if (sp2 < 0) {
-        return err(NET_PARSE);
-    }
-    const statusStr: string = byteRange(rest, 0, sp2);
-    const statusR: int | Error = parseInt(statusStr);
-    const st: int = statusR catch 0;
-    if (st <= 0) {
-        return err(NET_PARSE);
-    }
-    return HttpResp { status: st, headers: head, body: body };
-}
-
-// —— HTTP 客户端（HTTP/1.0 单往返；Connection: close 收至对端关闭）——
-
-// 解析失败占位（exchange 统一入口——空 host 经 connect 负值→NET_ERR）。
-function emptyUrl(): Url {
-    return Url { host: "", port: 0, path: "/" };
-}
-
-function exchange(url: string, req: string): HttpResp | Error {
-    const u: Url | Error = parseUrl(url);
-    const uu: Url = u catch emptyUrl();
-    const fd: int = sysTcpConnect(uu.host, uu.port);
-    if (fd < 0 || len(uu.host) == 0) {
-        return err(NET_ERR);
-    }
-    // sysTcpSend 返回 int（负值＝错误）——负值判别非 catch 通道。
-    const ok: int = sysTcpSend(fd, req);
-    if (ok < 0 || ok != len(req)) {
-        tcpClose(fd);
-        return err(NET_ERR);
-    }
-    const raw: string = recvAll(fd) catch (e) {
-        tcpClose(fd);
-        return err(NET_ERR);
-    };
-    tcpClose(fd);
-    return parseHttpResponse(raw);
-}
-
-// 收到对端关闭为止；任一次接收失败即为 Error。
-function recvAll(fd: int): string | Error {
-    let raw: string = "";
-    while (true) {
-        const chunk: string = tcpRecv(fd, 65536)?;
-        if (len(chunk) == 0) {
-            return raw;
-        }
-        raw = raw + chunk;
-    }
+function rawOf(s: SysHandle): int | NetError {
+    const raw = sysHandleRaw(s);
+    if (raw < 0) { return NetError.Closed; }
     return raw;
 }
 
-/// HTTP/1.0 GET。
-export function httpGet(url: string): HttpResp | Error {
-    const u: Url | Error = parseUrl(url);
-    const uu: Url = u catch emptyUrl();
-    return exchange(url, buildHttpRequest("GET", uu.path, uu.host, ""));
+// 新的非阻塞套接字，交给 SysHandle 持有。
+function openSocket(v6: bool, datagram: bool): SysHandle | NetError {
+    let version = 4;
+    if (v6) { version = 6; }
+    const raw = sysByteOpen(version, datagram);
+    if (raw < 0) { return netError(raw); }
+    return sysHandleOf(raw, sysNetHandleKind());
 }
 
-/// HTTP/1.0 POST（Content-Length 面）。
-export function httpPost(url: string, body: string): HttpResp | Error {
-    const u: Url | Error = parseUrl(url);
-    const uu: Url = u catch emptyUrl();
-    return exchange(url, buildHttpRequest("POST", uu.path, uu.host, body));
+function anyAddr(): SockAddr { return SockAddr { ip: bytesNew(4), port: 0, v6: false }; }
+
+// sockaddr（Linux、Windows 的族在 @0 两字节，macOS 的在 @1）按长度或族取地址：IPv4 16 字节、IPv6 28 字节。
+function decodeAddr(raw: Bytes, v6: bool): SockAddr {
+    if (bytesLen(raw) < 16) { return anyAddr(); }
+    const port = ((bytesGet(raw, 2) ?? 0) * 256) + (bytesGet(raw, 3) ?? 0);
+    if (v6) {
+        if (bytesLen(raw) < 24) { return anyAddr(); }
+        return SockAddr { ip: bytesSlice(raw, 8, 16), port: port, v6: true };
+    }
+    return SockAddr { ip: bytesSlice(raw, 4, 4), port: port, v6: false };
+}
+
+function portOf(text: string): int | NetError {
+    if (len(text) == 0 || len(text) > 5) { return NetError.BadAddress; }
+    let n = 0;
+    for (c in text) {
+        if (c < '0' || c > '9') { return NetError.BadAddress; }
+        n = n * 10 + (c - '0');
+    }
+    if (n > 65535) { return NetError.BadAddress; }
+    return n;
+}
+
+struct HostPort { host: string, port: int, bracket: bool }
+
+// "主机:端口"、"[IPv6]:端口" 拆成主机与端口。
+function splitHostPort(s: string): HostPort | NetError {
+    if (strFind(s, "[") == 0) {
+        const close = strFind(s, "]:");
+        if (close < 0) { return NetError.BadAddress; }
+        return HostPort { host: strSlice(s, 1, close), port: portOf(strSlice(s, close + 2, len(s)))?, bracket: true };
+    }
+    const at = strFind(s, ":");
+    if (at < 0 || strFind(strSlice(s, at + 1, len(s)), ":") >= 0) { return NetError.BadAddress; }
+    return HostPort { host: strSlice(s, 0, at), port: portOf(strSlice(s, at + 1, len(s)))?, bracket: false };
+}
+
+/// 解析 "a.b.c.d:端口"、"[IPv6]:端口"、":端口"（0.0.0.0）、"localhost:端口"（127.0.0.1）。
+export function parseAddr(s: string): SockAddr | NetError {
+    const hp = splitHostPort(s)?;
+    if (len(hp.host) == 0 && !hp.bracket) { return SockAddr { ip: bytesNew(4), port: hp.port, v6: false }; }
+    if (hp.host == "localhost" && !hp.bracket) {
+        const lo = bytesNew(4);
+        bytesSet(lo, 0, 127);
+        bytesSet(lo, 3, 1);
+        return SockAddr { ip: lo, port: hp.port, v6: false };
+    }
+    const ip = parseIp(hp.host) catch (e) { return NetError.BadAddress; };
+    if (hp.bracket && bytesLen(ip) != 16) { return NetError.BadAddress; }
+    if (!hp.bracket && bytesLen(ip) != 4) { return NetError.BadAddress; }
+    return SockAddr { ip: ip, port: hp.port, v6: bytesLen(ip) == 16 };
+}
+
+/// 在 addr 上监听 TCP（端口可为 0，由系统分配，用 tcpListenerAddr 取回）；backlog 取 1..4096。
+export async function listenTcp(addr: string, backlog: int): TcpListener | Error {
+    const a = parseAddr(addr)?;
+    if (backlog < 1 || backlog > 4096) { return NetError.Invalid; }
+    const s = openSocket(a.v6, false)?;
+    const raw = rawOf(s)?;
+    const b = sysByteBind(raw, a.ip, a.port, true);
+    if (b < 0) { return netError(b); }
+    const l = sysByteListen(raw, backlog);
+    if (l < 0) { return netError(l); }
+    return TcpListener { s: s, v6: a.v6 };
+}
+
+/// 接受一个连接，至多等到 deadline（0 不设）。
+export async function accept(l: TcpListener, deadline: int): TcpConn | Error {
+    while (true) {
+        const raw = rawOf(l.s)?;
+        const c = sysByteAccept(raw);
+        if (c >= 0) { return TcpConn { s: sysHandleOf(c, sysNetHandleKind()) }; }
+        if (c != -2) { return netError(c); }
+        await waitReady(raw, IO_READ, deadline) catch (e) { return e; };
+    }
+    return NetError.Closed;
+}
+
+// 连一个地址：发起非阻塞 connect，未立即完成就等可写，再取连接结果。
+async function connectOne(ip: Bytes, port: int, scope: int, deadline: int): TcpConn | Error {
+    const s = openSocket(bytesLen(ip) == 16, false)?;
+    const raw = rawOf(s)?;
+    const r = sysByteConnect(raw, ip, port, scope);
+    if (r < 0) { return netError(r); }
+    if (r == 1) {
+        await waitReady(raw, IO_WRITE, deadline) catch (e) { return e; };
+        const e = sysByteError(raw);
+        if (e > 0) { return netError(-e); }
+        if (e < 0) { return netError(e); }
+    }
+    return TcpConn { s: s };
+}
+
+/// 连接 "主机:端口"（主机可为 IP 字面量或主机名，主机名的各个地址依次尝试），至多等到 deadline（0 不设）。
+export async function connectTcp(addr: string, deadline: int): TcpConn | Error {
+    const hp = splitHostPort(addr)?;
+    if (hp.port == 0) { return NetError.BadAddress; }
+    const literal = parseAddr(addr) catch (e) { return await connectNamed(hp, deadline); };
+    return await connectOne(literal.ip, literal.port, 0, deadline);
+}
+
+async function connectNamed(hp: HostPort, deadline: int): TcpConn | Error {
+    const addresses = dnsResolve(hp.host, deadline, (): bool => false) catch (e) { return NetError.BadAddress; };
+    let last: Error = NetError.Unreachable;
+    for (a in addresses) {
+        const c = await connectOne(a.ip, hp.port, a.scope, deadline) catch (e) {
+            last = e;
+            if ((errAs<NetError>(e) ?? NetError.Invalid) == NetError.TimedOut) { return e; }
+            continue;
+        };
+        return c;
+    }
+    return last;
+}
+
+/// 读至多 max 字节（1..1048576）；得空 Bytes 表示对端已关闭写端。
+export async function read(c: TcpConn, max: int, deadline: int): Bytes | Error {
+    if (max < 1 || max > MAX_IO) { return NetError.Invalid; }
+    const buf = bytesNew(max);
+    while (true) {
+        const raw = rawOf(c.s)?;
+        const n = sysByteRead(raw, buf);
+        if (n >= 0) { return bytesSlice(buf, 0, n); }
+        if (n != -2) { return netError(n); }
+        await waitReady(raw, IO_READ, deadline) catch (e) { return e; };
+    }
+    return NetError.Closed;
+}
+
+/// 读满 n 字节（1..2^30，每次至多读 1 MiB）；对端提前关闭得 NetError.Closed。
+export async function readFull(c: TcpConn, n: int, deadline: int): Bytes | Error {
+    if (n < 1 || n > 1073741824) { return NetError.Invalid; }
+    const out = bytesNew(0);
+    while (bytesLen(out) < n) {
+        let want = n - bytesLen(out);
+        if (want > MAX_IO) { want = MAX_IO; }
+        const part = await read(c, want, deadline) catch (e) { return e; };
+        if (bytesLen(part) == 0) { return NetError.Closed; }
+        bytesAppend(out, part);
+    }
+    return out;
+}
+
+/// 写出调用时 data 的全部内容：一次写完时不拷贝；要挂起等可写时先拷贝剩余部分（挂起期间别的任务改 data 不影响结果）。
+export async function writeAll(c: TcpConn, data: Bytes, deadline: int): void | Error {
+    let rest = data;
+    let copied = false;
+    while (bytesLen(rest) > 0) {
+        const raw = rawOf(c.s)?;
+        let chunk = rest;
+        if (bytesLen(chunk) > MAX_IO) { chunk = bytesSlice(rest, 0, MAX_IO); }
+        const n = sysByteWrite(raw, chunk);
+        if (n > 0) {
+            rest = bytesSlice(rest, n, bytesLen(rest) - n);
+            copied = true;
+            continue;
+        }
+        if (n != -2) {
+            if (n == 0) { return NetError.Closed; }
+            return netError(n);
+        }
+        if (!copied) {
+            rest = bytesSlice(rest, 0, bytesLen(rest));
+            copied = true;
+        }
+        await waitReady(raw, IO_WRITE, deadline) catch (e) { return e; };
+    }
+}
+
+/// 关闭写端（对端读到流尾），读端照常可用。
+export function shutdownWrite(c: TcpConn): void | NetError {
+    const raw = rawOf(c.s)?;
+    const r = sysByteShutdown(raw);
+    if (r < 0) { return netError(r); }
+}
+
+/// 立即关闭连接；不调用时最后一个引用消失即关闭。本线程在它上面的等待以 NetError.Closed 结束。
+export function close(c: TcpConn): void { sysHandleClose(c.s); }
+export function tcpListenerClose(l: TcpListener): void { sysHandleClose(l.s); }
+export function udpSocketClose(u: UdpSocket): void { sysHandleClose(u.s); }
+
+/// 连接的本端地址（已关闭时为 0.0.0.0:0）。
+export function localAddr(c: TcpConn): SockAddr {
+    const raw = sysHandleRaw(c.s);
+    if (raw < 0) { return anyAddr(); }
+    const a = sysByteAddr(raw, false);
+    return decodeAddr(a, bytesLen(a) >= 28);
+}
+
+/// 连接的对端地址（已关闭时为 0.0.0.0:0）。
+export function peerAddr(c: TcpConn): SockAddr {
+    const raw = sysHandleRaw(c.s);
+    if (raw < 0) { return anyAddr(); }
+    const a = sysByteAddr(raw, true);
+    return decodeAddr(a, bytesLen(a) >= 28);
+}
+
+/// 监听器的本端地址（端口 0 监听时取系统分配的端口）。
+export function tcpListenerAddr(l: TcpListener): SockAddr {
+    const raw = sysHandleRaw(l.s);
+    if (raw < 0) { return anyAddr(); }
+    return decodeAddr(sysByteAddr(raw, false), l.v6);
+}
+
+/// 跨线程交接：交出连接得一次性令牌（int，可发送），原连接作废；已关闭为 −1。
+export function detachConn(c: TcpConn): int { return sysHandleDetach(c.s); }
+
+/// 在目标线程兑换令牌；每个令牌只能兑换一次。
+export function adoptConn(token: int): TcpConn | NetError {
+    const s = sysHandleAdopt(token) catch (e) { return NetError.Invalid; };
+    return TcpConn { s: s };
+}
+
+/// 跨线程交接监听器（如在别的线程 accept）：交出得一次性令牌，原监听器作废；已关闭为 −1。
+export function tcpListenerDetach(l: TcpListener): int { return sysHandleDetach(l.s); }
+
+/// 在目标线程兑换监听器令牌；每个令牌只能兑换一次。
+export function adoptListener(token: int): TcpListener | NetError {
+    const s = sysHandleAdopt(token) catch (e) { return NetError.Invalid; };
+    const raw = sysHandleRaw(s);
+    return TcpListener { s: s, v6: bytesLen(sysByteAddr(raw, false)) >= 28 };
+}
+
+/// 绑定 UDP 套接字（端口可为 0）。
+export async function bindUdp(addr: string): UdpSocket | Error {
+    const a = parseAddr(addr)?;
+    const s = openSocket(a.v6, true)?;
+    const raw = rawOf(s)?;
+    const b = sysByteBind(raw, a.ip, a.port, false);
+    if (b < 0) { return netError(b); }
+    return UdpSocket { s: s, v6: a.v6 };
+}
+
+/// UDP 套接字的本端地址。
+export function udpSocketAddr(u: UdpSocket): SockAddr {
+    const raw = sysHandleRaw(u.s);
+    if (raw < 0) { return anyAddr(); }
+    return decodeAddr(sysByteAddr(raw, false), u.v6);
+}
+
+/// 发一个报文到 to（地址族须与套接字相同）。
+export async function sendTo(u: UdpSocket, data: Bytes, to: SockAddr, deadline: int): void | Error {
+    if (bytesLen(data) > 65507 || to.v6 != u.v6) { return NetError.Invalid; }
+    const copy = bytesSlice(data, 0, bytesLen(data));
+    while (true) {
+        const raw = rawOf(u.s)?;
+        const n = sysByteSendTo(raw, copy, to.ip, to.port);
+        if (n >= 0) { return; }
+        if (n != -2) { return netError(n); }
+        await waitReady(raw, IO_WRITE, deadline) catch (e) { return e; };
+    }
+}
+
+/// 收一个报文（至多 max 字节，1..65536，超出部分丢弃）与来源地址。
+export async function recvFrom(u: UdpSocket, max: int, deadline: int): UdpPacket | Error {
+    if (max < 1 || max > 65536) { return NetError.Invalid; }
+    const buf = bytesNew(max);
+    const from = bytesNew(128);
+    while (true) {
+        const raw = rawOf(u.s)?;
+        const n = sysByteRecvFrom(raw, buf, from);
+        if (n >= 0) { return UdpPacket { data: bytesSlice(buf, 0, n), from: decodeAddr(from, u.v6) }; }
+        if (n != -2) { return netError(n); }
+        await waitReady(raw, IO_READ, deadline) catch (e) { return e; };
+    }
+    return NetError.Closed;
 }

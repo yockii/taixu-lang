@@ -1,0 +1,390 @@
+// 精确调用计数（Linux，valgrind callgrind）：在 callgrind 下运行一条命令，或读已有的 callgrind 输出，把函数地址经 nm 的符号表
+// 映射成函数名后汇总——自身指令数按类别与按函数、运行时例程按调用次数（每次平均的自身与包含指令数）；--callers 列出调用某个
+// 函数最多的函数。太虚产物不带调试信息，callgrind 记下的是地址，所以要用产物本身的符号表（nm -n 的 T／t／W／w 符号）。
+//
+// 指令数对同一产物与输入是确定的，适合比较运行时例程改动前后的工作量；它不是耗时（不计缓存、分支预测与并行）。
+// 运行一次编译器编自己约需 valgrind 下数十分钟，常用较小的负载，如 `build --lib bootstrap/parser.tx`。
+//
+//   taixu run --toolchain scripts/perf_callgrind.tx --out <callgrind 输出> --exe <被测产物> [--top 40] [--callers <函数名>]
+//       [-- <被测产物> <参数>...]
+// 给了 `--` 时先以 valgrind --tool=callgrind 运行其后的命令（工作目录为当前目录），输出写到 --out；否则只读已有的 --out。
+// 需要 PATH 里有 valgrind 与 nm。
+import { findInPath, kindOf, startsWith } from "./build_lib";
+import { capture } from "./test_lib";
+
+const SEC: int = 1000000000;
+const MAX_OUTPUT: int = 536870912;
+
+struct Opts {
+    out: string,
+    exe: string,
+    top: int,
+    callers: string,
+    command: List<string>,
+}
+
+function usage(msg: string): int {
+    eprint(msg);
+    eprint("用法：taixu run --toolchain scripts/perf_callgrind.tx --out <callgrind 输出> --exe <被测产物> [--top 40] [--callers <函数名>] [-- <命令>...]");
+    return 2;
+}
+
+function number(s: string): int {
+    let v = 0;
+    let i = 0;
+    if (len(s) == 0) { return -1; }
+    while (i < len(s)) {
+        const c = byteAt(s, i) ?? 0;
+        if (c < 48 || c > 57) { return -1; }
+        v = v * 10 + (c - 48);
+        i = i + 1;
+    }
+    return v;
+}
+
+// 十六进制（可带 0x 前缀）；含非十六进制字符时得 −1。
+function hexValue(s: string): int {
+    let i = 0;
+    if (startsWith(s, "0x") || startsWith(s, "0X")) { i = 2; }
+    if (i >= len(s)) { return -1; }
+    let v = 0;
+    while (i < len(s)) {
+        const c = byteAt(s, i) ?? 0;
+        let d = -1;
+        if (c >= 48 && c <= 57) { d = c - 48; }
+        else if (c >= 97 && c <= 102) { d = c - 87; }
+        else if (c >= 65 && c <= 70) { d = c - 55; }
+        if (d < 0) { return -1; }
+        v = v * 16 + d;
+        i = i + 1;
+    }
+    return v;
+}
+
+function parseOpts(argv: []string): Ref<Opts> | Error {
+    const o = new Opts { out: "", exe: "", top: 40, callers: "", command: listNew() };
+    let i = 0;
+    while (i < len(argv)) {
+        const a = argv[i];
+        if (a == "--") {
+            i = i + 1;
+            while (i < len(argv)) { listPush(o.command, argv[i]); i = i + 1; }
+            break;
+        }
+        if (i + 1 >= len(argv)) { return err("缺少 " + a + " 的值"); }
+        const v = argv[i + 1];
+        if (a == "--out") { o.out = v; }
+        else if (a == "--exe") { o.exe = v; }
+        else if (a == "--callers") { o.callers = v; }
+        else if (a == "--top") {
+            o.top = number(v);
+            if (o.top <= 0) { return err("--top 需要正整数"); }
+        } else { return err("不认识的参数 " + a); }
+        i = i + 2;
+    }
+    if (len(o.out) == 0 || len(o.exe) == 0) { return err("须给出 --out 与 --exe"); }
+    return o;
+}
+
+// ---- 符号表 ----
+
+struct Symbols {
+    addrs: List<int>,
+    names: List<string>,
+}
+
+function loadSymbols(exe: string): Ref<Symbols> | Error {
+    const nm = findInPath("nm");
+    if (len(nm) == 0) { return err("PATH 里没有 nm"); }
+    const args: List<string> = listNew();
+    listPush(args, "-n");
+    listPush(args, exe);
+    const r = capture(nm, args, ".", 600 * SEC, MAX_OUTPUT)?;
+    if (r.code != 0) { return err("nm 失败：" + r.err); }
+    const s = new Symbols { addrs: listNew(), names: listNew() };
+    for (line in strSplit(r.out, "\n")) {
+        const p = strSplit(line, " ");
+        if (listLen(p) < 3) { continue; }
+        const kind = listGet(p, 1) catch "";
+        if (kind != "T" && kind != "t" && kind != "W" && kind != "w") { continue; }
+        const a = hexValue(listGet(p, 0) catch "");
+        if (a < 0) { continue; }
+        listPush(s.addrs, a);
+        listPush(s.names, listGet(p, 2) catch "");
+    }
+    return s;
+}
+
+// 不大于 a 的最后一个符号；地址在第一个符号之前时原样返回文本。
+function symbolOf(s: Ref<Symbols>, text: string): string {
+    const at = strFind(text, "0x");
+    if (at < 0) { return text; }
+    let end = at + 2;
+    while (end < len(text) && hexValue(strSlice(text, end, end + 1)) >= 0) { end = end + 1; }
+    const a = hexValue(strSlice(text, at, end));
+    if (a < 0) { return text; }
+    let lo = 0;
+    let hi = listLen(s.addrs);
+    while (lo < hi) {
+        const mid = (lo + hi) / 2;
+        if ((listGet(s.addrs, mid) catch 0) <= a) { lo = mid + 1; } else { hi = mid; }
+    }
+    if (lo == 0) { return text; }
+    return listGet(s.names, lo - 1) catch text;
+}
+
+// ---- callgrind 输出 ----
+
+// 名字压缩：首次出现写 "(id) 名字"，之后只写 "(id)"。
+struct Names {
+    sym: Ref<Symbols>,
+    byId: Map<string, string>,
+}
+
+function resolve(n: Ref<Names>, spec: string): string {
+    const t = trimEnd(spec);
+    if (startsWith(t, "(")) {
+        const close = strFind(t, ")");
+        if (close > 0) {
+            const id = strSlice(t, 1, close);
+            let rest = strSlice(t, close + 1, len(t));
+            while (startsWith(rest, " ")) { rest = strSlice(rest, 1, len(rest)); }
+            if (len(rest) > 0) {
+                const name = symbolOf(n.sym, rest);
+                mapSet(n.byId, id, name);
+                return name;
+            }
+            return mapGet(n.byId, id) ?? ("?" + id);
+        }
+    }
+    return symbolOf(n.sym, t);
+}
+
+function trimEnd(s: string): string {
+    let n = len(s);
+    while (n > 0 && ((byteAt(s, n - 1) ?? 0) == 13 || (byteAt(s, n - 1) ?? 0) == 32)) { n = n - 1; }
+    return strSlice(s, 0, n);
+}
+
+// 费用行“位置 Ir …”：位置为十进制、+n、-n、* 或 0x 地址；取第二个字段。不是费用行得 −1。
+function costOf(line: string): int {
+    if (len(line) == 0) { return -1; }
+    const c = byteAt(line, 0) ?? 0;
+    if (!((c >= 48 && c <= 57) || c == 43 || c == 45 || c == 42)) { return -1; }
+    const p = strSplit(trimEnd(line), " ");
+    if (listLen(p) < 2) { return -1; }
+    return number(listGet(p, 1) catch "");
+}
+
+struct Profile {
+    total: int,
+    selfIr: Map<string, int>,
+    calls: Map<string, int>,
+    incl: Map<string, int>,
+    // --callers：调用者 → 次数。
+    callers: Map<string, int>,
+}
+
+function add(m: Map<string, int>, k: string, v: int): void {
+    mapSet(m, k, (mapGet(m, k) ?? 0) + v);
+}
+
+function parseProfile(text: string, n: Ref<Names>, target: string): Ref<Profile> {
+    const p = new Profile { total: 0, selfIr: mapNew(), calls: mapNew(), incl: mapNew(), callers: mapNew() };
+    let cur = "";
+    let haveCur = false;
+    let callee = "";
+    let pending = 0;
+    for (line in strSplit(text, "\n")) {
+        if (startsWith(line, "fn=")) { cur = resolve(n, strSlice(line, 3, len(line))); haveCur = true; continue; }
+        if (startsWith(line, "cfn=")) { callee = resolve(n, strSlice(line, 4, len(line))); continue; }
+        if (startsWith(line, "calls=")) {
+            const f = strSplit(strSlice(line, 6, len(line)), " ");
+            pending = number(trimEnd(listGet(f, 0) catch ""));
+            if (pending < 0) { pending = 0; }
+            if (len(target) > 0 && callee == target && pending > 0) { add(p.callers, cur, pending); }
+            continue;
+        }
+        const cost = costOf(line);
+        if (cost < 0) { continue; }
+        if (pending > 0) {
+            add(p.calls, callee, pending);
+            add(p.incl, callee, cost);
+            pending = 0;
+        } else if (haveCur) {
+            add(p.selfIr, cur, cost);
+            p.total = p.total + cost;
+        }
+    }
+    return p;
+}
+
+// ---- 汇总 ----
+
+function group(name: string): string {
+    if (!startsWith(name, "__tx_")) { return "用户代码"; }
+    const rc: []string = ["__tx_retain", "__tx_release", "__tx_rc", "__tx_frame_release", "__tx_native_value_replace", "__tx_store_zero",
+        "__tx_zero_", "__tx_nrt_free_slot", "__tx_native_slots_free"];
+    for (x in rc) { if (startsWith(name, x)) { return "引用计数与释放"; } }
+    const obj: []string = ["__tx_obj_fields", "__tx_setfld", "__tx_getfld", "__tx_native_object_address", "__tx_ve_container"];
+    for (x in obj) { if (startsWith(name, x)) { return "对象字段与地址"; } }
+    if (startsWith(name, "__tx_list") || startsWith(name, "__tx_lb_")) { return "列表"; }
+    if (strFind(name, "memcpy") >= 0 || strFind(name, "str_") >= 0) {
+        return "字符串与拷贝";
+    }
+    const alloc: []string = ["alloc", "page_", "slots_acquire", "object_init", "object_create", "nrt_set_new"];
+    for (x in alloc) { if (strFind(name, x) >= 0) { return "分配"; } }
+    if (strFind(name, "equal") >= 0 || strFind(name, "eq_") >= 0) { return "相等比较"; }
+    return "其他运行时";
+}
+
+// 按值从大到小排的键（值相同按键的字节序）；归并排序。
+function byValue(m: Map<string, int>): List<string> {
+    const keys = mapKeys(m);
+    return mergeSort(keys, m);
+}
+
+function before(m: Map<string, int>, a: string, b: string): bool {
+    const x = mapGet(m, a) ?? 0;
+    const y = mapGet(m, b) ?? 0;
+    if (x != y) { return x > y; }
+    return strCompare(a, b) < 0;
+}
+
+function mergeSort(xs: List<string>, m: Map<string, int>): List<string> {
+    const n = listLen(xs);
+    if (n <= 1) { return xs; }
+    const left: List<string> = listNew();
+    const right: List<string> = listNew();
+    let i = 0;
+    while (i < n) {
+        if (i < n / 2) { listPush(left, listGet(xs, i) catch ""); } else { listPush(right, listGet(xs, i) catch ""); }
+        i = i + 1;
+    }
+    const a = mergeSort(left, m);
+    const b = mergeSort(right, m);
+    const out: List<string> = listNew();
+    let p = 0;
+    let q = 0;
+    while (p < listLen(a) || q < listLen(b)) {
+        if (q >= listLen(b) || (p < listLen(a) && before(m, listGet(a, p) catch "", listGet(b, q) catch ""))) {
+            listPush(out, listGet(a, p) catch ""); p = p + 1;
+        } else {
+            listPush(out, listGet(b, q) catch ""); q = q + 1;
+        }
+    }
+    return out;
+}
+
+// 百分比，两位小数（四舍五入）。
+function pct(v: int, total: int): string {
+    if (total <= 0) { return "  0.00%"; }
+    const h = (v * 20000 + total) / (2 * total);
+    let s = toStr(h / 100) + "." + pad2(h % 100) + "%";
+    while (len(s) < 7) { s = " " + s; }
+    return s;
+}
+
+function pad2(v: int): string {
+    if (v < 10) { return "0" + toStr(v); }
+    return toStr(v);
+}
+
+function padLeft(s: string, w: int): string {
+    let t = s;
+    while (len(t) < w) { t = " " + t; }
+    return t;
+}
+
+// 一位小数的平均数（四舍五入）。
+function avg(v: int, n: int): string {
+    if (n <= 0) { return "0.0"; }
+    const t = (v * 20 + n) / (2 * n);
+    return toStr(t / 10) + "." + toStr(t % 10);
+}
+
+function report(p: Ref<Profile>, top: int): void {
+    print("总指令数 " + toStr(p.total));
+    const groups: Map<string, int> = mapNew();
+    for (k in mapKeys(p.selfIr)) { add(groups, group(k), mapGet(p.selfIr, k) ?? 0); }
+    print("== 自身指令数按类别");
+    for (k in byValue(groups)) {
+        const v = mapGet(groups, k) ?? 0;
+        print(pct(v, p.total) + "  " + padLeft(toStr(v), 15) + "  " + k);
+    }
+    print("== 自身指令数前 " + toStr(top) + " 名");
+    let n = 0;
+    for (k in byValue(p.selfIr)) {
+        if (n >= top) { break; }
+        const v = mapGet(p.selfIr, k) ?? 0;
+        print(pct(v, p.total) + "  " + padLeft(toStr(v), 15) + "  调用 " + padLeft(toStr(mapGet(p.calls, k) ?? 0), 12) + " 次  " + k);
+        n = n + 1;
+    }
+    print("== 运行时例程按调用次数前 " + toStr(top) + " 名（每次平均自身指令数、包含指令数）");
+    const rt: Map<string, int> = mapNew();
+    for (k in mapKeys(p.calls)) { if (startsWith(k, "__tx_")) { mapSet(rt, k, mapGet(p.calls, k) ?? 0); } }
+    n = 0;
+    for (k in byValue(rt)) {
+        if (n >= top) { break; }
+        const c = mapGet(rt, k) ?? 0;
+        print(padLeft(toStr(c), 14) + " 次  自身 " + padLeft(avg(mapGet(p.selfIr, k) ?? 0, c), 6) + " 条/次  包含 "
+            + padLeft(avg(mapGet(p.incl, k) ?? 0, c), 7) + " 条/次  " + k);
+        n = n + 1;
+    }
+}
+
+function reportCallers(p: Ref<Profile>, target: string, top: int): void {
+    let total = 0;
+    let kernel = 0;
+    for (k in mapKeys(p.callers)) {
+        const c = mapGet(p.callers, k) ?? 0;
+        total = total + c;
+        if (startsWith(k, "__tx_")) { kernel = kernel + c; }
+    }
+    print(target + " 被调 " + toStr(total) + " 次");
+    print("  其中来自内核例程 " + toStr(kernel) + "（" + avg(kernel * 100, total) + "%）");
+    let n = 0;
+    for (k in byValue(p.callers)) {
+        if (n >= top) { break; }
+        const c = mapGet(p.callers, k) ?? 0;
+        print(pct(c, total) + " " + padLeft(toStr(c), 12) + "  " + k);
+        n = n + 1;
+    }
+}
+
+export function main(argv: []string): int {
+    const o = parseOpts(argv) catch (e) {
+        return usage(e.message);
+    };
+    if (listLen(o.command) > 0) {
+        const vg = findInPath("valgrind");
+        if (len(vg) == 0) { return usage("PATH 里没有 valgrind"); }
+        const args: List<string> = listNew();
+        listPush(args, "--tool=callgrind");
+        listPush(args, "--callgrind-out-file=" + o.out);
+        for (a in o.command) { listPush(args, a); }
+        eprint("运行 valgrind --tool=callgrind（远慢于直接运行）……");
+        const code = runProcess(vg, args, "") catch (e) {
+            eprint("起不了 valgrind：" + e.message);
+            return 1;
+        };
+        if (code != 0) { eprint("被测命令退出码 " + toStr(code) + "（照常汇总已有输出）"); }
+    }
+    if (kindOf(o.out) != 1) { return usage("没有 callgrind 输出 " + o.out); }
+    const sym = loadSymbols(o.exe) catch (e) {
+        eprint(e.message);
+        return 1;
+    };
+    const text = readFile(o.out) catch (e) {
+        eprint("读不了 " + o.out + "：" + e.message);
+        return 1;
+    };
+    const names = new Names { sym: sym, byId: mapNew() };
+    const p = parseProfile(text, names, o.callers);
+    if (len(o.callers) > 0) {
+        reportCallers(p, o.callers, o.top);
+    } else {
+        report(p, o.top);
+    }
+    return 0;
+}

@@ -4,6 +4,7 @@
 //   [--other-compiler <另一宿主的不动点>] [--baseline-compiler <上一不动点>] [--keep-runs N] [--root <仓库根>]
 //   [--only <步名,步名,...>]：补齐报告依赖后按原顺序执行，scope 为 selected-host；不代替完整门。
 //   [--jobs N]：有限并发；自举先行，资源与服务时限步骤独占。缺省 1。
+//   [--soak]：浸泡步跑满（lsp-cache 连续改 200 次；不带时 80 次——常驻内存在 40 次前后已稳定，取其两倍）。发版前的门带上。
 // 门由种子编译器运行，只用种子已有的内建（同 Go 的 cmd/dist、Rust 的 bootstrap 由引导工具链运行）；给子进程的环境经 setEnv（D3 v0.42）。
 import { absolute, dirOf, exeName, findInPath, finishRunDir, freshRunDir, join, kindOf, list1, nat, nothing, onWindows, parseDigits,
     plus, readBytes, shaOf } from "./build_lib";
@@ -36,6 +37,7 @@ struct Opts {
     other: string,
     baseline: string,
     quick: bool,
+    soak: bool,
     keepRuns: int,
     requested: List<string>,
     selected: List<string>,
@@ -61,6 +63,10 @@ struct Gate {
     started: int,
     queued: bool,
     tasks: List<GateTask>,
+    // 各步退出码（交叉一致性比对在两步都完成后才做，按它判断各自是否成功）。
+    exits: Map<string, int>,
+    // 自举工作目录里嵌入新内核的 B（cross-b 用它构建）。
+    crossB: string,
 }
 
 // 一步的结果：退出码（起不了或超时为 1）与合写的输出。
@@ -75,6 +81,7 @@ function usage(msg: string): int {
     eprint("  [--other-compiler <另一宿主的不动点>] [--baseline-compiler <上一不动点>] [--keep-runs N] [--root <仓库根>]");
     eprint("  [--only <步名,步名,...>]（可用步骤：" + STEP_NAMES + "）");
     eprint("  [--jobs N]（1..64，缺省 1）");
+    eprint("  [--soak]（浸泡步跑满：lsp-cache 200 次，缺省 80 次；发版前的门带上）");
     eprint("  [--export-commit <树或提交>]（缺省 HEAD；用于验证不可变工作树快照）");
     eprint("  [--gui <GUI 根>] [--export-gui-commit <树或提交>]（GUI 导出缺省 HEAD）");
     eprint("  [--export-stdlib-commit <树或提交>]（缺省 HEAD；固定导出所用的标准库源码）");
@@ -168,13 +175,18 @@ test "导出分别固定三个源码输入" {
 }
 
 function parseOpts(args: []string): Ref<Opts> | Error {
-    const o = new Opts { root: "", compiler: "", work: "", stdlib: "", gui: "", other: "", baseline: "", quick: false, keepRuns: 3,
+    const o = new Opts { root: "", compiler: "", work: "", stdlib: "", gui: "", other: "", baseline: "", quick: false, soak: false, keepRuns: 3,
         requested: listNew(), selected: listNew(), jobs: 1, exportCommit: "HEAD", exportStdlibCommit: "HEAD", exportGuiCommit: "HEAD", report: "" };
     let i: int = 0;
     while (i < len(args)) {
         const a = args[i];
         if (a == "--quick") {
             o.quick = true;
+            i = i + 1;
+            continue;
+        }
+        if (a == "--soak") {
+            o.soak = true;
             i = i + 1;
             continue;
         }
@@ -444,6 +456,9 @@ function save(g: Ref<Gate>): void {
     s = s + "\n  ],\n  \"status\": " + jsonQuote(g.status);
     s = s + ",\n  \"elapsed_ms\": " + toStr((monoNs() - g.started) / 1000000);
     s = s + ",\n  \"jobs\": " + toStr(g.o.jobs);
+    let soak = "false";
+    if (g.o.soak) { soak = "true"; }
+    s = s + ",\n  \"soak\": " + soak;
     s = s + ",\n  \"export_commit\": " + jsonQuote(g.o.exportCommit);
     s = s + ",\n  \"export_stdlib_commit\": " + jsonQuote(g.o.exportStdlibCommit);
     s = s + ",\n  \"export_gui_commit\": " + jsonQuote(g.o.exportGuiCommit);
@@ -475,8 +490,11 @@ function runCwd(g: Ref<Gate>, name: string, exe: string, args: List<string>, cwd
     if (!wanted(g, name)) { return true; }
     if (g.queued) {
         const deps: List<string> = listNew();
-        if (name == "portable-codegen") { listPush(deps, "leak"); listPush(deps, "instrumented"); }
-        const exclusive = hasStep(strSplit("cli toolchain-contract console capacity debug-vars debug-stub debug dap mcp lsp check-cache lsp-cache service-sequence lsp-resources lsp-readonly lsp-builtins stdlib gui", " "), name);
+        // 读 products 步的语料报告的步须等它跑完。
+        if (name == "portable-codegen") { listPush(deps, "products"); listPush(deps, "leak"); listPush(deps, "instrumented"); }
+        if (name == "heap-check") { listPush(deps, "products"); }
+        // gui、toolchain-contract、stdlib、check-cache 的时限按子进程 CPU 时间判（墙钟只兜底卡死），在 2 倍 CPU 超订下实测通过，不再独占。
+        const exclusive = hasStep(strSplit("cli console capacity debug-vars debug-stub debug dap mcp lsp service-sequence lsp-resources lsp-readonly lsp-builtins", " "), name);
         listPush(g.tasks, GateTask { name: name, exe: exe, args: args, cwd: cwd, deps: deps, exclusive: exclusive });
         return true;
     }
@@ -490,9 +508,13 @@ function runCwd(g: Ref<Gate>, name: string, exe: string, args: List<string>, cwd
 
 function finished(g: Ref<Gate>, name: string, exe: string, args: List<string>, code: int, log: Bytes, elapsed: int): void {
     listPush(g.completed, name);
+    mapSet(g.exits, name, code);
     const tail = tailLines(log, 4);
+    // start_ms：本步开始时距门启动的毫秒数（完成时刻减耗时）；连同 elapsed_ms 可还原各步在时间线上的位置，供分析并发调度。
+    let startMs = (monoNs() - g.started) / 1000000 - elapsed;
+    if (startMs < 0) { startMs = 0; }
     record(g, "{\"name\": " + jsonQuote(name) + ", \"exit\": " + toStr(code) + ", \"argv\": " + strArray(plus(list1(exe), args))
-        + ", \"tail\": " + strArray(tail) + ", \"elapsed_ms\": " + toStr(elapsed) + "}", code == 0);
+        + ", \"tail\": " + strArray(tail) + ", \"start_ms\": " + toStr(startMs) + ", \"elapsed_ms\": " + toStr(elapsed) + "}", code == 0);
     save(g);
     let text = "";
     for (line in tail) {
@@ -506,8 +528,15 @@ function finished(g: Ref<Gate>, name: string, exe: string, args: List<string>, c
 
 function drainTasks(g: Ref<Gate>): void {
     gatePool(g.tasks, g.o.jobs, g.work, g.completed, STEP_LIMIT_NS, DRAIN_NS, (name: string, r: Ref<GateResult>): void => {
+            if (name == BASELINE_TASK) {
+                productCompare(g, r.elapsedMs);
+                return;
+            }
             for (task in g.tasks) {
-                if (task.name == name) { finished(g, name, task.exe, task.args, r.code, r.log, r.elapsedMs); return; }
+                if (task.name == name) { finished(g, name, task.exe, task.args, r.code, r.log, r.elapsedMs); }
+            }
+            if ((name == "cross-b" || name == "cross-d") && mapHas(g.exits, "cross-b") && mapHas(g.exits, "cross-d")) {
+                crossCompare(g);
             }
         });
     g.tasks = listNew();
@@ -592,17 +621,27 @@ function hashes(path: string): Map<string, string> {
 
 // 新旧编译器产物逐字节比较。变化可能是有意的（改了代码生成或内核），所以不判失败；名单进报告，提交须逐一解释。
 // 内核变了时几乎全部产物都不同。
+// 基线只构建（运行结果不判），所以并发时它不按普通门步记账，完成后由 productCompare 记 product-identity 一行。
+const BASELINE_TASK: string = "products-baseline";
+
 function productIdentity(g: Ref<Gate>): void {
     if (!wanted(g, "product-identity")) { return; }
+    // 语料运行器由当前编译器编出，被比较的是基线编译器编出的产物。
+    const runner = plus(plus(args3("run", "--toolchain", nat(join(g.o.root, "scripts/test_nrt_products.tx"))),
+            plus(args2("--compiler", g.o.baseline), list1("--build-only"))),
+        plus(work(g, BASELINE_TASK), args2("--report", at(g, BASELINE_TASK + ".json"))));
+    if (g.queued) {
+        listPush(g.tasks, GateTask { name: BASELINE_TASK, exe: g.compiler, args: runner, cwd: g.o.root, deps: list1("products"), exclusive: false });
+        return;
+    }
     print("START product-identity");
     const started = monoNs();
-    const path = join(g.work, "products-baseline.json");
-    // 语料运行器由当前编译器编出，被比较的是基线编译器编出的产物。
-    const runner = plus(args3("run", "--toolchain", nat(join(g.o.root, "scripts/test_nrt_products.tx"))),
-        plus(args2("--compiler", g.o.baseline), list1("--build-only")));
-    const r = logged(g.compiler, plus(runner, plus(work(g, "products-baseline"), args2("--report", nat(path)))), g.o.root,
-        join(g.work, "products-baseline.log"));
-    const old = hashes(path);
+    const r = logged(g.compiler, runner, g.o.root, join(g.work, BASELINE_TASK + ".log"));
+    productCompare(g, (monoNs() - started) / 1000000);
+}
+
+function productCompare(g: Ref<Gate>, elapsedMs: int): void {
+    const old = hashes(join(g.work, BASELINE_TASK + ".json"));
     const cur = hashes(join(g.work, "products.json"));
     const oldKeys = sorted(mapKeys(old));
     const curKeys = sorted(mapKeys(cur));
@@ -630,7 +669,7 @@ function productIdentity(g: Ref<Gate>): void {
     record(g, "{\"name\": \"product-identity\", \"exit\": 0, \"baseline_mode\": \"build-only\", \"baseline_sha256\": " + jsonQuote(shaOf(g.o.baseline)) + ", \"compared\": "
         + toStr(listLen(both)) + ", \"identical\": " + toStr(same) + ", \"differing\": " + strArray(differing) + ", \"only_candidate\": "
         + strArray(onlyCandidate) + ", \"only_baseline\": " + strArray(onlyBaseline) + ", \"elapsed_ms\": "
-        + toStr((monoNs() - started) / 1000000) + "}", true);
+        + toStr(elapsedMs) + "}", true);
     save(g);
     print("END product-identity 0\n比较 " + toStr(listLen(both)) + " 个产物：相同 " + toStr(same) + "，不同 " + toStr(listLen(differing))
         + "；只有新编译器编出 " + toStr(listLen(onlyCandidate)) + "，只有基线编出 " + toStr(listLen(onlyBaseline)));
@@ -648,48 +687,55 @@ function bootstrap(g: Ref<Gate>): bool {
         return false;
     }
     g.compiler = at(g, "compiler/" + exeName("taixu"));
+    g.compilerSha = shaOf(g.compiler);
     setEnv("TAIXU_NATIVE", g.compiler) catch (e) {
         eprint("设不了 TAIXU_NATIVE：" + e.message);
     };
     // build.json 的 work 指向构建工作目录，其中 bootstrap/b 是嵌入新内核的 B；读不了时 cross-b 起不来、记失败。
-    let b = "";
     const text = readFile(join(g.work, "compiler/build.json")) catch "";
     const manifest = jsonParseStr(text) catch (e) {
-        return crossIdentity(g, b);
+        save(g);
+        return true;
     };
     const w = jsonGet(manifest, "work") ?? manifest;
     if (w.kind == JSON_STR) {
-        b = nat(join(join(w.s, "bootstrap/b"), exeName("taixu")));
+        g.crossB = nat(join(join(w.s, "bootstrap/b"), exeName("taixu")));
     }
-    return crossIdentity(g, b);
+    save(g);
+    return true;
 }
 
-// B 与 D 交叉编出另一端的编译器，两份须逐字节相同；给了 --other-compiler 时还须等于另一宿主的不动点。
-function crossIdentity(g: Ref<Gate>, b: string): bool {
-    let target = "windows";
-    if (onWindows()) {
-        target = "linux";
-    }
-    let product = "taixu";
-    if (target == "windows") {
-        product = "taixu.exe";
-    }
-    const sums: List<string> = listNew();
+function crossTarget(): string {
+    if (onWindows()) { return "linux"; }
+    return "windows";
+}
+
+// B 与 D 交叉编出另一端的编译器（并发时进池，比对在两步都完成后由 crossCompare 做）。
+function crossSteps(g: Ref<Gate>): void {
     const names = plus(list1("cross-b"), list1("cross-d"));
-    const builders = plus(list1(b), list1(g.compiler));
+    const builders = plus(list1(g.crossB), list1(g.compiler));
     let i: int = 0;
     while (i < 2) {
         const name = listGet(names, i) catch "";
-        const dest = at(g, name);
-        const ok = run(g, name, listGet(builders, i) catch "", plus(args3("build", "bootstrap/taixu.tx", "--toolchain"),
-                args3("--target=" + target, "--out", dest)));
-        const out = join(dest, product);
-        if (ok && kindOf(out) == 1) {
+        run(g, name, listGet(builders, i) catch "", plus(args3("build", "bootstrap/taixu.tx", "--toolchain"),
+                args3("--target=" + crossTarget(), "--out", at(g, name))));
+        i = i + 1;
+    }
+    if (!g.queued) { crossCompare(g); }
+}
+
+// 两份交叉产物须逐字节相同；给了 --other-compiler 时还须等于另一宿主的不动点。
+function crossCompare(g: Ref<Gate>): void {
+    let product = "taixu";
+    if (crossTarget() == "windows") { product = "taixu.exe"; }
+    const sums: List<string> = listNew();
+    for (name in plus(list1("cross-b"), list1("cross-d"))) {
+        const out = join(at(g, name), product);
+        if ((mapGet(g.exits, name) ?? 1) == 0 && kindOf(out) == 1) {
             listPush(sums, shaOf(out));
         } else {
             listPush(sums, "");
         }
-        i = i + 1;
     }
     const comparedAt = monoNs();
     const first = listGet(sums, 0) catch "";
@@ -715,9 +761,7 @@ function crossIdentity(g: Ref<Gate>, b: string): bool {
     }
     record(g, "{\"name\": \"cross-identity\", \"exit\": " + toStr(code) + ", \"hashes\": " + shown + "], \"elapsed_ms\": "
         + toStr((monoNs() - comparedAt) / 1000000) + "}", same);
-    g.compilerSha = shaOf(g.compiler);
     save(g);
-    return true;
 }
 
 // ---- 门 ----
@@ -736,11 +780,15 @@ function steps(g: Ref<Gate>): int {
             return 1;
         }
     }
+    // 自举之后的各步都用新编译器，交给并发池（--jobs 大于 1 时）；交叉一致性与产物对照在相应任务完成时比对。
+    g.queued = g.o.jobs > 1;
+    if (!g.o.quick && wanted(g, "bootstrap")) {
+        crossSteps(g);
+    }
     txGate(g, "products", "test_nrt_products", plus(work(g, "products"), args2("--report", at(g, "products.json"))));
     if (len(g.o.baseline) > 0) {
         productIdentity(g);
     }
-    g.queued = g.o.jobs > 1;
     txGate(g, "cli", "test_native_cli", args2("--report", at(g, "cli.json")));
     txGate(g, "fmt", "test_native_fmt", args2("--report", at(g, "fmt.json")));
     txGate(g, "toolchain-contract", "test_toolchain_contract", work(g, "toolchain-contract"));
@@ -817,6 +865,8 @@ function steps(g: Ref<Gate>): int {
         txGate(g, "frontend-frozen", "test_frontend_frozen", frozenFlags);
         txGate(g, "sha256", "test_native_sha256", work(g, "sha256"));
         txGate(g, "json", "test_native_json", work(g, "json"));
+        // 包管理试验版：本地依赖、主项目替代、包路径导入与清单诊断。
+        txGate(g, "pkg", "test_pkg", work(g, "pkg"));
         txGate(g, "debug-vars", "test_native_debug_vars", work(g, "debug-vars"));
         txGate(g, "debug-stub", "test_native_debug_stub", work(g, "debug-stub"));
         txGate(g, "debug", "test_native_debug", listNew());
@@ -825,7 +875,10 @@ function steps(g: Ref<Gate>): int {
         txGate(g, "mcp", "test_mcp_e2e", listNew());
         txGate(g, "lsp", "test_lsp_e2e", listNew());
         txGate(g, "check-cache", "test_check_cache", work(g, "check-cache"));
-        txGate(g, "lsp-cache", "test_lsp_cache", work(g, "lsp-cache"));
+        // 连续编辑浸泡：没有速度判据（只要求每次 hover 在 180 秒内回复），不独占；次数见 --soak。
+        let lspChanges = "80";
+        if (g.o.soak) { lspChanges = "200"; }
+        txGate(g, "lsp-cache", "test_lsp_cache", plus(work(g, "lsp-cache"), args2("--changes", lspChanges)));
         // 服务状态序列 fuzz（安全审查攻关第 4 项）：带种子的 MCP／LSP 请求序列，分片写入，对照模型与后代、临时根。
         txGate(g, "service-sequence", "test_service_sequence", work(g, "service-sequence"));
         // LSP 聚合资源预算与输出背压（安全审查攻关第 5 项）：文档／编辑工作量／分析与热缓存预算、去抖最长等待、取消、诊断截断、停读矩阵。
@@ -884,7 +937,7 @@ export function main(args: []string): int {
     const started = monoNs();
     const initialSha = shaOf(o.compiler);
     const g = new Gate { o: o, compiler: o.compiler, work: dir, scope: scope, initialSha: initialSha, checks: listNew(), completed: listNew(), fails: 0,
-        status: "RUNNING", compilerSha: initialSha, started: started, queued: false, tasks: listNew() };
+        status: "RUNNING", compilerSha: initialSha, started: started, queued: false, tasks: listNew(), exits: mapNew(), crossB: "" };
     // 子进程的环境：编译器按 TAIXU_STDLIB 找标准库根。
     setEnv("TAIXU_STDLIB", nat(join(o.stdlib, "src"))) catch (e) {
         eprint("设不了 TAIXU_STDLIB：" + e.message);

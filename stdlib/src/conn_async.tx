@@ -1,0 +1,165 @@
+// 异步网络连接（std/conn_async）：同 std/conn，但连接、读写都是 async——等网络时只让出本线程的调度泵（std/net 的异步套接字），
+// 别的任务照常运行；适合界面线程与异步服务端。TLS 1.3 与 HTTP 报文解析与同步版共用（std/tls13_client、std/http_wire）。
+// 共用调用方给的一个绝对截止（std/deadline，0 表示不设）；取消即任务取消：外层 taskCancel 或 std/task 的 timeout 取消时，连接随任务的帧
+// 一并关闭（套接字是 SysHandle）。
+// 与同步版的差别：名字解析仍是阻塞调用（std/dns，同 std/net 的 connectTcp）；多个地址依次尝试，不做 250 ms 交错发起。
+// roots 为空时用操作系统的信任锚，非空时完全替换。代理：connOpenRouteAsync 按环境变量（std/proxy）决定是否经 HTTP 代理，https 经
+// CONNECT 隧道、TLS 端到端。
+import { TcpConn, connectTcp, read, writeAll, close } from "./net";
+import { Tls13Client } from "./tls13_state";
+import { tls13Client, tls13Start, tls13Receive, tls13Write, tls13Close, tls13Dispose } from "./tls13_client";
+import { ProxySetting, proxyFromEnv } from "./proxy";
+import { HttpHeader, httpEncodeRequest, httpResponseParser, httpFeed, httpDefaultLimits } from "./http_wire";
+
+export struct AsyncConn {
+    tcp: TcpConn, tls: Ref<Tls13Client>?, deadline: int,
+    pending: Bytes, pendingAt: int, peerClosed: bool,
+}
+
+// connOpenRouteAsync 的结果：proxied 为真且目标是 http 时，conn 连的是代理，请求行须用绝对形式。
+export struct AsyncRoute { conn: Ref<AsyncConn>, proxied: bool }
+
+function hostPort(host: string, port: int): string {
+    if (strFind(host, ":") >= 0) { return "[" + host + "]:" + toStr(port); }
+    return host + ":" + toStr(port);
+}
+
+async function writeWire(c: Ref<AsyncConn>, data: Bytes): void | Error {
+    (await writeAll(c.tcp, data, c.deadline))?;
+}
+
+async function readWire(c: Ref<AsyncConn>): Bytes | Error {
+    const data = (await read(c.tcp, 65536, c.deadline))?;
+    return data;
+}
+
+// TLS：读一批密文喂给状态机，把要发的记录发出去、应用数据接到 pending 后面。
+async function pump(c: Ref<AsyncConn>): void | Error {
+    const tls = c.tls;
+    if (tls == None) { return err("conn_async: missing TLS state"); }
+    const data = (await readWire(c))?;
+    const progress = tls13Receive(tls, data, bytesLen(data) == 0)?;
+    for (record in progress.outbound) { (await writeWire(c, record))?; }
+    for (application in progress.application) { bytesAppend(c.pending, application); }
+    c.peerClosed = progress.peerClosed;
+}
+
+/// 在已连上的 tcp 上建连接；secure 时完成 TLS 1.3 握手（按 host 校验证书）。出错时关闭 tcp。
+export async function connOpenAsyncOn(host: string, tcp: TcpConn, secure: bool, deadline: int, roots: List<Bytes>): Ref<AsyncConn> | Error {
+    const c = new AsyncConn { tcp: tcp, tls: None, deadline: deadline, pending: bytesNew(0), pendingAt: 0, peerClosed: false };
+    if (!secure) { return c; }
+    const tls = tls13Client(host, nowMs() / 1000, roots) catch (e) { connCloseAsync(c); return e; };
+    c.tls = tls;
+    const hello = tls13Start(tls) catch (e) { connCloseAsync(c); return e; };
+    (await writeWire(c, hello)) catch (e) { connCloseAsync(c); return e; };
+    while (tls.phase != 6) {
+        (await pump(c)) catch (e) { connCloseAsync(c); return e; };
+    }
+    return c;
+}
+
+/// 解析 host、连接 port（多个地址依次尝试），secure 时完成 TLS 1.3 握手。
+export async function connOpenAsync(host: string, port: int, secure: bool, deadline: int, roots: List<Bytes>): Ref<AsyncConn> | Error {
+    if (port < 1 || port > 65535) { return err("conn_async: invalid port"); }
+    const tcp = (await connectTcp(hostPort(host, port), deadline))?;
+    const c = (await connOpenAsyncOn(host, tcp, secure, deadline, roots))?;
+    return c;
+}
+
+function tunnelRequest(proxy: ProxySetting, host: string, port: int): Bytes | Error {
+    const authority = hostPort(host, port);
+    const headers: List<HttpHeader> = listNew();
+    if (len(proxy.authorization) > 0) { listPush(headers, HttpHeader { name: "Proxy-Authorization", value: bytesFromStr(proxy.authorization) }); }
+    return httpEncodeRequest("CONNECT", authority, authority, headers, bytesNew(0), false);
+}
+
+// 在到代理的明文连接上建 CONNECT 隧道：代理回 2xx 即成；隧道建立前多发的字节视为协议错误。
+async function tunnel(c: Ref<AsyncConn>, proxy: ProxySetting, host: string, port: int): void | Error {
+    (await writeWire(c, tunnelRequest(proxy, host, port)?))?;
+    const parser = httpResponseParser("CONNECT", httpDefaultLimits())?;
+    while (true) {
+        const data = (await readWire(c))?;
+        const fed = httpFeed(parser, data, bytesLen(data) == 0)?;
+        if (fed.done) {
+            if (fed.consumed != bytesLen(data)) { return err("conn_async: 代理在隧道建立前多发了数据"); }
+            if (!parser.head.tunnel) { return err("conn_async: 代理拒绝 CONNECT（状态 " + toStr(parser.head.status) + "）"); }
+            return;
+        }
+        if (bytesLen(data) == 0) { return err("conn_async: 代理在回应 CONNECT 前关闭了连接"); }
+    }
+}
+
+/// 经 proxy 连接 host:port（proxy.use 须为真）；secure 时经 CONNECT 隧道做 TLS 1.3。
+export async function connOpenProxiedAsync(proxy: ProxySetting, host: string, port: int, secure: bool, deadline: int, roots: List<Bytes>): Ref<AsyncConn> | Error {
+    if (!proxy.use) { return err("conn_async: 未指定代理"); }
+    const plain = (await connOpenAsync(proxy.host, proxy.port, false, deadline, roots))?;
+    if (!secure) { return plain; }
+    (await tunnel(plain, proxy, host, port)) catch (e) { connCloseAsync(plain); return e; };
+    const c = (await connOpenAsyncOn(host, plain.tcp, true, deadline, roots))?;
+    return c;
+}
+
+/// 同 connOpenAsync，但按环境变量（std/proxy 的 proxyFromEnv）决定是否经代理。
+export async function connOpenRouteAsync(host: string, port: int, secure: bool, deadline: int, roots: List<Bytes>): AsyncRoute | Error {
+    const proxy = proxyFromEnv(host, secure)?;
+    if (!proxy.use) { return AsyncRoute { conn: (await connOpenAsync(host, port, secure, deadline, roots))?, proxied: false }; }
+    return AsyncRoute { conn: (await connOpenProxiedAsync(proxy, host, port, secure, deadline, roots))?, proxied: true };
+}
+
+/// 发送 data（TLS 时加密成记录）。
+export async function connWriteAsync(c: Ref<AsyncConn>, data: Bytes): void | Error {
+    const tls = c.tls;
+    if (tls == None) {
+        (await writeWire(c, data))?;
+        return;
+    }
+    for (record in tls13Write(tls, data)?) { (await writeWire(c, record))?; }
+}
+
+/// 读至多 maximum（1..65536）字节的应用数据；得空 Bytes 表示对端已关闭。
+export async function connReadAsync(c: Ref<AsyncConn>, maximum: int): Bytes | Error {
+    if (maximum < 1 || maximum > 65536) { return err("conn_async: invalid read limit"); }
+    while (true) {
+        const available = bytesLen(c.pending) - c.pendingAt;
+        if (available > 0) {
+            let count = available;
+            if (count > maximum) { count = maximum; }
+            const data = bytesSlice(c.pending, c.pendingAt, count);
+            c.pendingAt = c.pendingAt + count;
+            if (c.pendingAt == bytesLen(c.pending)) { c.pending = bytesNew(0); c.pendingAt = 0; }
+            return data;
+        }
+        if (c.peerClosed) { return bytesNew(0); }
+        if (c.tls == None) {
+            const data = (await readWire(c))?;
+            if (bytesLen(data) == 0) { c.peerClosed = true; return data; }
+            c.pending = data;
+        } else {
+            (await pump(c))?;
+        }
+    }
+    return err("conn_async: unreachable read state");
+}
+
+/// TLS 时发 close_notify，然后关闭连接（发送失败也关闭）。
+export async function connShutdownAsync(c: Ref<AsyncConn>): void | Error {
+    const tls = c.tls;
+    if (tls != None && !tls.failed && tls.phase == 6 && !tls.localClosed) {
+        const records = tls13Close(tls) catch (e) { connCloseAsync(c); return e; };
+        for (record in records) {
+            (await writeWire(c, record)) catch (e) { connCloseAsync(c); return e; };
+        }
+    }
+    connCloseAsync(c);
+}
+
+/// 立即关闭（幂等）：关套接字、清掉 TLS 状态与未读的明文。
+export function connCloseAsync(c: Ref<AsyncConn>): void {
+    close(c.tcp);
+    const tls = c.tls;
+    if (tls != None) { tls13Dispose(tls); c.tls = None; }
+    bytesFill(c.pending, 0, bytesLen(c.pending), 0);
+    c.pending = bytesNew(0);
+    c.pendingAt = 0;
+    c.peerClosed = true;
+}

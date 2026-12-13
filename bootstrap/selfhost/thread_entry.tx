@@ -1,16 +1,27 @@
 // 线程入口蹦床的架构层（目标分层 X3b）：pthread 按各架构的 C 约定调用
 // __tx_thread_entry，第一个实参＝线程记录（同私有约定的第一个实参）；Linux 静态产物经 clone 起的线程不经这里（各 Linux 组合
-// 文件的 __tx_thread_clone）。外壳保存 C 约定要求被调方保存、而 __tx_thread_main 会改写的寄存器后调用，返回 0／NULL。
-// 同一架构的各系统共用一个外壳；Windows 的线程入口带帧事件，在各自的组合文件里（windows_x64.tx、windows_a64.tx）。
-import { Operand, StructuredBuffer, asBufferLabel, asBufferInstruction, asBufferBoundaryBegin, asBufferFunctionEnd, asStructuredMissing, asStructuredReg, asStructuredImm, asStructuredTarget } from "./assemble";
+// 文件的 __tx_thread_clone）。外壳把该 C 约定的全部被调方保存寄存器存进自己的帧，把此刻的栈指针写进记录的 REC_ENTRY_SP，
+// 调用 __tx_thread_main，恢复后返回 0／NULL。
+//
+// __tx_thread_resume(sp)（线程 trap 收尾，故障隔离设计稿第九节）：栈指针设回入口存的那个值，照入口的尾声恢复全部被调方保存
+// 寄存器、返回 0——等于 __tx_thread_main 正常返回，pthread 形态的线程由 libc 照常结束，不经 pthread_exit（glibc 上它要
+// 加载 libgcc_s.so.1 做强制展开）。入口与 trap 点之间只有运行时与编译产物自己的帧，跳过它们只丢掉这些帧保存的寄存器，入口
+// 存的那一份即是 libc 调用方所需的全部。
+//
+// 同一架构的各系统共用一个外壳；Windows 的线程入口带帧事件，在各自的组合文件里（windows_x64.tx、windows_a64.tx），trap 收尾
+// 用 ExitThread，不用 __tx_thread_resume。
+import { Operand, StructuredBuffer, asBufferLabel, asBufferInstruction, asBufferBoundaryBegin, asBufferFunctionEnd, asStructuredMissing, asStructuredReg, asStructuredImm, asStructuredMem, asStructuredTarget } from "./assemble";
 import { a64Emit, a64B, a64Mem, a64MovImm } from "./a64_asm";
 import { a64AddSubImm, a64LdStPair, a64BranchReg } from "./a64_encode";
 import { la64Emit, la64B, la64MovImm } from "./la64_asm";
-import { la64Si12, la64Jirl, LA64_ADDI_D, LA64_LD_D, LA64_ST_D } from "./la64_encode";
+import { la64Si12, la64R3, la64Jirl, LA64_ADDI_D, LA64_LD_D, LA64_ST_D, LA64_FLD_D, LA64_FST_D, LA64_OR } from "./la64_encode";
 import { rv64Emit, rv64Br, rv64MovImm, rv64Mem } from "./rv64_asm";
-import { rv64I, RV64_ADDI, RV64_LD, RV64_SD, RV64_JALR } from "./rv64_encode";
+import { rv64I, RV64_ADDI, RV64_LD, RV64_SD, RV64_FLD, RV64_FSD, RV64_JALR } from "./rv64_encode";
 
 const MODULE: string = "bootstrap/selfhost/thread_entry.tx";
+
+/// 线程记录里入口存栈指针的字（nrt_spawn.tx 的记录布局）。
+export const REC_ENTRY_SP: int = 544;
 
 function ins(b: Ref<StructuredBuffer>, mn: string, n: int, a: Ref<Operand>, c: Ref<Operand>): void {
     asBufferInstruction(b, mn, n, a, c, asStructuredMissing(), 1);
@@ -19,72 +30,168 @@ function r64(n: int): Ref<Operand> { return asStructuredReg(0, n); }
 function r32(n: int): Ref<Operand> { return asStructuredReg(1, n); }
 function none(): Ref<Operand> { return asStructuredMissing(); }
 
-/// x86_64 SysV（Linux、macOS）：rdi＝记录，转成私有约定的 rcx；保存 rbx 后调用。入口 rsp≡8，push 后 sub 32 使调用点 16 对齐。
+// x86_64 SysV 的被调方保存寄存器：rbx rbp r12 r13 r14 r15（压栈序；没有被调方保存的向量寄存器）。
+function x64Saved(): List<int> {
+    const xs: List<int> = listNew();
+    listPush(xs, 3); listPush(xs, 5); listPush(xs, 12); listPush(xs, 13); listPush(xs, 14); listPush(xs, 15);
+    return xs;
+}
+
+// 入口与 __tx_thread_resume 共用的尾声：释放 40 字节（影子区 32＋对齐 8），逆序弹出，eax＝0，返回。
+function x64Tail(b: Ref<StructuredBuffer>): void {
+    ins(b, "add", 2, r64(4), asStructuredImm(40));
+    const xs = x64Saved();
+    let i = listLen(xs) - 1;
+    while (i >= 0) { ins(b, "pop", 1, r64(listGet(xs, i) catch 3), none()); i = i - 1; }
+    ins(b, "xor", 2, r32(0), r32(0));
+    ins(b, "ret", 0, none(), none());
+}
+
+/// x86_64 SysV（Linux、macOS）：rdi＝记录。压 6 个被调方保存寄存器后 rsp≡8，sub 40 使调用点 16 对齐（私有约定的影子区 32）；
+/// rsp 记进记录，rdi 转成私有约定的 rcx 后调用。
 export function x64SysvThreadEntry(b: Ref<StructuredBuffer>): void {
     asBufferBoundaryBegin(b, MODULE, "__tx_thread_entry", "thread-entry");
     asBufferLabel(b, "__tx_thread_entry", 1);
-    ins(b, "push", 1, r64(3), none());
+    for (r in x64Saved()) { ins(b, "push", 1, r64(r), none()); }
+    ins(b, "sub", 2, r64(4), asStructuredImm(40));
+    ins(b, "mov", 2, asStructuredMem(2, 7, -1, 0, REC_ENTRY_SP, 0, ""), r64(4));
     ins(b, "mov", 2, r64(1), r64(7));
-    ins(b, "sub", 2, r64(4), asStructuredImm(32));
     ins(b, "call", 1, asStructuredTarget("__tx_thread_main"), none());
-    ins(b, "add", 2, r64(4), asStructuredImm(32));
-    ins(b, "pop", 1, r64(3), none());
-    ins(b, "xor", 2, r32(0), r32(0));
-    ins(b, "ret", 0, none(), none());
+    x64Tail(b);
+    asBufferFunctionEnd(b);
+    // __tx_thread_resume(rcx＝入口存的 rsp)。
+    asBufferBoundaryBegin(b, MODULE, "__tx_thread_resume", "stack-transition");
+    asBufferLabel(b, "__tx_thread_resume", 1);
+    ins(b, "mov", 2, r64(4), r64(1));
+    x64Tail(b);
     asBufferFunctionEnd(b);
 }
 
-/// A64 AAPCS（Linux、macOS）：x0＝记录，存帧记录与 x19（__tx_thread_main 把它设为本线程的值槽窗口）
-/// 后调用，返回 NULL。
+// A64 的帧（160 字节）：[sp] 帧记录 x29、x30，[sp+16..96) x19–x28，[sp+96..160) d8–d15（AAPCS64 与 Apple 一致；x18 不动）。
+function a64Tail(b: Ref<StructuredBuffer>): void {
+    let r = 3;
+    while (r >= 0) { a64Emit(b, a64LdStPair(1, 1, 1, 8 + 2 * r, 9 + 2 * r, 31, 96 + 16 * r, 2), "ldp d8..d15"); r = r - 1; }
+    r = 4;
+    while (r >= 0) { a64Emit(b, a64LdStPair(2, 0, 1, 19 + 2 * r, 20 + 2 * r, 31, 16 + 16 * r, 2), "ldp x19..x28"); r = r - 1; }
+    a64Emit(b, a64LdStPair(2, 0, 1, 29, 30, 31, 160, 1), "ldp x29, x30, [sp], #160");
+    a64MovImm(b, 0, 0);
+    a64Emit(b, a64BranchReg(2, 30), "ret");
+}
+
+/// A64 AAPCS（Linux、macOS）：x0＝记录。存帧记录、x19–x28 与 d8–d15，sp 经 x9 记进记录后调用，
+/// 返回 NULL。
 export function a64ThreadEntry(b: Ref<StructuredBuffer>): void {
     asBufferBoundaryBegin(b, MODULE, "__tx_thread_entry", "thread-entry");
     asBufferLabel(b, "__tx_thread_entry", 1);
-    a64Emit(b, a64LdStPair(2, 0, 0, 29, 30, 31, -32, 3), "stp x29, x30, [sp, #-32]!");
+    a64Emit(b, a64LdStPair(2, 0, 0, 29, 30, 31, -160, 3), "stp x29, x30, [sp, #-160]!");
     a64Emit(b, a64AddSubImm(1, 0, 0, 29, 31, 0, 0), "mov x29, sp");
-    a64Mem(b, 3, 0, 19, 31, 16);
+    let r = 0;
+    while (r < 5) { a64Emit(b, a64LdStPair(2, 0, 0, 19 + 2 * r, 20 + 2 * r, 31, 16 + 16 * r, 2), "stp x19..x28"); r = r + 1; }
+    r = 0;
+    while (r < 4) { a64Emit(b, a64LdStPair(1, 1, 0, 8 + 2 * r, 9 + 2 * r, 31, 96 + 16 * r, 2), "stp d8..d15"); r = r + 1; }
+    a64Emit(b, a64AddSubImm(1, 0, 0, 9, 31, 0, 0), "mov x9, sp");
+    a64Mem(b, 3, 0, 9, 0, REC_ENTRY_SP);
     a64B(b, 1, "__tx_thread_main");
-    a64Mem(b, 3, 1, 19, 31, 16);
-    a64Emit(b, a64LdStPair(2, 0, 1, 29, 30, 31, 32, 1), "ldp x29, x30, [sp], #32");
-    a64MovImm(b, 0, 0);
-    a64Emit(b, a64BranchReg(2, 30), "ret");
+    a64Tail(b);
+    asBufferFunctionEnd(b);
+    // __tx_thread_resume(x0＝入口存的 sp)。
+    asBufferBoundaryBegin(b, MODULE, "__tx_thread_resume", "stack-transition");
+    asBufferLabel(b, "__tx_thread_resume", 1);
+    a64Emit(b, a64AddSubImm(1, 0, 0, 31, 0, 0, 0), "mov sp, x0");
+    a64Tail(b);
     asBufferFunctionEnd(b);
 }
 
-/// 龙芯 LP64D：a0＝记录，存 ra、fp 与 s0（值槽窗口）后调用，返回 NULL。帧记录同 rtfn：fp 指向 [旧 fp, ra] 这一对。
+// 龙芯的帧（160 字节）：[sp+152] ra、[sp+144] fp（帧记录，fp＝进入时的 sp），[sp+136..64] s0–s8（r23–r31），[sp+56..0] fs0–fs7（f24–f31）。
+function la64Tail(b: Ref<StructuredBuffer>): void {
+    let r = 7;
+    while (r >= 0) { la64Emit(b, la64Si12(LA64_FLD_D, 24 + r, 3, 56 - 8 * r), "fld.d fs7..fs0"); r = r - 1; }
+    r = 8;
+    while (r >= 0) { la64Emit(b, la64Si12(LA64_LD_D, 23 + r, 3, 136 - 8 * r), "ld.d s8..s0"); r = r - 1; }
+    la64Emit(b, la64Si12(LA64_LD_D, 22, 3, 144), "ld.d fp, sp, 144");
+    la64Emit(b, la64Si12(LA64_LD_D, 1, 3, 152), "ld.d ra, sp, 152");
+    la64Emit(b, la64Si12(LA64_ADDI_D, 3, 3, 160), "addi.d sp, sp, 160");
+    la64MovImm(b, 4, 0);
+    la64Emit(b, la64Jirl(0, 1, 0), "ret");
+}
+
+/// 龙芯 LP64D：a0＝记录。存 ra、fp、s0–s8 与 fs0–fs7，sp 记进记录后调用，返回 NULL。
 export function la64ThreadEntry(b: Ref<StructuredBuffer>): void {
     asBufferBoundaryBegin(b, MODULE, "__tx_thread_entry", "thread-entry");
     asBufferLabel(b, "__tx_thread_entry", 1);
-    la64Emit(b, la64Si12(LA64_ADDI_D, 3, 3, -32), "addi.d sp, sp, -32");
-    la64Emit(b, la64Si12(LA64_ST_D, 1, 3, 24), "st.d ra, sp, 24");
-    la64Emit(b, la64Si12(LA64_ST_D, 22, 3, 16), "st.d fp, sp, 16");
-    // fp 为进入时的 sp（帧记录在 fp−16、fp−8，psABI 的约定）。
-    la64Emit(b, la64Si12(LA64_ADDI_D, 22, 3, 32), "addi.d fp, sp, 32");
-    la64Emit(b, la64Si12(LA64_ST_D, 23, 3, 8), "st.d s0, sp, 8");
+    la64Emit(b, la64Si12(LA64_ADDI_D, 3, 3, -160), "addi.d sp, sp, -160");
+    la64Emit(b, la64Si12(LA64_ST_D, 1, 3, 152), "st.d ra, sp, 152");
+    la64Emit(b, la64Si12(LA64_ST_D, 22, 3, 144), "st.d fp, sp, 144");
+    la64Emit(b, la64Si12(LA64_ADDI_D, 22, 3, 160), "addi.d fp, sp, 160");
+    let r = 0;
+    while (r < 9) { la64Emit(b, la64Si12(LA64_ST_D, 23 + r, 3, 136 - 8 * r), "st.d s0..s8"); r = r + 1; }
+    r = 0;
+    while (r < 8) { la64Emit(b, la64Si12(LA64_FST_D, 24 + r, 3, 56 - 8 * r), "fst.d fs0..fs7"); r = r + 1; }
+    la64Emit(b, la64Si12(LA64_ST_D, 3, 4, REC_ENTRY_SP), "st.d sp, a0, 544");
     la64B(b, 1, "__tx_thread_main");
-    la64Emit(b, la64Si12(LA64_LD_D, 23, 3, 8), "ld.d s0, sp, 8");
-    la64Emit(b, la64Si12(LA64_LD_D, 22, 3, 16), "ld.d fp, sp, 16");
-    la64Emit(b, la64Si12(LA64_LD_D, 1, 3, 24), "ld.d ra, sp, 24");
-    la64Emit(b, la64Si12(LA64_ADDI_D, 3, 3, 32), "addi.d sp, sp, 32");
-    la64MovImm(b, 4, 0);
-    la64Emit(b, la64Jirl(0, 1, 0), "ret");
+    la64Tail(b);
+    asBufferFunctionEnd(b);
+    // __tx_thread_resume(a0＝入口存的 sp)。
+    asBufferBoundaryBegin(b, MODULE, "__tx_thread_resume", "stack-transition");
+    asBufferLabel(b, "__tx_thread_resume", 1);
+    la64Emit(b, la64R3(LA64_OR, 3, 4, 0), "move sp, a0");
+    la64Tail(b);
     asBufferFunctionEnd(b);
 }
 
-/// RISC-V LP64D：同龙芯，帧记录在进入时的 sp 下方（s0＝进入时的 sp），另存值槽窗口 s1。
+// RISC-V 的被调方保存寄存器（帧记录之外）：s1、s2–s11（x9、x18–x27）；fs0–fs11（f8、f9、f18–f27）。
+function rv64Saved(): List<int> {
+    const xs: List<int> = listNew();
+    listPush(xs, 9);
+    let r = 18;
+    while (r <= 27) { listPush(xs, r); r = r + 1; }
+    return xs;
+}
+function rv64FSaved(): List<int> {
+    const xs: List<int> = listNew();
+    listPush(xs, 8); listPush(xs, 9);
+    let r = 18;
+    while (r <= 27) { listPush(xs, r); r = r + 1; }
+    return xs;
+}
+
+// RISC-V 的帧（208 字节）：[sp+200] ra、[sp+192] s0（帧记录，s0＝进入时的 sp），[sp+184..96] s1–s11，[sp+88..0] fs0–fs11。
+function rv64Tail(b: Ref<StructuredBuffer>): void {
+    const fs = rv64FSaved();
+    let r = 11;
+    while (r >= 0) { rv64Mem(b, RV64_FLD, listGet(fs, r) catch 8, 2, 88 - 8 * r); r = r - 1; }
+    const xs = rv64Saved();
+    r = 10;
+    while (r >= 0) { rv64Mem(b, RV64_LD, listGet(xs, r) catch 9, 2, 184 - 8 * r); r = r - 1; }
+    rv64Mem(b, RV64_LD, 8, 2, 192);
+    rv64Mem(b, RV64_LD, 1, 2, 200);
+    rv64Emit(b, rv64I(RV64_ADDI, 2, 2, 208), "addi sp, sp, 208");
+    rv64MovImm(b, 10, 0);
+    rv64Emit(b, rv64I(RV64_JALR, 0, 1, 0), "ret");
+}
+
+/// RISC-V LP64D：同龙芯，a0＝记录。存 ra、s0–s11 与 fs0–fs11，sp 记进记录后调用，返回 NULL。
 export function rv64ThreadEntry(b: Ref<StructuredBuffer>): void {
     asBufferBoundaryBegin(b, MODULE, "__tx_thread_entry", "thread-entry");
     asBufferLabel(b, "__tx_thread_entry", 1);
-    rv64Emit(b, rv64I(RV64_ADDI, 2, 2, -32), "addi sp, sp, -32");
-    rv64Mem(b, RV64_SD, 1, 2, 24);
-    rv64Mem(b, RV64_SD, 8, 2, 16);
-    rv64Emit(b, rv64I(RV64_ADDI, 8, 2, 32), "addi s0, sp, 32");
-    rv64Mem(b, RV64_SD, 9, 2, 8);
+    rv64Emit(b, rv64I(RV64_ADDI, 2, 2, -208), "addi sp, sp, -208");
+    rv64Mem(b, RV64_SD, 1, 2, 200);
+    rv64Mem(b, RV64_SD, 8, 2, 192);
+    rv64Emit(b, rv64I(RV64_ADDI, 8, 2, 208), "addi s0, sp, 208");
+    const xs = rv64Saved();
+    let r = 0;
+    while (r < 11) { rv64Mem(b, RV64_SD, listGet(xs, r) catch 9, 2, 184 - 8 * r); r = r + 1; }
+    const fs = rv64FSaved();
+    r = 0;
+    while (r < 12) { rv64Mem(b, RV64_FSD, listGet(fs, r) catch 8, 2, 88 - 8 * r); r = r + 1; }
+    rv64Mem(b, RV64_SD, 2, 10, REC_ENTRY_SP);
     rv64Br(b, 1, "__tx_thread_main");
-    rv64Mem(b, RV64_LD, 9, 2, 8);
-    rv64Mem(b, RV64_LD, 8, 2, 16);
-    rv64Mem(b, RV64_LD, 1, 2, 24);
-    rv64Emit(b, rv64I(RV64_ADDI, 2, 2, 32), "addi sp, sp, 32");
-    rv64MovImm(b, 10, 0);
-    rv64Emit(b, rv64I(RV64_JALR, 0, 1, 0), "ret");
+    rv64Tail(b);
+    asBufferFunctionEnd(b);
+    // __tx_thread_resume(a0＝入口存的 sp)。
+    asBufferBoundaryBegin(b, MODULE, "__tx_thread_resume", "stack-transition");
+    asBufferLabel(b, "__tx_thread_resume", 1);
+    rv64Emit(b, rv64I(RV64_ADDI, 2, 10, 0), "mv sp, a0");
+    rv64Tail(b);
     asBufferFunctionEnd(b);
 }

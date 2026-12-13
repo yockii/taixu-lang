@@ -5,7 +5,8 @@
 #include <stdio.h>
 #include <sys/prctl.h>
 #include <sys/wait.h>
-/* The numbers bootstrap/selfhost/mcp_reaper_sys_linux{,_aarch64}.tx declare for each architecture. */
+/* mcp_reaper_sys_linux.tx declares these calls by name (prctl, getpid, waitid, wait4); the compiler resolves them from its
+ * syscall table, and the asserts below check that table's numbers against the kernel headers for each architecture. */
 #if defined(__x86_64__)
 _Static_assert(__NR_prctl == 157 && __NR_getpid == 39 && __NR_waitid == 247 && __NR_wait4 == 61, "x86_64 syscall ABI");
 #elif defined(__aarch64__)

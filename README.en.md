@@ -15,8 +15,9 @@ assembler or a linker.
 > compiling in new versions, and when a change is unavoidable the compiler reports it with a fix (see the
 > [compatibility policy](docs/compatibility.md), in Chinese). Please report problems in [Issues](https://github.com/yockii/taixu-lang/issues).
 >
-> The tutorial, language specification and AI guide are currently written in Chinese. Diagnostics, `taixu explain` and this
-> README are the starting points in English; the code samples below are self-explanatory.
+> This README is the only document in English so far. The tutorial, language specification and AI guide are in Chinese, and so
+> is the text of compiler diagnostics, `taixu explain` and the command-line help. Diagnostic codes and names such as
+> `3002 [sema:type_mismatch]` are stable English identifiers.
 
 ## Platforms
 
@@ -106,7 +107,7 @@ test "greet" {
 - **Tests live next to the code.** `test "name" { ... }` blocks are compiled only by `taixu test`.
 - **One way to format.** `taixu fmt` has no style options; the compiler and the language server use the same parser.
 
-Every diagnostic has a code. `taixu explain <code>` prints what it means and how to fix it, and
+Every diagnostic has a code. `taixu explain <code>` prints what it means and how to fix it (in Chinese for now), and
 `taixu changes --format=json` lists toolchain changes with machine-readable before/after rewrites.
 
 ### Networking
@@ -132,7 +133,7 @@ thread. `fetchRequestWith` sends requests with a body, and `std/fetch_download` 
 - `taixu mcp` gives AI agents tools to compile, run, test and debug. The language server and the MCP server only read files
   under their trust roots and never run project code without an explicit grant.
 - `taixu capabilities --format=json` describes the toolchain for automation; `taixu doc` generates API documentation.
-- `skill/taixu/SKILL.md` is a compact language guide written for AI coding agents.
+- `skill/taixu/SKILL.md` is a compact language guide written for AI coding agents (in Chinese).
 
 ## Documentation
 

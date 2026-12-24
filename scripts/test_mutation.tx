@@ -1,0 +1,608 @@
+// 编译器前端的变异测试（gate.tx 的 mutation 步）：把语料里的 .tx 按固定种子做记号级变异，逐个交给被测编译器 `build --lib`，
+// 查编译器自身出没出事。变异后的程序多数是错的——错程序该得到诊断，对的该编过；任何输入都不该让编译器自己崩溃。
+//
+// 判据（每个变异体一个新进程）：正常退出（退出码 0 或 1）且输出里没有编译器自身的运行期故障行（`位置: [runtime:…] …`，越界、
+// panic、栈溢出等）、没有内部错误诊断（`error 0: 内部错误…`）、没有超时。其余都算失败：变异后的源码留在副本目录里并另存一份
+// 进 <work>/crash/，打印文件名与故障首行；同一故障位置只算一种（distinct）。
+//
+// 变异（记号＝标识符、数字、不跨行的字符串、空白段、其余单个字符；每个变异体叠 1～3 次，1 次居多）：
+//   M0 删一个记号               M1 从某个记号起截断到文件尾      M2 两个记号对调
+//   M3 插入一个记号（括号、标点、关键字等固定词表）               M4 一个标识符换成文件里另一个标识符
+//   M5 删一行                   M6 把一行复制到另一处            M7 删掉开括号之后的一段（至多 11 个记号）
+//   M8 删连续 1～5 个记号
+// 变异序列只由种子、文件的相对路径与该文件的内容决定（每个文件一个独立的伪随机序列，scripts/test_random.tx 的 MT19937），
+// 同样的输入得同样的变异集；增删别的文件不影响它。输入目录先整份复制到 <work>/src/，变异体写在副本里原文件的旁边
+// （zzmut<序号>_<原名>），相对导入照常解析到未变异的兄弟文件；原处的文件不动。
+//
+//   taixu run --toolchain scripts/test_mutation.tx --compiler <taixu> --work <目录> [--full] [--seed N] [--per-file K] [--jobs N]
+//       [--dirs 目录,目录,…] [--timeout-sec S] [--root <仓库>]
+//   --per-file  每个文件的变异体个数。缺省 8（门里的档）；--full 为 30（发版前与浸泡的档）。
+//   --seed      种子（0～2147483647，缺省 1）。换种子即换一整套变异体。
+//   --jobs      同时运行的编译器进程数（缺省 4）。
+//   --dirs      输入目录（相对仓库根、逗号分隔；缺省 DIRS）。递归取其中的 .tx。
+//   --timeout-sec 单个变异体的时限（缺省 60 秒；正常的不到 1 秒）。
+//
+// 规模与耗时（M1、16 GB、--jobs 4，语料 566 个文件，机器上另有别的负载时测）：缺省档 566×8＝4,528 个变异体 33～38 秒；
+// --full 566×30＝16,980 个约 2 分 10 秒（三个种子实测 129～133 秒）。
+import { absolute, baseOf, copyFile, deleteTree, dirOf, join, kindOf, mkdirs, nat, parseDigits, readBytes, removeTree } from "./build_lib";
+import { osRealPath } from "./build_os";
+import { lossyText } from "./check_lib";
+import { Job, Raw, runPool } from "./test_lib";
+import { Rng, rngBelow, rngNew } from "./test_random";
+import { contains, headChars, indexOf, sorted, strip } from "./test_text";
+
+const SEC: int = 1000000000;
+const DIRS: string = "tests/cases,tests/nrt-cases,examples,tests/ana,tests/lsp,tests/debug";
+const PER_FILE_GATE: int = 8;
+const PER_FILE_FULL: int = 30;
+const DRAIN_NS: int = 5 * SEC;
+const MAX_OUTPUT: int = 262144;
+// 每批这么多个变异体一起进子进程池（写盘、运行、判定、清理按批做，内存里不攒全量）。
+const CHUNK: int = 128;
+// M3 插入的词表。
+const VOCAB: []string = ["(", ")", "{", "}", "[", "]", ",", ";", ":", "<", ">", "?", ".", "=", "=>", "catch", "??", "await", "async", "return",
+    "import", "export", "struct", "enum", "function", "let", "const", "for", "in", "is", "as", "new", "None", "0", "\"\"", "x"];
+
+struct Opts {
+    compiler: string,
+    work: string,
+    root: string,
+    seed: int,
+    perFile: int,
+    jobs: int,
+    dirs: string,
+    timeoutSec: int,
+    full: bool,
+}
+
+// 一个待跑的变异体。
+struct Mutant {
+    rel: string,
+    k: int,
+    text: string,
+}
+
+struct State {
+    o: Ref<Opts>,
+    pending: List<Mutant>,
+    ran: int,
+    failed: int,
+    // 故障首行（去掉变异体各自的路径）→ 次数；首例的文件名。
+    kinds: Map<string, int>,
+    first: Map<string, string>,
+}
+
+function noNames(): List<string> {
+    const xs: List<string> = listNew();
+    return xs;
+}
+
+function endsTx(n: string): bool {
+    return len(n) > 3 && (byteTryAt(n, len(n) - 3) catch 0) == 46 && (byteTryAt(n, len(n) - 2) catch 0) == 116
+    && (byteTryAt(n, len(n) - 1) catch 0) == 120;
+}
+
+// base 下 rel 目录里的全部 .tx（递归，相对 base、正斜杠）。
+function rglob(base: string, rel: string, out: List<string>): void {
+    const dir = join(base, rel);
+    const names = localListDir(nat(dir), "") catch noNames();
+    for (n in names) {
+        const k = localEntryKind(nat(dir), n);
+        if (k == 2) {
+            rglob(base, rel + "/" + n, out);
+        } else if (k == 1 && endsTx(n)) {
+            listPush(out, rel + "/" + n);
+        }
+    }
+}
+
+// 把 from 目录整份复制到 to（普通文件与子目录；链接等不复制）。
+function copyTree(from: string, to: string): bool {
+    if (!mkdirs(to)) {
+        return false;
+    }
+    let ok = true;
+    const names = localListDir(nat(from), "") catch noNames();
+    for (n in names) {
+        const k = localEntryKind(nat(from), n);
+        if (k == 2) {
+            if (!copyTree(join(from, n), join(to, n))) {
+                ok = false;
+            }
+        } else if (k == 1) {
+            if (!copyFile(join(from, n), join(to, n), false)) {
+                ok = false;
+            }
+        }
+    }
+    return ok;
+}
+
+// ---- 记号 ----
+
+function isIdentStart(c: int): bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95;
+}
+
+function isDigit(c: int): bool {
+    return c >= 48 && c <= 57;
+}
+
+function isBlank(c: int): bool {
+    return c == 32 || c == 9 || c == 10 || c == 13 || c == 11 || c == 12;
+}
+
+// 记号的起止（字节位置，[st, en)）。
+struct Toks {
+    st: List<int>,
+    en: List<int>,
+}
+
+function at(xs: List<int>, i: int): int {
+    return listTryGet(xs, i) catch 0;
+}
+
+// 字符串记号的结束位置：从开引号 i 起到配对的引号（反斜杠转义下一个字节），不跨行；没有配对的引号得 −1。
+function stringEnd(s: string, i: int, n: int): int {
+    let j = i + 1;
+    while (j < n) {
+        const c = byteTryAt(s, j) catch 0;
+        if (c == 34) {
+            return j + 1;
+        }
+        if (c == 10) {
+            return -1;
+        }
+        if (c == 92) {
+            if (j + 1 >= n) {
+                return -1;
+            }
+            j = j + 2;
+        } else {
+            j = j + 1;
+        }
+    }
+    return -1;
+}
+
+function tokenize(s: string): Toks {
+    const t = Toks { st: listNew(), en: listNew() };
+    const n = len(s);
+    let i = 0;
+    while (i < n) {
+        const c = byteTryAt(s, i) catch 0;
+        let j = i + 1;
+        if (isIdentStart(c)) {
+            while (j < n && (isIdentStart(byteTryAt(s, j) catch 0) || isDigit(byteTryAt(s, j) catch 0))) {
+                j = j + 1;
+            }
+        } else if (isDigit(c)) {
+            while (j < n && isDigit(byteTryAt(s, j) catch 0)) {
+                j = j + 1;
+            }
+            if (j + 1 < n && (byteTryAt(s, j) catch 0) == 46 && isDigit(byteTryAt(s, j + 1) catch 0)) {
+                j = j + 2;
+                while (j < n && isDigit(byteTryAt(s, j) catch 0)) {
+                    j = j + 1;
+                }
+            }
+        } else if (c == 34) {
+            const e = stringEnd(s, i, n);
+            if (e > 0) {
+                j = e;
+            }
+        } else if (isBlank(c)) {
+            while (j < n && isBlank(byteTryAt(s, j) catch 0)) {
+                j = j + 1;
+            }
+        } else if (c >= 128) {
+            // 一个多字节字符算一个记号（不把 UTF-8 序列拆开）。
+            while (j < n && ((byteTryAt(s, j) catch 0) & 192) == 128) {
+                j = j + 1;
+            }
+        }
+        listPush(t.st, i);
+        listPush(t.en, j);
+        i = j;
+    }
+    return t;
+}
+
+function tokText(s: string, t: Toks, i: int): string {
+    return strSlice(s, at(t.st, i), at(t.en, i));
+}
+
+// 各行的起始位置（行以 \n 结束；末尾没有换行的残行也算一行）。
+function lineStarts(s: string): List<int> {
+    const out: List<int> = listNew();
+    const n = len(s);
+    let i = 0;
+    listPush(out, 0);
+    while (i < n) {
+        if ((byteTryAt(s, i) catch 0) == 10 && i + 1 < n) {
+            listPush(out, i + 1);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+function lineEnd(s: string, ls: List<int>, k: int): int {
+    if (k + 1 < listLen(ls)) {
+        return at(ls, k + 1);
+    }
+    return len(s);
+}
+
+// ---- 变异 ----
+
+// 对 s 做一次变异。记号少于 4 个的不动。
+function mutateOnce(s: string, r: Ref<Rng>): string {
+    const t = tokenize(s);
+    const n = listLen(t.st);
+    if (n < 4) {
+        return s;
+    }
+    const total = len(s);
+    const m = rngBelow(r, 9);
+    const i = rngBelow(r, n);
+    if (m == 0) {
+        return strSlice(s, 0, at(t.st, i)) + strSlice(s, at(t.en, i), total);
+    }
+    if (m == 1) {
+        return strSlice(s, 0, at(t.st, i));
+    }
+    if (m == 2) {
+        const j = rngBelow(r, n);
+        if (i == j) {
+            return s;
+        }
+        let a = i;
+        let b = j;
+        if (a > b) {
+            a = j;
+            b = i;
+        }
+        return strSlice(s, 0, at(t.st, a)) + tokText(s, t, b) + strSlice(s, at(t.en, a), at(t.st, b)) + tokText(s, t, a)
+        + strSlice(s, at(t.en, b), total);
+    }
+    if (m == 3) {
+        const word = VOCAB[rngBelow(r, len(VOCAB))];
+        return strSlice(s, 0, at(t.st, i)) + word + strSlice(s, at(t.st, i), total);
+    }
+    if (m == 4) {
+        const ids: List<int> = listNew();
+        let k = 0;
+        while (k < n) {
+            if (isIdentStart(byteTryAt(s, at(t.st, k)) catch 0)) {
+                listPush(ids, k);
+            }
+            k = k + 1;
+        }
+        if (listLen(ids) == 0) {
+            return s;
+        }
+        const a = at(ids, rngBelow(r, listLen(ids)));
+        const b = at(ids, rngBelow(r, listLen(ids)));
+        return strSlice(s, 0, at(t.st, a)) + tokText(s, t, b) + strSlice(s, at(t.en, a), total);
+    }
+    if (m == 5) {
+        const ls = lineStarts(s);
+        const k = rngBelow(r, listLen(ls));
+        return strSlice(s, 0, at(ls, k)) + strSlice(s, lineEnd(s, ls, k), total);
+    }
+    if (m == 6) {
+        const ls = lineStarts(s);
+        const k = rngBelow(r, listLen(ls));
+        const p = rngBelow(r, listLen(ls));
+        let line = strSlice(s, at(ls, k), lineEnd(s, ls, k));
+        if (len(line) == 0 || (byteTryAt(line, len(line) - 1) catch 0) != 10) {
+            line = line + "\n";
+        }
+        return strSlice(s, 0, at(ls, p)) + line + strSlice(s, at(ls, p), total);
+    }
+    if (m == 7) {
+        const opens: List<int> = listNew();
+        let k = 0;
+        while (k < n) {
+            const c = byteTryAt(s, at(t.st, k)) catch 0;
+            if (c == 40 || c == 91 || c == 123 || c == 60) {
+                listPush(opens, k);
+            }
+            k = k + 1;
+        }
+        if (listLen(opens) == 0) {
+            return s;
+        }
+        const a = at(opens, rngBelow(r, listLen(opens)));
+        let b = a + 1 + rngBelow(r, 12);
+        let to = total;
+        if (b < n) {
+            to = at(t.st, b);
+        }
+        return strSlice(s, 0, at(t.en, a)) + strSlice(s, to, total);
+    }
+    let j = i + 1 + rngBelow(r, 5);
+    let to = total;
+    if (j < n) {
+        to = at(t.st, j);
+    }
+    return strSlice(s, 0, at(t.st, i)) + strSlice(s, to, total);
+}
+
+// 一个变异体：叠 1～3 次变异（五种取法里三种是 1 次）。
+function mutant(s: string, r: Ref<Rng>): string {
+    const pick = rngBelow(r, 5);
+    let times = 1;
+    if (pick == 3) {
+        times = 2;
+    } else if (pick == 4) {
+        times = 3;
+    }
+    let out = s;
+    let i = 0;
+    while (i < times) {
+        out = mutateOnce(out, r);
+        i = i + 1;
+    }
+    return out;
+}
+
+// 文件的伪随机种子：种子在高位，相对路径的 FNV-1a（32 位）在低位。
+function fileSeed(seed: int, rel: string): int {
+    let h = 2166136261;
+    let i = 0;
+    while (i < len(rel)) {
+        h = ((h ^ (byteTryAt(rel, i) catch 0)) * 16777619) & 4294967295;
+        i = i + 1;
+    }
+    return seed * 4294967296 + h;
+}
+
+// ---- 判定 ----
+
+// 编译器自身的运行期故障行：`位置: [runtime:种类] 说明`，位置里没有空格（诊断行的位置之后是 error／warning，不会是方括号）。
+function trapLine(line: string): bool {
+    const k = indexOf(line, ": [runtime:");
+    if (k <= 0) {
+        return false;
+    }
+    return indexOf(strSlice(line, 0, k), " ") < 0;
+}
+
+// "" 为通过；否则是故障首行（或原因）。
+function verdict(r: Ref<Raw>, timeoutSec: int): string {
+    if (r.code == -2) {
+        return "起不了编译器：" + strip(lossyText(r.err));
+    }
+    if (r.timedOut) {
+        return "超时（" + toStr(timeoutSec) + " 秒）";
+    }
+    const text = lossyText(r.out) + "\n" + lossyText(r.err);
+    let last = "";
+    for (line in strSplit(text, "\n")) {
+        if (trapLine(line)) {
+            return strip(line);
+        }
+        if (contains(line, ": error 0: ")) {
+            return strip(line);
+        }
+        if (len(strip(line)) > 0) {
+            last = strip(line);
+        }
+    }
+    if (r.code != 0 && r.code != 1) {
+        return "退出码 " + toStr(r.code) + "：" + headChars(last, 160);
+    }
+    return "";
+}
+
+// 故障的归类键：去掉变异体自己的路径（内部错误诊断行以变异体的文件名开头）。
+function kindKey(line: string): string {
+    const k = indexOf(line, ": error 0: ");
+    if (k >= 0) {
+        return strSlice(line, k + 2, len(line));
+    }
+    return line;
+}
+
+function flush(st: Ref<State>): void {
+    const o = st.o;
+    const jobs: List<Job> = listNew();
+    const outs: List<string> = listNew();
+    const files: List<string> = listNew();
+    let i = 0;
+    for (m in st.pending) {
+        const out = join(o.work, "run/" + toStr(st.ran + i));
+        mkdirs(out);
+        const dir = join(o.work, "src/" + dirOf(m.rel));
+        const file = join(dir, "zzmut" + toStr(st.ran + i) + "_" + baseOf(m.rel));
+        writeFile(nat(file), m.text) catch (e) {};
+        const args: List<string> = listNew();
+        listPush(args, "build");
+        listPush(args, "--lib");
+        listPush(args, nat(file));
+        listPush(args, "--out");
+        listPush(args, nat(out));
+        listPush(jobs, Job { exe: o.compiler, args: args, cwd: nat(dir) });
+        listPush(outs, out);
+        listPush(files, file);
+        i = i + 1;
+    }
+    const results = runPool(jobs, o.jobs, o.timeoutSec * SEC, DRAIN_NS, MAX_OUTPUT);
+    i = 0;
+    for (m in st.pending) {
+        const r = listTryGet(results, i) catch new Raw { code: -2, out: bytesNew(0), err: bytesNew(0), timedOut: false };
+        const why = verdict(r, o.timeoutSec);
+        if (len(why) > 0) {
+            st.failed = st.failed + 1;
+            const name = "s" + toStr(o.seed) + "-" + toStr(st.ran + i) + "-k" + toStr(m.k) + "-" + baseOf(m.rel);
+            mkdirs(join(o.work, "crash"));
+            writeFile(nat(join(o.work, "crash/" + name)), m.text) catch (e) {};
+            const key = kindKey(why);
+            mapSet(st.kinds, key, (mapGet(st.kinds, key) ?? 0) + 1);
+            if (!mapHas(st.first, key)) {
+                mapSet(st.first, key, name);
+            }
+            print("FAIL " + m.rel + " #" + toStr(m.k) + " → crash/" + name + "（原位 " + (listTryGet(files, i) catch "") + "）："
+                + headChars(why, 300));
+        } else {
+            removeFile(nat(listTryGet(files, i) catch "")) catch (e) {};
+        }
+        deleteTree(listTryGet(outs, i) catch "");
+        i = i + 1;
+    }
+    st.ran = st.ran + listLen(st.pending);
+    st.pending = listNew();
+}
+
+function usage(): string {
+    return "用法：taixu run --toolchain scripts/test_mutation.tx --compiler <taixu> --work <目录> [--full] [--seed N] [--per-file K] [--jobs N]"
+    + " [--dirs 目录,目录,…] [--timeout-sec S] [--root <仓库>]";
+}
+
+function parseOpts(argv: []string): Ref<Opts> | Error {
+    const o = new Opts { compiler: "", work: "", root: "", seed: 1, perFile: -1, jobs: 4, dirs: DIRS, timeoutSec: 60, full: false };
+    let i = 0;
+    while (i < len(argv)) {
+        const a = argv[i];
+        if (a == "--full") {
+            o.full = true;
+            i = i + 1;
+            continue;
+        }
+        if (i + 1 >= len(argv)) {
+            return err("缺值或未知参数：" + a + "\n" + usage());
+        }
+        const v = argv[i + 1];
+        if (a == "--compiler") {
+            o.compiler = v;
+        } else if (a == "--work") {
+            o.work = v;
+        } else if (a == "--root") {
+            o.root = v;
+        } else if (a == "--dirs") {
+            o.dirs = v;
+        } else if (a == "--seed") {
+            o.seed = parseDigits(v);
+        } else if (a == "--per-file") {
+            o.perFile = parseDigits(v);
+            if (o.perFile < 0) {
+                return err("--per-file 须为非负整数\n" + usage());
+            }
+        } else if (a == "--jobs") {
+            o.jobs = parseDigits(v);
+        } else if (a == "--timeout-sec") {
+            o.timeoutSec = parseDigits(v);
+        } else {
+            return err("未知参数：" + a + "\n" + usage());
+        }
+        i = i + 2;
+    }
+    if (len(o.compiler) == 0 || len(o.work) == 0) {
+        return err(usage());
+    }
+    if (o.seed < 0 || o.seed > 2147483647) {
+        return err("--seed 须在 0～2147483647\n" + usage());
+    }
+    if (o.jobs < 1 || o.jobs > 64) {
+        return err("--jobs 须在 1～64\n" + usage());
+    }
+    if (o.timeoutSec < 1 || o.timeoutSec > 3600) {
+        return err("--timeout-sec 须在 1～3600\n" + usage());
+    }
+    if (len(o.dirs) == 0) {
+        return err("--dirs 不能为空\n" + usage());
+    }
+    if (o.perFile < 0) {
+        o.perFile = PER_FILE_GATE;
+        if (o.full) {
+            o.perFile = PER_FILE_FULL;
+        }
+    }
+    return o;
+}
+
+function run(argv: []string): int | Error {
+    const o = parseOpts(argv)?;
+    if (len(o.root) == 0) {
+        o.root = currentDir() catch ".";
+    }
+    o.root = osRealPath(absolute(nat(o.root)));
+    o.compiler = osRealPath(absolute(nat(o.compiler)));
+    const w = absolute(nat(o.work));
+    if (kindOf(w) != 0) {
+        removeTree(w);
+    }
+    if (!mkdirs(w)) {
+        return err("建不了工作目录：" + o.work);
+    }
+    o.work = osRealPath(w);
+    const files: List<string> = listNew();
+    for (d in strSplit(o.dirs, ",")) {
+        if (len(d) == 0) {
+            return err("--dirs 里有空项\n" + usage());
+        }
+        if (kindOf(join(o.root, d)) != 2) {
+            return err("输入目录不存在：" + d);
+        }
+        rglob(o.root, d, files);
+    }
+    const rels = sorted(files);
+    if (listLen(rels) == 0) {
+        return err("输入目录里没有 .tx：" + o.dirs);
+    }
+    for (d in strSplit(o.dirs, ",")) {
+        if (!copyTree(join(o.root, d), join(o.work, "src/" + d))) {
+            return err("复制不了输入目录：" + d);
+        }
+    }
+    const began = monoNs();
+    const st = new State { o: o, pending: listNew(), ran: 0, failed: 0, kinds: mapNew(), first: mapNew() };
+    let used = 0;
+    for (rel in rels) {
+        const b = readBytes(join(o.root, rel)) catch bytesNew(0);
+        // 不是合法 UTF-8 的夹具（故意的坏输入）不参与变异。
+        const src = bytesToStr(b) catch "";
+        if (len(src) == 0) {
+            continue;
+        }
+        used = used + 1;
+        const r = rngNew(fileSeed(o.seed, rel));
+        let k = 0;
+        while (k < o.perFile) {
+            listPush(st.pending, Mutant { rel: rel, k: k, text: mutant(src, r) });
+            k = k + 1;
+            if (listLen(st.pending) >= CHUNK) {
+                flush(st);
+            }
+        }
+    }
+    if (listLen(st.pending) > 0) {
+        flush(st);
+    }
+    deleteTree(join(o.work, "run"));
+    const secs = (monoNs() - began) / SEC;
+    for (key in sorted(mapKeys(st.kinds))) {
+        print("KIND " + toStr(mapGet(st.kinds, key) ?? 0) + " × " + headChars(key, 200) + " | 首例 crash/" + (mapGet(st.first, key) ?? ""));
+    }
+    let verdictWord = "PASS";
+    if (st.failed > 0) {
+        verdictWord = "FAIL";
+    }
+    print("SUMMARY " + verdictWord + " mutation: " + toStr(st.ran) + " checks, " + toStr(st.failed) + " failed (distinct "
+        + toStr(listLen(mapKeys(st.kinds))) + "; files " + toStr(used) + ", per-file " + toStr(o.perFile) + ", seed " + toStr(o.seed) + ", jobs "
+        + toStr(o.jobs) + ", " + toStr(secs) + " s)");
+    if (st.failed > 0) {
+        print("复现：<taixu> build --lib <原位路径> --out <目录>（有相对导入的须用原位路径，兄弟文件在旁边）");
+        return 1;
+    }
+    return 0;
+}
+
+function main(argv: []string): int {
+    return run(argv) catch (e) {
+        eprint("test_mutation: " + e.message);
+        return 1;
+    };
+}

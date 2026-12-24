@@ -1,0 +1,155 @@
+// 分配器与槽表的就地快路径（rtfn 写）：可移植版内核里构造、归零、取块还块共用的几段。各段只在分配器与槽表都是可移植版、
+// 且不是页堆内核时使用（runtime_memory_gen.tx 的 fastInline）；布局同 kernel_alloc_generic.tx 与 store_slots_generic.tx。
+// 局部名由调用方给出；这些段都不发调用，用它们的函数仍可作无帧叶函数。
+import { StructuredBuffer, asBufferSection, asBufferAlign, asBufferLabel, asBufferByte } from "./assemble";
+import { RtFn, RtOp, L, I, A, G } from "./rtfn_base";
+import { rtSet, rtOp, rtShift, rtLoad, rtStore, rtJump, rtLabel, rtIf, rtIf32, rtIndex, rtLoadX, rtStoreX, rtTail1, rtTailList, rtRetVoid } from "./rtfn";
+import { TB_MEM_STATE } from "./thread_block_abi";
+
+/// 小块块头长度的上限：小块的数据尺寸 ≤ 16384，大块的总长 ≥ 20480。
+export const SMALL_HEAD_MAX: int = 16400;
+/// 尺寸类表覆盖的最大数据尺寸；更大的小块逐档翻倍求档。
+export const CLASS_TABLE_MAX: int = 1024;
+/// 槽表链项的“在用”值与空闲链头的“无”（同 store_slots_generic.tx）。
+export const SLOT_IN_USE: int = 4294967294;
+export const SLOT_NONE: int = 4294967295;
+/// 释放表项时打的毒 0xABAB…（同 nrt.tx 的 __tx_nrt_free_slot）。
+export const SLOT_POISON: int = -6076574518398440533;
+
+/// 尺寸类表 __tx_nrt_size_class：第 i 项（i＝向上取整的 need/16，0..64）是 u32，低 16 位为数据尺寸，高 16 位为空闲链头在
+/// TB_MEM_STATE 起的字节偏移。
+export function sizeClassTable(b: Ref<StructuredBuffer>): void {
+    asBufferSection(b, 1, 1);
+    asBufferAlign(b, 2, 1);
+    asBufferLabel(b, "__tx_nrt_size_class", 1);
+    let i = 0;
+    while (i * 16 <= CLASS_TABLE_MAX) {
+        let ds = 16;
+        let off = 0;
+        while (ds < i * 16) { ds = ds * 2; off = off + 8; }
+        asBufferByte(b, ds % 256, 1);
+        asBufferByte(b, ds / 256, 1);
+        asBufferByte(b, off, 1);
+        asBufferByte(b, 0, 1);
+        i = i + 1;
+    }
+    asBufferSection(b, 0, 1);
+}
+
+/// 从本线程的空闲链取一块：成功时 v＝用户指针，链空转 empty（什么也没改）。units＝向上取整的 need/16，须在 1..64。
+/// x、fl 是临时局部。
+export function blockPop(f: Ref<RtFn>, v: string, units: string, x: string, fl: string, empty: string): void {
+    rtLoadX(f, x, A("__tx_nrt_size_class"), L(units), 2, 4);
+    rtShift(f, fl, L(x), "shr", 16);
+    rtOp(f, fl, L(fl), "add", A("__tx_nrt_tb"));
+    rtLoad(f, v, L(fl), TB_MEM_STATE, 8);
+    rtIf(f, L(v), "eq", I(0), empty);
+    rtOp(f, x, L(x), "and", I(65535));
+    rtLoad(f, units, L(v), 0, 8);
+    rtStore(f, L(fl), TB_MEM_STATE, L(units), 8);
+    rtStore(f, L(v), 0, L(x), 8);
+    rtOp(f, v, L(v), "add", I(16));
+}
+
+/// 小块 v 推回本线程的空闲链；块头长度超过尺寸类表（含大块）时转 other（什么也没改）。x、fl 是临时局部。
+export function blockPush(f: Ref<RtFn>, v: string, x: string, fl: string, other: string): void {
+    rtOp(f, v, L(v), "sub", I(16));
+    rtLoad(f, x, L(v), 0, 8);
+    rtIf(f, L(x), "ugt", I(CLASS_TABLE_MAX), other);
+    rtShift(f, x, L(x), "shr", 4);
+    rtLoadX(f, x, A("__tx_nrt_size_class"), L(x), 2, 4);
+    rtShift(f, x, L(x), "shr", 16);
+    rtOp(f, fl, A("__tx_nrt_tb"), "add", L(x));
+    rtLoad(f, x, L(fl), TB_MEM_STATE, 8);
+    rtStore(f, L(v), 0, L(x), 8);
+    rtStore(f, L(fl), TB_MEM_STATE, L(v), 8);
+}
+
+/// 看能就地取到的槽号：idx＝空闲链头，链空时取还没用过的下一个（“已用”，小于容量才行），两者都没有转 empty。什么也不改；随后
+/// 由 slotTake 取走。st＝槽表状态地址，y 是临时局部，g 是标号前缀。
+export function slotPeek(f: Ref<RtFn>, st: string, idx: string, y: string, g: string, empty: string): void {
+    rtLoad(f, idx, L(st), 32, 8);
+    rtIf32(f, L(idx), "ne", I(SLOT_NONE), g + "seen");
+    rtLoad(f, idx, L(st), 16, 8);
+    rtLoad(f, y, L(st), 24, 8);
+    rtIf(f, L(idx), "uge", L(y), empty);
+    rtLabel(f, g + "seen");
+}
+
+/// 取走 slotPeek 看到的 idx（同 __tx_native_slots_acquire_v2 的取链头与追加两路）：链项置在用、计数置 1。空闲链上的号都小于
+/// “已用”，相等即是追加。x、y 是临时局部，g 是标号前缀。
+export function slotTake(f: Ref<RtFn>, st: string, idx: string, x: string, y: string, g: string): void {
+    rtLoad(f, x, L(st), 8, 8);
+    rtIndex(f, x, L(x), L(idx), 2);
+    rtLoad(f, y, L(st), 16, 8);
+    rtIf(f, L(idx), "ne", L(y), g + "pop");
+    rtOp(f, y, L(y), "add", I(1));
+    rtStore(f, L(st), 16, L(y), 8);
+    rtJump(f, g + "live");
+    rtLabel(f, g + "pop");
+    rtLoad(f, y, L(x), 0, 4);
+    rtStore(f, L(st), 32, L(y), 8);
+    rtLoad(f, y, L(st), 40, 8);
+    rtOp(f, y, L(y), "sub", I(1));
+    rtStore(f, L(st), 40, L(y), 8);
+    rtLabel(f, g + "live");
+    rtStore(f, L(x), 0, I(SLOT_IN_USE), 4);
+    rtLoad(f, x, L(st), 0, 8);
+    rtStoreX(f, L(x), L(idx), 2, I(1), 4);
+}
+
+/// 核对槽 idx 在用且计数为 0（否则转 bad，什么也没改），e＝链项地址。st＝槽表状态地址，x 是临时局部。
+export function slotCheck(f: Ref<RtFn>, st: string, idx: string, e: string, x: string, bad: string): void {
+    rtLoad(f, x, L(st), 0, 8);
+    rtLoadX(f, x, L(x), L(idx), 2, 4);
+    rtIf(f, L(x), "ne", I(0), bad);
+    rtLoad(f, e, L(st), 8, 8);
+    rtIndex(f, e, L(e), L(idx), 2);
+    rtLoad(f, x, L(e), 0, 4);
+    rtIf32(f, L(x), "ne", I(SLOT_IN_USE), bad);
+}
+
+/// 表项 o 打毒并把槽挂回空闲链（同 __tx_nrt_free_slot，核对已由 slotCheck 做过；e＝链项地址）。x 是临时局部。
+export function slotPush(f: Ref<RtFn>, st: string, idx: string, o: string, e: string, x: string): void {
+    rtSet(f, x, I(SLOT_POISON));
+    rtStore(f, L(o), 16, L(x), 4);
+    let at = 24;
+    while (at < 72) { rtStore(f, L(o), at, L(x), 8); at = at + 8; }
+    rtLoad(f, x, L(st), 32, 8);
+    rtStore(f, L(e), 0, L(x), 4);
+    rtStore(f, L(st), 32, L(idx), 8);
+    rtLoad(f, x, L(st), 40, 8);
+    rtOp(f, x, L(x), "add", I(1));
+    rtStore(f, L(st), 40, L(x), 8);
+}
+
+/// o＝槽 idx（已是零扩展的 u32）的表项地址：对象区 + idx × 72。x 是临时局部。
+export function slotObject(f: Ref<RtFn>, st: string, o: string, idx: string, x: string): void {
+    rtIndex(f, o, L(idx), L(idx), 3);
+    rtLoad(f, x, L(st), 48, 8);
+    rtIndex(f, o, L(x), L(o), 3);
+}
+
+/// 把持有所有权的 {tag, idx} 写进值槽 p，放掉旧值（先写后放，旧值归零时尾跳 __tx_zero_dispatch）并返回。c、x、y 是临时局部，
+/// g 是标号前缀。
+export function storeOwned(f: Ref<RtFn>, p: string, tag: Ref<RtOp>, idx: string, c: string, x: string, y: string, g: string): void {
+    rtLoad(f, x, L(p), 0, 1);
+    rtLoad(f, c, L(p), 8, 4);
+    rtStore(f, L(p), 0, tag, 8);
+    rtStore(f, L(p), 8, L(idx), 8);
+    rtLoadX(f, x, A("__tx_is_heapref"), L(x), 0, 1);
+    rtIf(f, L(x), "eq", I(0), g + "kept");
+    rtLoad(f, y, G("__tx_nrt_slots"), 0, 8);
+    rtLoadX(f, x, L(y), L(c), 2, 4);
+    rtIf32(f, L(x), "lt", I(0), g + "kept");
+    rtOp(f, x, L(x), "sub", I(1));
+    rtStoreX(f, L(y), L(c), 2, L(x), 4);
+    rtIf32(f, L(x), "eq", I(0), g + "zero");
+    rtIf32(f, L(x), "lt", I(0), g + "over");
+    rtLabel(f, g + "kept");
+    rtRetVoid(f);
+    rtLabel(f, g + "zero");
+    rtTail1(f, "__tx_zero_dispatch", L(c));
+    rtLabel(f, g + "over");
+    rtTailList(f, "__tx_rc_over_release", listNew());
+}

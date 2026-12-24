@@ -1,0 +1,686 @@
+// ============================================================================
+// engine/shape —— 整数形状光栅的前半：轮廓（1/256 像素定点的多边形）的构建、曲线展平与描边；轮廓到覆盖率区间、混合落面
+// 在 engine/shape_raster。设计见本仓第三、四节。
+//
+// - 覆盖率按格累积（FreeType 灰度光栅的做法）：每格记 cover（纵向穿越量）与 area（cover 乘两端格内横坐标之和），
+//   每行独立；扫描时格的覆盖值为 |c·512 − area| >> 9（c 为本行到该格为止的 cover 累计），两格之间为 |c|，256 为满。
+// - 非零规则钳到 256；奇偶规则取 v & 511，超过 256 取 512 − v。8 位覆盖率为 (v·255 + 128) >> 8；关抗锯齿时 v ≥ 128 记满。
+// - 全程 64 位整数；交点按精确有理数四舍五入到 1/256 像素（与从哪个端点算起无关，镜像的边取整一致），开方为整数牛顿迭代。坐标钳到 ±2^28（约 ±100 万像素）。
+// - 描边拆成凸块（段、连接、端帽），各块取同一走向、相邻块共用精确相同的顶点，进同一个覆盖率缓冲，非零合并，一次混合。
+// ============================================================================
+
+const ONE: int = 256;
+const LIM: int = 268435456;
+const FULL: int = 262144; // 伪角度一整圈（四个象限各 65536）
+
+/// 轮廓：点为 1/256 像素定点，按子轮廓分段；closed 只影响描边（填充时每个子轮廓都按闭合处理）。
+export struct Outline {
+    xy: List<int>,
+    starts: List<int>,
+    closed: List<bool>,
+}
+
+/// 光栅结果：轮廓的物理像素包围盒（向外取整，已与面和裁剪求交；空时 w、h 为 0），即本次可能改动的像素范围。
+export struct Box {
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+}
+
+// —— 整数工具 ——
+
+/// 向下取整的除法（b 不为 0）。
+export function floorDiv(a: int, b: int): int {
+    const q: int = a / b;
+    if (a % b != 0 && ((a < 0) != (b < 0))) {
+        return q - 1;
+    }
+    return q;
+}
+
+/// 四舍五入（半数向大）的除法。
+export function roundDiv(a: int, b: int): int {
+    if (b < 0) {
+        return floorDiv(-2 * a - b, -2 * b);
+    }
+    return floorDiv(2 * a + b, 2 * b);
+}
+
+/// ⌊√n⌋（n ≤ 0 得 0）。
+export function isqrt(n: int): int {
+    if (n <= 0) {
+        return 0;
+    }
+    let x: int = n;
+    if (n > 4) {
+        // 起点取不小于 √n 的 2 的幂，牛顿迭代单调下降到 ⌊√n⌋。
+        let b: int = 1;
+        while (b * b < n && b < 3037000499) {
+            b = b * 2;
+        }
+        x = b;
+    }
+    let y: int = (x + n / x) / 2;
+    while (y < x) {
+        x = y;
+        y = (x + n / x) / 2;
+    }
+    return x;
+}
+
+/// 绝对值。
+export function absI(v: int): int {
+    if (v < 0) {
+        return -v;
+    }
+    return v;
+}
+
+/// 较小者。
+export function minI(a: int, b: int): int {
+    if (a < b) {
+        return a;
+    }
+    return b;
+}
+
+/// 较大者。
+export function maxI(a: int, b: int): int {
+    if (a > b) {
+        return a;
+    }
+    return b;
+}
+
+function clampC(v: int): int {
+    if (v < -LIM) {
+        return -LIM;
+    }
+    if (v > LIM) {
+        return LIM;
+    }
+    return v;
+}
+
+// —— 轮廓构建 ——
+
+export function olNew(): Outline {
+    return { xy: listNew(), starts: listNew(), closed: listNew() };
+}
+
+/// 开一个子轮廓。
+export function olMove(o: Outline, x: int, y: int): void {
+    listPush(o.starts, listLen(o.xy) / 2);
+    listPush(o.closed, false);
+    listPush(o.xy, clampC(x));
+    listPush(o.xy, clampC(y));
+}
+
+/// 连到 (x, y)；与当前点相同时不加点；还没有子轮廓时等于 olMove。
+export function olLine(o: Outline, x: int, y: int): void {
+    if (listLen(o.starts) == 0) {
+        olMove(o, x, y);
+        return;
+    }
+    const cx: int = clampC(x);
+    const cy: int = clampC(y);
+    const n: int = listLen(o.xy);
+    if (listGet(o.xy, n - 2) == cx && listGet(o.xy, n - 1) == cy) {
+        return;
+    }
+    listPush(o.xy, cx);
+    listPush(o.xy, cy);
+}
+
+/// 把当前子轮廓标为闭合。
+export function olClose(o: Outline): void {
+    const n: int = listLen(o.closed);
+    if (n > 0) {
+        listSet(o.closed, n - 1, true);
+    }
+}
+
+function lastX(o: Outline): int {
+    return listTryGet(o.xy, listLen(o.xy) - 2) catch 0;
+}
+
+function lastY(o: Outline): int {
+    return listTryGet(o.xy, listLen(o.xy) - 1) catch 0;
+}
+
+/// 二次贝塞尔：从当前点经控制点 (qx, qy) 到 (x, y)；误差不超过 1/16 像素。
+export function olQuad(o: Outline, qx: int, qy: int, x: int, y: int): void {
+    if (listLen(o.starts) == 0) {
+        olMove(o, qx, qy);
+    }
+    const x0: int = lastX(o);
+    const y0: int = lastY(o);
+    const dx: int = (x0 - 2 * qx + x) >> 4;
+    const dy: int = (y0 - 2 * qy + y) >> 4;
+    const dd: int = dx * dx + dy * dy;
+    let n: int = 1;
+    while (n < 128 && n * n * n * n * 16 < dd) {
+        n = n + 1;
+    }
+    const nn: int = n * n;
+    let j: int = 1;
+    while (j < n) {
+        const u: int = n - j;
+        olLine(o, roundDiv(u * u * x0 + 2 * u * j * qx + j * j * x, nn), roundDiv(u * u * y0 + 2 * u * j * qy + j * j * y, nn));
+        j = j + 1;
+    }
+    olLine(o, x, y);
+}
+
+/// 三次贝塞尔：从当前点经 (ax, ay)、(bx, by) 到 (x, y)；误差不超过 1/16 像素。
+export function olCubic(o: Outline, ax: int, ay: int, bx: int, by: int, x: int, y: int): void {
+    if (listLen(o.starts) == 0) {
+        olMove(o, ax, ay);
+    }
+    const x0: int = lastX(o);
+    const y0: int = lastY(o);
+    const d1x: int = (x0 - 2 * ax + bx) >> 4;
+    const d1y: int = (y0 - 2 * ay + by) >> 4;
+    const d2x: int = (ax - 2 * bx + x) >> 4;
+    const d2y: int = (ay - 2 * by + y) >> 4;
+    const dd: int = maxI(d1x * d1x + d1y * d1y, d2x * d2x + d2y * d2y);
+    let n: int = 1;
+    while (n < 128 && n * n * n * n * 16 < 9 * dd) {
+        n = n + 1;
+    }
+    const n3: int = n * n * n;
+    let j: int = 1;
+    while (j < n) {
+        const u: int = n - j;
+        const c0: int = u * u * u;
+        const c1: int = 3 * u * u * j;
+        const c2: int = 3 * u * j * j;
+        const c3: int = j * j * j;
+        olLine(o, roundDiv(c0 * x0 + c1 * ax + c2 * bx + c3 * x, n3), roundDiv(c0 * y0 + c1 * ay + c2 * by + c3 * y, n3));
+        j = j + 1;
+    }
+    olLine(o, x, y);
+}
+
+// —— 圆与椭圆的点表 ——
+
+/// 一圈的点（相对圆心，按伪角度递增即 y 向下时顺时针，从 (rx, 0) 起），以及各点的伪角度。
+struct Ring {
+    xs: List<int>,
+    ys: List<int>,
+    pa: List<int>,
+}
+
+/// 伪角度（菱形角）：随 atan2(y, x) 单调递增（y 向下时即顺时针），一整圈 FULL；(0, 0) 得 0。
+function pang(x: int, y: int): int {
+    if (x == 0 && y == 0) {
+        return 0;
+    }
+    if (y >= 0) {
+        if (x > 0) {
+            return floorDiv(y * 65536, x + y);
+        }
+        return 65536 + floorDiv(-x * 65536, y - x);
+    }
+    if (x < 0) {
+        return 131072 + floorDiv(-y * 65536, -x - y);
+    }
+    return 196608 + floorDiv(x * 65536, x - y);
+}
+
+// 每象限段数：弦高误差 ≤ r/(2N²) ≤ 1/16 像素，N 限 2..256。
+function quadSegs(r: int): int {
+    const px: int = r / ONE;
+    return maxI(2, minI(256, isqrt(8 * px) + 1));
+}
+
+// 半轴 rx、ry 的整圈点表。先在单位圆（UNIT＝2^20）上求 0°～45° 的点：有理参数 a/M 给出 ((M² − a²), 2Ma)/(M² + a²)，
+// a 每步加 424（424/1024 ≈ tan 22.5°），恰在圆上；45° 点取 (UNIT·√2/2, 同)；45°～90° 由前半交换 x、y 得到，
+// 所以圆对两条对角线也对称。再按 rx、ry 缩放，其余三个象限镜像。
+const UNIT: int = 1048576;
+const DIAG: int = 741455;
+
+function ringOf(rx: int, ry: int): Ring {
+    const m: int = (quadSegs(maxI(rx, ry)) + 1) / 2;
+    const ux: List<int> = listNew();
+    const uy: List<int> = listNew();
+    const big: int = m * 1024;
+    let j: int = 0;
+    while (j < m) {
+        const a: int = j * 424;
+        const d: int = big * big + a * a;
+        listPush(ux, roundDiv(UNIT * (big * big - a * a), d));
+        listPush(uy, roundDiv(UNIT * 2 * big * a, d));
+        j = j + 1;
+    }
+    // 一个象限：0..m−1 为 0°～45°，m 为 45°，m+1..2m 为交换后的倒序。
+    const qx: List<int> = listNew();
+    const qy: List<int> = listNew();
+    j = 0;
+    while (j < m) {
+        listPush(qx, listGet(ux, j));
+        listPush(qy, listGet(uy, j));
+        j = j + 1;
+    }
+    listPush(qx, DIAG);
+    listPush(qy, DIAG);
+    j = m - 1;
+    while (j >= 0) {
+        listPush(qx, listGet(uy, j));
+        listPush(qy, listGet(ux, j));
+        j = j - 1;
+    }
+    const n: int = 2 * m;
+    j = 0;
+    while (j <= n) {
+        listSet(qx, j, roundDiv(rx * listGet(qx, j), UNIT));
+        listSet(qy, j, roundDiv(ry * listGet(qy, j), UNIT));
+        j = j + 1;
+    }
+    const r: Ring = { xs: listNew(), ys: listNew(), pa: listNew() };
+    j = 0;
+    while (j < n) {
+        ringPush(r, listGet(qx, j), listGet(qy, j));
+        j = j + 1;
+    }
+    j = n;
+    while (j > 0) {
+        ringPush(r, -listGet(qx, j), listGet(qy, j));
+        j = j - 1;
+    }
+    j = 0;
+    while (j < n) {
+        ringPush(r, -listGet(qx, j), -listGet(qy, j));
+        j = j + 1;
+    }
+    j = n;
+    while (j > 0) {
+        ringPush(r, listGet(qx, j), -listGet(qy, j));
+        j = j - 1;
+    }
+    return r;
+}
+
+function ringPush(r: Ring, x: int, y: int): void {
+    listPush(r.xs, x);
+    listPush(r.ys, y);
+    listPush(r.pa, pang(x, y));
+}
+
+/// 椭圆（圆心 cx、cy，半轴 rx、ry）作为一个闭合子轮廓；rev 为真时反向（挖洞用）。半轴不为正时不加。
+export function olEllipse(o: Outline, cx: int, cy: int, rx: int, ry: int, rev: bool): void {
+    if (rx <= 0 || ry <= 0) {
+        return;
+    }
+    const r: Ring = ringOf(rx, ry);
+    const n: int = listLen(r.xs);
+    let i: int = 0;
+    while (i < n) {
+        let at: int = i;
+        if (rev) {
+            at = (n - i) % n;
+        }
+        if (i == 0) {
+            olMove(o, cx + listGet(r.xs, at), cy + listGet(r.ys, at));
+        } else {
+            olLine(o, cx + listGet(r.xs, at), cy + listGet(r.ys, at));
+        }
+        i = i + 1;
+    }
+    olClose(o);
+}
+
+/// 圆角矩形 [x0, x1)×[y0, y1)，圆角半径 r（钳到短边一半）；rev 为真时反向。空矩形不加。
+export function olRoundRect(o: Outline, x0: int, y0: int, x1: int, y1: int, r: int, rev: bool): void {
+    if (x1 <= x0 || y1 <= y0) {
+        return;
+    }
+    const rr: int = maxI(0, minI(r, minI(x1 - x0, y1 - y0) / 2));
+    const pts: List<int> = listNew();
+    if (rr == 0) {
+        for (v in [x0, y0, x1, y0, x1, y1, x0, y1]) {
+            listPush(pts, v);
+        }
+    } else {
+        const ring: Ring = ringOf(rr, rr);
+        const n: int = listLen(ring.xs) / 4;
+        // 四段圆弧依次为右上、右下、左下、左上，各取一个象限（含两端），圆心由边向内偏移 rr。
+        arcQuarter(pts, ring, 3 * n, x1 - rr, y0 + rr, n);
+        arcQuarter(pts, ring, 0, x1 - rr, y1 - rr, n);
+        arcQuarter(pts, ring, n, x0 + rr, y1 - rr, n);
+        arcQuarter(pts, ring, 2 * n, x0 + rr, y0 + rr, n);
+    }
+    addPoly(o, pts, rev);
+}
+
+// 点表 ring 里从下标 from 起的一个象限（n 段，含终点）加到 pts，圆心 (cx, cy)。
+function arcQuarter(pts: List<int>, ring: Ring, from: int, cx: int, cy: int, n: int): void {
+    const total: int = listLen(ring.xs);
+    let i: int = 0;
+    while (i <= n) {
+        const at: int = (from + i) % total;
+        listPush(pts, cx + listGet(ring.xs, at));
+        listPush(pts, cy + listGet(ring.ys, at));
+        i = i + 1;
+    }
+}
+
+// pts（x, y 交替）作为闭合子轮廓加入；rev 为真时倒序。
+function addPoly(o: Outline, pts: List<int>, rev: bool): void {
+    const n: int = listLen(pts) / 2;
+    let i: int = 0;
+    while (i < n) {
+        let at: int = i;
+        if (rev) {
+            at = n - 1 - i;
+        }
+        if (i == 0) {
+            olMove(o, listGet(pts, at * 2), listGet(pts, at * 2 + 1));
+        } else {
+            olLine(o, listGet(pts, at * 2), listGet(pts, at * 2 + 1));
+        }
+        i = i + 1;
+    }
+    if (n > 0) {
+        olClose(o);
+    }
+}
+
+// 有向面积的两倍（y 向下时顺时针为正）。
+function area2(pts: List<int>): int {
+    const n: int = listLen(pts) / 2;
+    let s: int = 0;
+    let i: int = 0;
+    while (i < n) {
+        const j: int = (i + 1) % n;
+        s = s + listGet(pts, i * 2) * listGet(pts, j * 2 + 1) - listGet(pts, j * 2) * listGet(pts, i * 2 + 1);
+        i = i + 1;
+    }
+    return s;
+}
+
+// 凸块按正向（area2 ≥ 0）加入。
+function addPiece(o: Outline, pts: List<int>): void {
+    addPoly(o, pts, area2(pts) < 0);
+}
+
+// 沿圆（点表 ring，圆心 (cx, cy)）从方向 a 到方向 b 的弧上、严格位于两端之间的点加到 pts；up 为真时按伪角度递增方向走。
+function arcBetween(pts: List<int>, ring: Ring, cx: int, cy: int, ax: int, ay: int, bx: int, by: int, up: bool): void {
+    const pa: int = pang(ax, ay);
+    const pb: int = pang(bx, by);
+    const n: int = listLen(ring.xs);
+    let span: int = ((pb - pa) % FULL + FULL) % FULL;
+    if (!up) {
+        span = ((pa - pb) % FULL + FULL) % FULL;
+    }
+    if (span == 0) {
+        return;
+    }
+    // 点表按伪角度递增排列，从 0 起；先找第一个越过 a 的点，再顺（逆）着走。
+    let first: int = 0;
+    while (first < n && listGet(ring.pa, first) <= pa) {
+        first = first + 1;
+    }
+    let i: int = 0;
+    while (i < n) {
+        let at: int = (first + i) % n;
+        if (!up) {
+            at = ((first - 1 - i) % n + n) % n;
+        }
+        const p: int = listGet(ring.pa, at);
+        let d: int = ((p - pa) % FULL + FULL) % FULL;
+        if (!up) {
+            d = ((pa - p) % FULL + FULL) % FULL;
+        }
+        if (d > 0 && d < span) {
+            listPush(pts, cx + listGet(ring.xs, at));
+            listPush(pts, cy + listGet(ring.ys, at));
+        } else if (d >= span) {
+            return;
+        }
+        i = i + 1;
+    }
+}
+
+/// 锥形线段：两端为圆心 (x0, y0) 半径 r0、(x1, y1) 半径 r1 的圆，侧边为两圆外公切线；一圆含另一圆时只画大圆。
+export function olTaper(o: Outline, x0: int, y0: int, r0: int, x1: int, y1: int, r1: int): void {
+    const a0: int = maxI(0, r0);
+    const a1: int = maxI(0, r1);
+    const dx: int = x1 - x0;
+    const dy: int = y1 - y0;
+    const d: int = isqrt(dx * dx + dy * dy);
+    if (d <= absI(a0 - a1)) {
+        if (a0 >= a1) {
+            olEllipse(o, x0, y0, a0, a0, false);
+        } else {
+            olEllipse(o, x1, y1, a1, a1, false);
+        }
+        return;
+    }
+    // 单位方向 u、法向 n 与 sin α = (r0 − r1)/d、cos α，都放大 2^16。切线的单位法向 w± = −sin α·u ± cos α·n。
+    const S: int = 65536;
+    const ux: int = roundDiv(dx * S, d);
+    const uy: int = roundDiv(dy * S, d);
+    const sn: int = roundDiv((a0 - a1) * S, d);
+    const cs: int = isqrt(S * S - sn * sn);
+    const wpx: int = roundDiv(-sn * ux - cs * uy, S);
+    const wpy: int = roundDiv(-sn * uy + cs * ux, S);
+    const wmx: int = roundDiv(-sn * ux + cs * uy, S);
+    const wmy: int = roundDiv(-sn * uy - cs * ux, S);
+    const pts: List<int> = listNew();
+    push2(pts, x0 + roundDiv(a0 * wpx, S), y0 + roundDiv(a0 * wpy, S));
+    push2(pts, x1 + roundDiv(a1 * wpx, S), y1 + roundDiv(a1 * wpy, S));
+    if (a1 > 0) {
+        // 小端绕过远侧（经 +u 方向）到 w−。
+        arcBetween(pts, ringOf(a1, a1), x1, y1, wpx, wpy, wmx, wmy, turnsUp(wpx, wpy, ux, uy));
+    }
+    push2(pts, x1 + roundDiv(a1 * wmx, S), y1 + roundDiv(a1 * wmy, S));
+    push2(pts, x0 + roundDiv(a0 * wmx, S), y0 + roundDiv(a0 * wmy, S));
+    if (a0 > 0) {
+        arcBetween(pts, ringOf(a0, a0), x0, y0, wmx, wmy, wpx, wpy, turnsUp(wmx, wmy, -ux, -uy));
+    }
+    addPiece(o, pts);
+}
+
+// 从方向 a 出发经过方向 t 的那段弧，是否沿伪角度递增方向（t 在 a 顺转 90° 的一侧）。
+function turnsUp(ax: int, ay: int, tx: int, ty: int): bool {
+    return ax * ty - ay * tx > 0;
+}
+
+/// 往点表末尾追加一点 (x, y)。
+export function push2(pts: List<int>, x: int, y: int): void {
+    listPush(pts, x);
+    listPush(pts, y);
+}
+
+// —— 描边：凸块 ——
+
+/// 描边：半线宽 hw（1/256 像素），端帽 cap（0 平、1 圆、2 方），连接 join（0 斜接限 4、1 圆、2 平）。
+/// 得到全部正向闭合的凸块，按非零规则填充即为描边。
+export function olStroke(o: Outline, hw: int, cap: int, join: int): Outline {
+    const out: Outline = olNew();
+    if (hw <= 0) {
+        return out;
+    }
+    const ring: Ring = ringOf(hw, hw);
+    const nc: int = listLen(o.starts);
+    let c: int = 0;
+    while (c < nc) {
+        const s: int = listGet(o.starts, c);
+        let e: int = listLen(o.xy) / 2;
+        if (c + 1 < nc) {
+            e = listGet(o.starts, c + 1);
+        }
+        const pts: List<int> = listNew();
+        let i: int = s;
+        while (i < e) {
+            const x: int = listGet(o.xy, i * 2);
+            const y: int = listGet(o.xy, i * 2 + 1);
+            const m: int = listLen(pts);
+            if (m == 0 || listGet(pts, m - 2) != x || listGet(pts, m - 1) != y) {
+                push2(pts, x, y);
+            }
+            i = i + 1;
+        }
+        let closed: bool = listGet(o.closed, c);
+        let n: int = listLen(pts) / 2;
+        if (closed && n > 1 && listGet(pts, 0) == listGet(pts, n * 2 - 2) && listGet(pts, 1) == listGet(pts, n * 2 - 1)) {
+            listPop(pts);
+            listPop(pts);
+            n = n - 1;
+        }
+        if (n == 1) {
+            dot(out, ring, listGet(pts, 0), listGet(pts, 1), hw, cap);
+        } else if (n >= 2) {
+            if (n == 2) {
+                closed = false;
+            }
+            strokeContour(out, ring, pts, n, closed, hw, cap, join);
+        }
+        c = c + 1;
+    }
+    return out;
+}
+
+// 只有一个点的子轮廓：圆帽画圆点，方帽画方块，平帽不画。
+function dot(out: Outline, ring: Ring, x: int, y: int, hw: int, cap: int): void {
+    if (cap == 1) {
+        olEllipse(out, x, y, hw, hw, false);
+    } else if (cap == 2) {
+        olRoundRect(out, x - hw, y - hw, x + hw, y + hw, 0, false);
+    }
+}
+
+function strokeContour(out: Outline, ring: Ring, pts: List<int>, n: int, closed: bool, hw: int, cap: int, join: int): void {
+    let m: int = n - 1;
+    if (closed) {
+        m = n;
+    }
+    // 每段的偏移 o = (−dy, dx)·hw/len（只算一次，相邻块共用）。
+    const ox: List<int> = listNew();
+    const oy: List<int> = listNew();
+    let i: int = 0;
+    while (i < m) {
+        const ax: int = listGet(pts, i * 2);
+        const ay: int = listGet(pts, i * 2 + 1);
+        const j: int = (i + 1) % n;
+        const dx: int = listGet(pts, j * 2) - ax;
+        const dy: int = listGet(pts, j * 2 + 1) - ay;
+        const len: int = maxI(1, isqrt(dx * dx + dy * dy));
+        const px: int = roundDiv(-dy * hw, len);
+        const py: int = roundDiv(dx * hw, len);
+        listPush(ox, px);
+        listPush(oy, py);
+        const bx: int = ax + dx;
+        const by: int = ay + dy;
+        // 段矩形，两端中点也作为顶点，与连接块、端帽共用半条端边。
+        const q: List<int> = listNew();
+        push2(q, ax, ay);
+        push2(q, ax + px, ay + py);
+        push2(q, bx + px, by + py);
+        push2(q, bx, by);
+        push2(q, bx - px, by - py);
+        push2(q, ax - px, ay - py);
+        addPiece(out, q);
+        i = i + 1;
+    }
+    // 连接。
+    let v: int = 1;
+    let vEnd: int = n - 1;
+    if (closed) {
+        v = 0;
+        vEnd = n;
+    }
+    while (v < vEnd) {
+        const s1: int = (v - 1 + m) % m;
+        const s2: int = v % m;
+        const bx: int = listGet(pts, v * 2);
+        const by: int = listGet(pts, v * 2 + 1);
+        const p: int = (v - 1 + n) % n;
+        const nx: int = (v + 1) % n;
+        const d1x: int = bx - listGet(pts, p * 2);
+        const d1y: int = by - listGet(pts, p * 2 + 1);
+        const d2x: int = listGet(pts, nx * 2) - bx;
+        const d2y: int = listGet(pts, nx * 2 + 1) - by;
+        joinAt(out, ring, bx, by, d1x, d1y, d2x, d2y, listGet(ox, s1), listGet(oy, s1), listGet(ox, s2), listGet(oy, s2), hw, join);
+        v = v + 1;
+    }
+    if (!closed) {
+        // 起点帽朝 −u，终点帽朝 +u。
+        const ax: int = listGet(pts, 0);
+        const ay: int = listGet(pts, 1);
+        capAt(out, ring, ax, ay, -listGet(ox, 0), -listGet(oy, 0), ax - listGet(pts, 2), ay - listGet(pts, 3), hw, cap);
+        const bx: int = listGet(pts, (n - 1) * 2);
+        const by: int = listGet(pts, (n - 1) * 2 + 1);
+        capAt(out, ring, bx, by, listGet(ox, m - 1), listGet(oy, m - 1), bx - listGet(pts, (n - 2) * 2), by - listGet(pts, (n - 2) * 2 + 1), hw, cap);
+    }
+}
+
+// 端帽：端点 (bx, by)，o 为该端的偏移（帽从 B+o 绕到 B−o），(tx, ty) 为朝外的方向（只用方向）。
+function capAt(out: Outline, ring: Ring, bx: int, by: int, ox: int, oy: int, tx: int, ty: int, hw: int, cap: int): void {
+    if (cap == 1) {
+        const q: List<int> = listNew();
+        push2(q, bx, by);
+        push2(q, bx + ox, by + oy);
+        arcBetween(q, ring, bx, by, ox, oy, -ox, -oy, turnsUp(ox, oy, tx, ty));
+        push2(q, bx - ox, by - oy);
+        addPiece(out, q);
+    } else if (cap == 2) {
+        const len: int = maxI(1, isqrt(tx * tx + ty * ty));
+        const ex: int = roundDiv(tx * hw, len);
+        const ey: int = roundDiv(ty * hw, len);
+        const q: List<int> = listNew();
+        push2(q, bx, by);
+        push2(q, bx + ox, by + oy);
+        push2(q, bx + ox + ex, by + oy + ey);
+        push2(q, bx - ox + ex, by - oy + ey);
+        push2(q, bx - ox, by - oy);
+        addPiece(out, q);
+    }
+}
+
+// 顶点 B 处的连接：d1、d2 为进、出两段的方向，o1、o2 为两段的偏移。只在外侧补块。
+function joinAt(out: Outline, ring: Ring, bx: int, by: int, d1x: int, d1y: int, d2x: int, d2y: int, o1x: int, o1y: int, o2x: int, o2y: int, hw: int, join: int): void {
+    const cross: int = d1x * d2y - d1y * d2x;
+    const dotp: int = d1x * d2x + d1y * d2y;
+    if (cross == 0) {
+        if (dotp >= 0 || join != 1) {
+            return; // 共线不补；折返只有圆接补半圆，斜接与平接按平帽处理。
+        }
+        const q: List<int> = listNew();
+        push2(q, bx, by);
+        push2(q, bx + o1x, by + o1y);
+        arcBetween(q, ring, bx, by, o1x, o1y, -o1x, -o1y, turnsUp(o1x, o1y, d1x, d1y));
+        push2(q, bx - o1x, by - o1y);
+        addPiece(out, q);
+        return;
+    }
+    // 右转（cross > 0，y 向下）外侧在 −o 一边。
+    let ax: int = o1x;
+    let ay: int = o1y;
+    let cx: int = o2x;
+    let cy: int = o2y;
+    if (cross > 0) {
+        ax = -o1x;
+        ay = -o1y;
+        cx = -o2x;
+        cy = -o2y;
+    }
+    const q: List<int> = listNew();
+    push2(q, bx, by);
+    push2(q, bx + ax, by + ay);
+    if (join == 1) {
+        arcBetween(q, ring, bx, by, ax, ay, cx, cy, cross > 0);
+    } else if (join == 0) {
+        const hh: int = hw * hw;
+        const dp: int = ax * cx + ay * cy;
+        if (8 * dp >= -7 * hh) {
+            // 斜接点 M = B + (a + c)·hw²/(hw² + a·c)。
+            const qq: int = floorDiv(hh * 65536, hh + dp);
+            push2(q, bx + roundDiv((ax + cx) * qq, 65536), by + roundDiv((ay + cy) * qq, 65536));
+        }
+    }
+    push2(q, bx + cx, by + cy);
+    addPiece(out, q);
+}

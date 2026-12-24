@@ -1,0 +1,882 @@
+// 生成代码正确性的差分检查（gate.tx 的 codegen-diff 步）：找“编译通过、运行不崩、结果算错”的误编译。
+// 随机生成必定终止、输出确定的程序（scripts/codegen_diff_gen.tx），同一个程序编成几种产物分别运行，stdout 与退出码
+// 必须逐字节相同；与基准同一份源码、不带泄漏检查的产物另比 stderr（trap 的位置与消息）。三条比较轴：
+//   开关轴   缺省产物 对 `--codegen-off=<项>` 关掉优化的产物（all 全关，另抽 1～3 项或整批 BATCH_OFF）；另一份带 `--leak-check`
+//            （程序不成环，退出码 23 即引用计数出错）。
+//   写法轴   同一结构序列、不同写法序列生成的两份源码（语义相同：比较取反、循环换形、循环后插无关字面量、字面量提成
+//            const、小函数就地写开等），输出须相同。
+//   渲染器轴 arm64 的 macOS 上另编 x86_64-macos 产物（两个渲染器各一份，经 Rosetta 运行）；x86_64 宿主上另编
+//            `--codegen=portable` 的产物。起不了 x86_64 产物的宿主不跑这条轴，末行写明。
+// 每个程序的产物：基准（写法 0、缺省）、全关（写法 0）、泄漏检查（写法 1）、抽关（写法 1），加渲染器轴的一到两份。
+//
+// 覆盖核对：头几个程序的基准产物另以 TXRA_STATS=1 编一次，从编译器写到 stderr 的统计里数“借用列表里的元素”（lgetb）用了几处；一处
+// 都没有即失败——那说明生成的程序走不到这项优化，差分结果对它没有意义。
+//
+// 不一致即失败：把两边的源码与输出存进 <work>/fail/<名字>/，打印路径；前 --reduce 个失败另做缩减（逐个去掉检查函数与
+// 顶层语句，保持不一致仍在），存 min-base.tx／min-variant.tx 与两边输出，并重编两份对照（只换写法、只换开关）指出是哪一边引起的。
+// 基准产物编不过或超时算生成器的问题（rejected），超过程序数的 2% 才判失败；别的产物编不过算失败。
+//
+// --corpus 目录,目录,…：不生成程序，改把这些目录里带 .out 伴文件、不带别的伴文件的 .tx 逐个过开关轴与渲染器轴
+// （各产物互相比较，不与 .out 比较；不比 stderr，全关一份不含 constfold）。用到标准库的用例须设 TAIXU_STDLIB。
+//
+//   taixu run --toolchain scripts/test_codegen_diff.tx --compiler <taixu> --work <目录> [--full] [--seed N] [--count N] [--jobs N]
+//       [--fns N] [--stmts N] [--reduce N] [--timeout-sec S] [--no-cross] [--keep] [--corpus 目录,…] [--root <仓库>]
+//   --count  程序个数。缺省 16（门里的档）；--full 为 400（浸泡的档）。
+//   --seed   种子（0～2147483647，缺省 1）。第 i 个程序只由种子与 i 决定。
+//   --fns／--stmts  每个程序的检查函数个数（缺省 8）与每个函数的顶层语句数的中值（缺省 14）。
+//   --keep   全部源码留在 <work>/src/（缺省只留失败的）。
+import { absolute, baseOf, deleteTree, dirOf, exeName, join, kindOf, mkdirs, nat, parseDigits, removeTree } from "./build_lib";
+import { osRealPath } from "./build_os";
+import { lossyText } from "./check_lib";
+import { Job, Raw, runPool } from "./test_lib";
+import { Rng, rngBelow, rngNew } from "./test_random";
+import { headChars, sorted, strip } from "./test_text";
+import { Prog, genProgram, renderProgram } from "./codegen_diff_gen";
+
+const SEC: int = 1000000000;
+const DRAIN_NS: int = 5 * SEC;
+const MAX_OUTPUT: int = 4194304;
+const COUNT_GATE: int = 16;
+const COUNT_FULL: int = 400;
+// 每批这么多个程序一起进子进程池。
+const CHUNK: int = 16;
+const OFF_ITEMS: []string = ["typed", "ir", "fuse", "strbld", "inline", "esc", "view", "transfer", "fldfuse", "borrow", "cache", "constfold",
+    "fldfast", "callmove", "bytesnum", "cvtfast", "norel", "relax", "split", "scalarargs", "retloc", "fwd", "borrowget", "nestsplit",
+    "framefast", "inline1", "fldscalar", "fldgroup", "lborrow", "lgetd", "runalloc", "homes", "liverange", "movebnr", "usescalar", "defscalar", "argclear",
+    "viewhoist", "deaddef", "lgetdbool", "x64homes", "borrowspan", "lgetdhome", "argreg", "fallthru", "runsplit", "inlineloop",
+    "argrun", "copyfwd", "trapcold", "nefuse", "fgloop", "bgetd", "rangeovf", "pushfast", "rcinl",
+    "lgetdreg", "viewfast", "idxfold", "fpval", "fgstick", "lgetb", "fpmove", "vhreg", "loophome"];
+// 值类型 B 档与 Bytes 定宽读写一批的各项：抽关时三个程序里一个整批关掉，对照这批之前的记录流（relax 即恢复含 cvt 与
+// 定宽运算的函数整函数保守发射）。
+const BATCH_OFF: string = "fldfast,callmove,bytesnum,cvtfast,norel,relax";
+
+struct Opts {
+    compiler: string,
+    work: string,
+    root: string,
+    seed: int,
+    count: int,
+    jobs: int,
+    fns: int,
+    stmts: int,
+    reduce: int,
+    timeoutSec: int,
+    full: bool,
+    noCross: bool,
+    keep: bool,
+    corpus: string,
+}
+
+// 一种产物：用哪份写法的源码、带哪些构建参数；some 为真时另加按程序抽的 --codegen-off 项。
+struct Variant {
+    name: string,
+    style: int,
+    flags: List<string>,
+    some: bool,
+}
+
+// 一个待检查的程序：各写法的源码路径（下标即写法号）、抽关的项。
+struct Unit {
+    name: string,
+    index: int,
+    src: List<string>,
+    off: string,
+}
+
+// 一种产物的结果。built 为假时 text 是编译器的输出。
+struct Res {
+    built: bool,
+    text: string,
+    code: int,
+    out: Bytes,
+    timedOut: bool,
+}
+
+struct State {
+    o: Ref<Opts>,
+    variants: List<Variant>,
+    ran: int,
+    checks: int,
+    failed: int,
+    rejected: int,
+    nonzero: int,
+    reduced: int,
+    kinds: Map<string, int>,
+    // 核对过覆盖的程序数、其中借用列表元素的处数。
+    looked: int,
+    borrows: int,
+    // 环内引用（vref）的处数，以及引用格与粘滞单元都有的函数数。
+    refs: int,
+    both: int,
+}
+
+function emptyRes(): Ref<Res> {
+    return new Res { built: false, text: "", code: -2, out: bytesNew(0), timedOut: false };
+}
+
+function emptyRaw(): Ref<Raw> {
+    return new Raw { code: -2, out: bytesNew(0), err: bytesNew(0), timedOut: false };
+}
+
+function noNames(): List<string> {
+    const xs: List<string> = listNew();
+    return xs;
+}
+
+function flagsOf(v: Variant, u: Ref<Unit>): List<string> {
+    const out: List<string> = listNew();
+    for (f in v.flags) {
+        listPush(out, f);
+    }
+    if (v.some) {
+        listPush(out, "--codegen-off=" + u.off);
+    }
+    return out;
+}
+
+function flagText(v: Variant, u: Ref<Unit>): string {
+    let s = "";
+    for (f in flagsOf(v, u)) {
+        s = s + " " + f;
+    }
+    return s;
+}
+
+function stemOf(path: string): string {
+    const b = baseOf(path);
+    if (len(b) > 3) {
+        return strSlice(b, 0, len(b) - 3);
+    }
+    return b;
+}
+
+// 把 units × variants 全部编出并运行；结果按 [程序][产物]。产物目录在 <work>/<sub>/ 下，用完即删。
+function runUnits(o: Ref<Opts>, units: List<Ref<Unit>>, variants: List<Variant>, sub: string): List<List<Ref<Res>>> {
+    const all: List<List<Ref<Res>>> = listNew();
+    const builds: List<Job> = listNew();
+    const dirs: List<string> = listNew();
+    const stems: List<string> = listNew();
+    let ui = 0;
+    for (u in units) {
+        const row: List<Ref<Res>> = listNew();
+        let vi = 0;
+        for (v in variants) {
+            listPush(row, emptyRes());
+            const src = listTryGet(u.src, v.style) catch "";
+            const dir = join(o.work, sub + "/" + toStr(ui) + "_" + toStr(vi));
+            mkdirs(dir);
+            const args: List<string> = listNew();
+            listPush(args, "build");
+            listPush(args, nat(src));
+            listPush(args, "--out");
+            listPush(args, nat(dir));
+            for (f in flagsOf(v, u)) {
+                listPush(args, f);
+            }
+            listPush(builds, Job { exe: o.compiler, args: args, cwd: nat(dirOf(src)) });
+            listPush(dirs, dir);
+            listPush(stems, stemOf(src));
+            vi = vi + 1;
+        }
+        listPush(all, row);
+        ui = ui + 1;
+    }
+    const nv = listLen(variants);
+    const built = runPool(builds, o.jobs, 120 * SEC, DRAIN_NS, MAX_OUTPUT);
+    const runs: List<Job> = listNew();
+    const runAt: List<int> = listNew();
+    let i = 0;
+    while (i < listLen(builds)) {
+        const b = listTryGet(built, i) catch emptyRaw();
+        const row = listTryGet(all, i / nv) catch noRow();
+        const r = listTryGet(row, i % nv) catch emptyRes();
+        if (b.code == 0 && !b.timedOut) {
+            r.built = true;
+            const dir = listTryGet(dirs, i) catch "";
+            listPush(runs, Job { exe: nat(join(dir, exeName(listTryGet(stems, i) catch ""))), args: noNames(), cwd: nat(dir) });
+            listPush(runAt, i);
+        } else {
+            r.text = strip(lossyText(b.out) + "\n" + lossyText(b.err));
+            if (b.timedOut) {
+                r.text = "编译超时\n" + r.text;
+            }
+        }
+        i = i + 1;
+    }
+    const ran = runPool(runs, o.jobs, o.timeoutSec * SEC, DRAIN_NS, MAX_OUTPUT);
+    i = 0;
+    while (i < listLen(runs)) {
+        const at = listTryGet(runAt, i) catch 0;
+        const x = listTryGet(ran, i) catch emptyRaw();
+        const row = listTryGet(all, at / nv) catch noRow();
+        const r = listTryGet(row, at % nv) catch emptyRes();
+        r.code = x.code;
+        r.out = x.out;
+        r.timedOut = x.timedOut;
+        r.text = strip(lossyText(x.err));
+        i = i + 1;
+    }
+    deleteTree(join(o.work, sub));
+    return all;
+}
+
+function noRow(): List<Ref<Res>> {
+    const xs: List<Ref<Res>> = listNew();
+    return xs;
+}
+
+// 产物 v 相对基准 b 的不一致种类；"" 为一致。errToo：与基准同一份源码，stderr（trap 的位置与消息）也须相同。
+function mismatch(b: Ref<Res>, v: Ref<Res>, errToo: bool): string {
+    if (!v.built) {
+        return "build";
+    }
+    if (v.timedOut) {
+        return "timeout";
+    }
+    if (v.code != b.code) {
+        return "exit";
+    }
+    if (!bytesEqual(v.out, b.out)) {
+        return "stdout";
+    }
+    if (errToo && v.text != b.text) {
+        return "stderr";
+    }
+    return "";
+}
+
+// 缩减时“仍是同一类失败”：编不过与超时各算一类，退出码与 stdout 不同算一类。
+function sameClass(a: string, b: string): bool {
+    if (a == "build" || a == "timeout") {
+        return a == b;
+    }
+    if (a == "stderr") {
+        return b == "stderr";
+    }
+    return b == "exit" || b == "stdout";
+}
+
+// 与基准用同一份源码、又不带泄漏检查的产物连 stderr 一起比。
+function errToo(v: Variant): bool {
+    if (v.style != 0) {
+        return false;
+    }
+    for (f in v.flags) {
+        if (f == "--leak-check") {
+            return false;
+        }
+    }
+    return true;
+}
+
+function save(path: string, text: string): void {
+    writeFile(nat(path), text) catch (e) {};
+}
+
+function saveBytes(path: string, b: Bytes): void {
+    writeFileBytes(nat(path), b) catch (e) {};
+}
+
+// 第一处不同的行（各截 200 个字符）。
+function firstDiff(a: Bytes, b: Bytes): string {
+    const la = strSplit(lossyText(a), "\n");
+    const lb = strSplit(lossyText(b), "\n");
+    let i = 0;
+    while (i < listLen(la) || i < listLen(lb)) {
+        const x = listTryGet(la, i) catch "<无此行>";
+        const y = listTryGet(lb, i) catch "<无此行>";
+        if (x != y) {
+            return "第 " + toStr(i + 1) + " 行\n    基准: " + headChars(x, 200) + "\n    产物: " + headChars(y, 200);
+        }
+        i = i + 1;
+    }
+    return "（文本相同，字节不同）";
+}
+
+// 用缩减中的两份程序各编一次并运行，返回不一致种类；基准自己编不过或超时得 "base"。
+function probe(o: Ref<Opts>, pb: Ref<Prog>, pv: Ref<Prog>, v: Variant, off: string): string {
+    const row = runPair(o, pb, pv, v, off);
+    const b = listTryGet(row, 0) catch emptyRes();
+    const r = listTryGet(row, 1) catch emptyRes();
+    if (!b.built || b.timedOut) {
+        return "base";
+    }
+    return mismatch(b, r, errToo(v));
+}
+
+// 两份程序各编一次并运行：[基准, 产物]。
+function runPair(o: Ref<Opts>, pb: Ref<Prog>, pv: Ref<Prog>, v: Variant, off: string): List<Ref<Res>> {
+    const dir = join(o.work, "reduce");
+    mkdirs(dir);
+    save(join(dir, "b.tx"), renderProgram(pb));
+    save(join(dir, "v.tx"), renderProgram(pv));
+    const u = new Unit { name: "reduce", index: -1, src: [join(dir, "b.tx"), join(dir, "v.tx")], off: off };
+    // 与基准同写法的产物用同一个文件编（trap 位置里的文件名才相同）。
+    let vs = 1;
+    if (v.style == 0) {
+        vs = 0;
+    }
+    const pair: List<Variant> = [Variant { name: "base", style: 0, flags: noNames(), some: false },
+        Variant { name: v.name, style: vs, flags: v.flags, some: v.some }];
+    const got = runUnits(o, [u], pair, "reduce-run");
+    return listTryGet(got, 0) catch noRow();
+}
+
+// 逐个去掉收尾、检查函数、顶层语句，保持同一类不一致；两份程序的 keep 标记同步改。返回试了多少次。
+function reduce(o: Ref<Opts>, pb: Ref<Prog>, pv: Ref<Prog>, v: Variant, off: string, kind: string): int {
+    let tries = 0;
+    if (listLen(pb.finale) > 0) {
+        pb.keepFinale = false;
+        pv.keepFinale = false;
+        tries = tries + 1;
+        if (!sameClass(kind, probe(o, pb, pv, v, off))) {
+            pb.keepFinale = true;
+            pv.keepFinale = true;
+        }
+    }
+    let kept = listLen(pb.fns);
+    let fi = listLen(pb.fns) - 1;
+    while (fi >= 0) {
+        const fb = listGet(pb.fns, fi);
+        const fv = listGet(pv.fns, fi);
+        if (kept > 1) {
+            fb.keep = false;
+            fv.keep = false;
+            tries = tries + 1;
+            if (sameClass(kind, probe(o, pb, pv, v, off))) {
+                kept = kept - 1;
+            } else {
+                fb.keep = true;
+                fv.keep = true;
+            }
+        }
+        fi = fi - 1;
+    }
+    fi = 0;
+    while (fi < listLen(pb.fns)) {
+        const fb = listGet(pb.fns, fi);
+        const fv = listGet(pv.fns, fi);
+        if (fb.keep) {
+            // 先成段去（每段 4 条），再逐条去。
+            let step = 4;
+            while (step >= 1) {
+                let ci = listLen(fb.chunks) - 1;
+                while (ci >= 0) {
+                    let any = false;
+                    let k = 0;
+                    while (k < step && ci - k >= 0) {
+                        const cb = listGet(fb.chunks, ci - k);
+                        if (cb.keep) {
+                            any = true;
+                        }
+                        k = k + 1;
+                    }
+                    if (any) {
+                        const was: List<bool> = listNew();
+                        k = 0;
+                        while (k < step && ci - k >= 0) {
+                            const cb = listGet(fb.chunks, ci - k);
+                            const cv = listGet(fv.chunks, ci - k);
+                            listPush(was, cb.keep);
+                            cb.keep = false;
+                            cv.keep = false;
+                            k = k + 1;
+                        }
+                        tries = tries + 1;
+                        if (!sameClass(kind, probe(o, pb, pv, v, off))) {
+                            k = 0;
+                            while (k < step && ci - k >= 0) {
+                                const cb = listGet(fb.chunks, ci - k);
+                                const cv = listGet(fv.chunks, ci - k);
+                                cb.keep = listTryGet(was, k) catch true;
+                                cv.keep = cb.keep;
+                                k = k + 1;
+                            }
+                        }
+                    }
+                    ci = ci - step;
+                }
+                if (step == 1) {
+                    step = 0;
+                } else {
+                    step = 1;
+                }
+            }
+        }
+        fi = fi + 1;
+    }
+    return tries;
+}
+
+// 失败用例落盘；够格的再缩减。
+function report(st: Ref<State>, u: Ref<Unit>, v: Variant, b: Ref<Res>, r: Ref<Res>, kind: string): void {
+    const o = st.o;
+    st.failed = st.failed + 1;
+    const key = v.name + "/" + kind;
+    mapSet(st.kinds, key, (mapGet(st.kinds, key) ?? 0) + 1);
+    const dir = join(o.work, "fail/" + u.name + "-" + v.name);
+    mkdirs(dir);
+    const vsrc = listTryGet(u.src, v.style) catch "";
+    const bsrc = listTryGet(u.src, 0) catch "";
+    save(join(dir, "base.tx"), readFile(nat(bsrc)) catch "");
+    save(join(dir, "variant.tx"), readFile(nat(vsrc)) catch "");
+    saveBytes(join(dir, "base.out"), b.out);
+    saveBytes(join(dir, "variant.out"), r.out);
+    let note = "程序 " + u.name + "，产物 " + v.name + "（写法 " + toStr(v.style) + "，参数" + flagText(v, u) + "），不一致种类 " + kind + "\n"
+    + "基准：<taixu> build base.tx --out <目录>；退出码 " + toStr(b.code) + "\n" + "产物：<taixu> build variant.tx --out <目录>" + flagText(v, u) + "；退出码 "
+    + toStr(r.code) + "\n";
+    if (kind == "build" || len(r.text) > 0) {
+        note = note + "产物一侧的编译器或 stderr 输出：\n" + headChars(r.text, 2000) + "\n";
+    }
+    print("FAIL " + u.name + " " + v.name + "（" + kind + flagText(v, u) + "）→ " + dir);
+    if (kind == "stdout") {
+        print("  " + firstDiff(b.out, r.out));
+    } else if (kind == "stderr") {
+        print("  基准 stderr: " + headChars(b.text, 300));
+        print("  产物 stderr: " + headChars(r.text, 300));
+    } else if (kind == "exit") {
+        print("  退出码 基准 " + toStr(b.code) + "，产物 " + toStr(r.code) + "；" + headChars(r.text, 300));
+    } else {
+        print("  " + headChars(r.text, 400));
+    }
+    if (u.index >= 0 && st.reduced < o.reduce) {
+        st.reduced = st.reduced + 1;
+        const pb = genProgram(o.seed, u.index, 0, o.fns, o.stmts);
+        const pv = genProgram(o.seed, u.index, v.style, o.fns, o.stmts);
+        const tries = reduce(o, pb, pv, v, u.off, kind);
+        save(join(dir, "min-base.tx"), renderProgram(pb));
+        save(join(dir, "min-variant.tx"), renderProgram(pv));
+        const minRow = runPair(o, pb, pv, v, u.off);
+        saveBytes(join(dir, "min-base.out"), (listTryGet(minRow, 0) catch emptyRes()).out);
+        saveBytes(join(dir, "min-variant.out"), (listTryGet(minRow, 1) catch emptyRes()).out);
+        // 归因：缩减后的程序上，只换写法、只换开关各编一份。
+        const onlyStyle = probe(o, pb, pv, Variant { name: "style", style: v.style, flags: noNames(), some: false }, u.off);
+        const onlyFlags = probe(o, pb, pb, v, u.off);
+        const cause = "只换写法（缺省参数）：" + word(onlyStyle) + "；只换参数（基准写法）：" + word(onlyFlags);
+        note = note + "缩减：试 " + toStr(tries) + " 次，见 min-base.tx／min-variant.tx 与各自的 .out。" + cause + "\n";
+        print("  缩减后 " + join(dir, "min-base.tx") + "（试 " + toStr(tries) + " 次）；" + cause);
+        deleteTree(join(o.work, "reduce"));
+    }
+    save(join(dir, "note.txt"), note);
+}
+
+function word(kind: string): string {
+    if (kind == "") {
+        return "一致";
+    }
+    return "不一致（" + kind + "）";
+}
+
+// 三个里一个整批关掉 BATCH_OFF，其余随机 1～3 个不重复的关闭项。
+function pickOff(r: Ref<Rng>): string {
+    if (rngBelow(r, 3) == 0) {
+        return BATCH_OFF;
+    }
+    const n = 1 + rngBelow(r, 3);
+    const got: List<string> = listNew();
+    while (listLen(got) < n) {
+        const item = OFF_ITEMS[rngBelow(r, len(OFF_ITEMS))];
+        let dup = false;
+        for (g in got) {
+            if (g == item) {
+                dup = true;
+            }
+        }
+        if (!dup) {
+            listPush(got, item);
+        }
+    }
+    let s = "";
+    for (g in got) {
+        if (len(s) > 0) {
+            s = s + ",";
+        }
+        s = s + g;
+    }
+    return s;
+}
+
+// 核对覆盖用的程序数上限。
+const COVER_MAX: int = 16;
+
+// 统计行里 name（如 " lgetb="）之后的数；没有为 0。
+function statAt(l: string, name: string): int {
+    const at = strFind(l, name);
+    if (at < 0) {
+        return 0;
+    }
+    const from = at + len(name);
+    let end = from;
+    while (end < len(l) && (byteTryAt(l, end) catch 32) >= 48) {
+        end = end + 1;
+    }
+    return parseDigits(strSlice(l, from, end));
+}
+
+// 统计行：TXRA stick … lgetb=<处数>；TXRA lx … refs=<环内引用数> cells=<粘滞单元数> …（只有带环内引用的函数才有）。
+function countStats(st: Ref<State>, text: string): void {
+    for (l in strSplit(text, "\n")) {
+        if (strFind(l, "TXRA stick ") == 0) {
+            st.borrows = st.borrows + statAt(l, " lgetb=");
+        } else if (strFind(l, "TXRA lx ") == 0) {
+            st.refs = st.refs + statAt(l, " refs=");
+            if (statAt(l, " cells=") > 0) {
+                st.both = st.both + 1;
+            }
+        }
+    }
+}
+
+function lookBorrows(st: Ref<State>, units: List<Ref<Unit>>): void | Error {
+    const dir = join(st.o.work, "cover");
+    setEnv("TXRA_STATS", "1")?;
+    for (u in units) {
+        if (st.looked >= COVER_MAX) {
+            break;
+        }
+        mkdirs(dir);
+        const src = listTryGet(u.src, 0) catch "";
+        const jobs: List<Job> = listNew();
+        listPush(jobs, Job { exe: st.o.compiler, args: ["build", nat(src), "--out", nat(dir)], cwd: nat(dirOf(src)) });
+        const r = listTryGet(runPool(jobs, 1, 120 * SEC, DRAIN_NS, 67108864), 0) catch emptyRaw();
+        if (r.code == 0) {
+            st.looked = st.looked + 1;
+            countStats(st, lossyText(r.err));
+        }
+        deleteTree(dir);
+    }
+    setEnv("TXRA_STATS", "")?;
+}
+
+function check(st: Ref<State>, units: List<Ref<Unit>>): void {
+    const o = st.o;
+    const all = runUnits(o, units, st.variants, "run");
+    let ui = 0;
+    for (u in units) {
+        const row = listTryGet(all, ui) catch noRow();
+        const b = listTryGet(row, 0) catch emptyRes();
+        st.ran = st.ran + 1;
+        let bad = false;
+        if (!b.built || b.timedOut) {
+            st.rejected = st.rejected + 1;
+            bad = true;
+            const dir = join(o.work, "reject");
+            mkdirs(dir);
+            save(join(dir, u.name + ".tx"), readFile(nat(listTryGet(u.src, 0) catch "")) catch "");
+            save(join(dir, u.name + ".txt"), b.text);
+            let why = "编不过";
+            if (b.timedOut) {
+                why = "运行超时";
+            }
+            print("REJECT " + u.name + "（基准产物" + why + "）→ " + join(dir, u.name + ".tx") + "：" + headChars(b.text, 300));
+        } else {
+            if (b.code != 0) {
+                st.nonzero = st.nonzero + 1;
+            }
+            let vi = 1;
+            while (vi < listLen(st.variants)) {
+                const v = listTryGet(st.variants, vi) catch Variant { name: "", style: 0, flags: noNames(), some: false };
+                const r = listTryGet(row, vi) catch emptyRes();
+                st.checks = st.checks + 1;
+                // 语料不比 stderr：线程号等随运行而变。
+                const kind = mismatch(b, r, u.index >= 0 && errToo(v));
+                if (len(kind) > 0) {
+                    bad = true;
+                    report(st, u, v, b, r, kind);
+                }
+                vi = vi + 1;
+            }
+        }
+        if (u.index >= 0 && !o.keep) {
+            for (s in u.src) {
+                removeFile(nat(s)) catch (e) {};
+            }
+        }
+        ui = ui + 1;
+    }
+}
+
+function variant(name: string, style: int, flags: List<string>, some: bool): Variant {
+    return Variant { name: name, style: style, flags: flags, some: some };
+}
+
+function one(a: string): List<string> {
+    const xs: List<string> = listNew();
+    listPush(xs, a);
+    return xs;
+}
+
+function two(a: string, b: string): List<string> {
+    const xs = one(a);
+    listPush(xs, b);
+    return xs;
+}
+
+// 宿主能否运行 x86_64-macos 产物（arm64 的 macOS 经 Rosetta）。
+function rosettaWorks(o: Ref<Opts>): bool {
+    const dir = join(o.work, "probe");
+    mkdirs(dir);
+    save(join(dir, "p.tx"), "function main(args: []string): int {\n    print(\"probe\");\n    return 0;\n}\n");
+    const u = new Unit { name: "probe", index: -1, src: [join(dir, "p.tx")], off: "" };
+    const got = runUnits(o, [u], [variant("x64", 0, one("--target=x86_64-macos"), false)], "probe-run");
+    const row = listTryGet(got, 0) catch noRow();
+    const r = listTryGet(row, 0) catch emptyRes();
+    deleteTree(dir);
+    return r.built && r.code == 0 && strip(lossyText(r.out)) == "probe";
+}
+
+// 产物表；返回渲染器轴的说明。
+function planVariants(st: Ref<State>, generated: bool): string {
+    const o = st.o;
+    listPush(st.variants, variant("base", 0, noNames(), false));
+    if (generated) {
+        listPush(st.variants, variant("off-all", 0, one("--codegen-off=all"), false));
+    } else {
+        // 语料不关 const 折叠：关掉后“声明之前读字面量 const”读到的是未赋值的槽，语料里有专测这一点的用例。
+        listPush(st.variants, variant("off-most", 0, one("--codegen-off=typed,ir,fuse,strbld,inline,esc,view,transfer,fldfuse,borrow,cache," + BATCH_OFF), false));
+    }
+    if (generated) {
+        listPush(st.variants, variant("leak", 1, one("--leak-check"), false));
+        listPush(st.variants, variant("off-some", 1, noNames(), true));
+    }
+    if (o.noCross) {
+        if (generated) {
+            listPush(st.variants, variant("style2", 2, noNames(), false));
+        }
+        return "off";
+    }
+    if (hostArch() == "x86_64") {
+        listPush(st.variants, variant("portable", 2, one("--codegen=portable"), false));
+        return "portable";
+    }
+    if (hostTarget() == "macos" && rosettaWorks(o)) {
+        listPush(st.variants, variant("x64", 0, one("--target=x86_64-macos"), false));
+        listPush(st.variants, variant("x64-portable", 2, two("--target=x86_64-macos", "--codegen=portable"), false));
+        return "x86_64-macos";
+    }
+    if (generated) {
+        listPush(st.variants, variant("style2", 2, noNames(), false));
+    }
+    return "unavailable";
+}
+
+function endsWith(s: string, suffix: string): bool {
+    return len(s) >= len(suffix) && strSlice(s, len(s) - len(suffix), len(s)) == suffix;
+}
+
+// 语料：目录里带 .out、不带别的伴文件的 .tx。
+function corpusUnits(o: Ref<Opts>): List<Ref<Unit>> | Error {
+    const units: List<Ref<Unit>> = listNew();
+    for (d in strSplit(o.corpus, ",")) {
+        const dir = join(o.root, d);
+        if (kindOf(dir) != 2) {
+            return err("语料目录不存在：" + d);
+        }
+        const names = sorted(localListDir(nat(dir), "") catch noNames());
+        const stems: Map<string, int> = mapNew();
+        for (n in names) {
+            const dot = strFind(n, ".");
+            if (dot > 0) {
+                const stem = strSlice(n, 0, dot);
+                const ext = strSlice(n, dot, len(n));
+                let w = 0;
+                if (ext == ".tx") {
+                    w = 1;
+                } else if (ext == ".out") {
+                    w = 2;
+                } else {
+                    w = 4;
+                }
+                mapSet(stems, stem, (mapGet(stems, stem) ?? 0) | w);
+            }
+        }
+        for (n in names) {
+            if (endsWith(n, ".tx") && (mapGet(stems, strSlice(n, 0, len(n) - 3)) ?? 0) == 3) {
+                const p = join(dir, n);
+                listPush(units, new Unit { name: d + "/" + n, index: -1, src: [p, p, p], off: "" });
+            }
+        }
+    }
+    return units;
+}
+
+function usage(): string {
+    return "用法：taixu run --toolchain scripts/test_codegen_diff.tx --compiler <taixu> --work <目录> [--full] [--seed N] [--count N] [--jobs N]"
+    + " [--fns N] [--stmts N] [--reduce N] [--timeout-sec S] [--no-cross] [--keep] [--corpus 目录,…] [--root <仓库>]";
+}
+
+function parseOpts(argv: []string): Ref<Opts> | Error {
+    const o = new Opts { compiler: "", work: "", root: "", seed: 1, count: -1, jobs: 4, fns: 8, stmts: 14, reduce: 3, timeoutSec: 30, full: false,
+        noCross: false, keep: false, corpus: "" };
+    let i = 0;
+    while (i < len(argv)) {
+        const a = argv[i];
+        if (a == "--full" || a == "--no-cross" || a == "--keep") {
+            if (a == "--full") {
+                o.full = true;
+            } else if (a == "--no-cross") {
+                o.noCross = true;
+            } else {
+                o.keep = true;
+            }
+            i = i + 1;
+            continue;
+        }
+        if (i + 1 >= len(argv)) {
+            return err("缺值或未知参数：" + a + "\n" + usage());
+        }
+        const v = argv[i + 1];
+        if (a == "--compiler") {
+            o.compiler = v;
+        } else if (a == "--work") {
+            o.work = v;
+        } else if (a == "--root") {
+            o.root = v;
+        } else if (a == "--corpus") {
+            o.corpus = v;
+        } else if (a == "--seed") {
+            o.seed = parseDigits(v);
+        } else if (a == "--count") {
+            o.count = parseDigits(v);
+        } else if (a == "--jobs") {
+            o.jobs = parseDigits(v);
+        } else if (a == "--fns") {
+            o.fns = parseDigits(v);
+        } else if (a == "--stmts") {
+            o.stmts = parseDigits(v);
+        } else if (a == "--reduce") {
+            o.reduce = parseDigits(v);
+        } else if (a == "--timeout-sec") {
+            o.timeoutSec = parseDigits(v);
+        } else {
+            return err("未知参数：" + a + "\n" + usage());
+        }
+        i = i + 2;
+    }
+    if (len(o.compiler) == 0 || len(o.work) == 0) {
+        return err(usage());
+    }
+    if (o.seed < 0 || o.seed > 2147483647) {
+        return err("--seed 须在 0～2147483647\n" + usage());
+    }
+    if (o.jobs < 1 || o.jobs > 64) {
+        return err("--jobs 须在 1～64\n" + usage());
+    }
+    if (o.fns < 1 || o.fns > 64 || o.stmts < 2 || o.stmts > 200) {
+        return err("--fns 须在 1～64、--stmts 须在 2～200\n" + usage());
+    }
+    if (o.timeoutSec < 1 || o.timeoutSec > 3600) {
+        return err("--timeout-sec 须在 1～3600\n" + usage());
+    }
+    if (o.reduce < 0) {
+        return err("--reduce 须为非负整数\n" + usage());
+    }
+    if (o.count < 0) {
+        o.count = COUNT_GATE;
+        if (o.full) {
+            o.count = COUNT_FULL;
+        }
+    }
+    return o;
+}
+
+function run(argv: []string): int | Error {
+    const o = parseOpts(argv)?;
+    if (len(o.root) == 0) {
+        o.root = currentDir() catch ".";
+    }
+    o.root = osRealPath(absolute(nat(o.root)));
+    o.compiler = osRealPath(absolute(nat(o.compiler)));
+    const w = absolute(nat(o.work));
+    if (kindOf(w) != 0) {
+        removeTree(w);
+    }
+    if (!mkdirs(w)) {
+        return err("建不了工作目录：" + o.work);
+    }
+    o.work = osRealPath(w);
+    const began = monoNs();
+    const st = new State { o: o, variants: listNew(), ran: 0, checks: 0, failed: 0, rejected: 0, nonzero: 0, reduced: 0, kinds: mapNew(), looked: 0, borrows: 0, refs: 0, both: 0 };
+    const generated = len(o.corpus) == 0;
+    const cross = planVariants(st, generated);
+    if (generated) {
+        mkdirs(join(o.work, "src"));
+        let styles = 0;
+        for (v in st.variants) {
+            if (v.style >= styles) {
+                styles = v.style + 1;
+            }
+        }
+        const offRng = rngNew(o.seed * 4294967296 + 2147483647);
+        let index = 0;
+        while (index < o.count) {
+            const units: List<Ref<Unit>> = listNew();
+            while (index < o.count && listLen(units) < CHUNK) {
+                const name = "s" + toStr(o.seed) + "-" + toStr(index);
+                const u = new Unit { name: name, index: index, src: listNew(), off: pickOff(offRng) };
+                let s = 0;
+                while (s < styles) {
+                    const path = join(o.work, "src/" + name + "_w" + toStr(s) + ".tx");
+                    save(path, renderProgram(genProgram(o.seed, index, s, o.fns, o.stmts)));
+                    listPush(u.src, path);
+                    s = s + 1;
+                }
+                listPush(units, u);
+                index = index + 1;
+            }
+            lookBorrows(st, units)?;
+            check(st, units);
+        }
+    } else {
+        const units = corpusUnits(o)?;
+        let at = 0;
+        while (at < listLen(units)) {
+            const part: List<Ref<Unit>> = listNew();
+            while (at < listLen(units) && listLen(part) < CHUNK) {
+                listPush(part, listGet(units, at));
+                at = at + 1;
+            }
+            check(st, part);
+        }
+    }
+    const secs = (monoNs() - began) / SEC;
+    for (key in sorted(mapKeys(st.kinds))) {
+        print("KIND " + toStr(mapGet(st.kinds, key) ?? 0) + " × " + key);
+    }
+    let names = "";
+    for (v in st.variants) {
+        if (len(names) > 0) {
+            names = names + ",";
+        }
+        names = names + v.name;
+    }
+    // 基准产物编不过或超时的程序超过 2%（至少 1 个）才算失败：个别拒绝是生成器的问题，不遮住别的程序的检查。
+    const tooMany = st.rejected * 50 > st.ran;
+    // 程序太少时可能碰巧没有，只报数：前两样从 4 个程序起判，两类格都有的函数从 8 个起判（约一半的程序里有）。
+    const uncovered = generated && (st.looked >= 4 && (st.borrows == 0 || st.refs == 0) || st.looked >= 8 && st.both == 0);
+    if (generated) {
+        print("COVER lgetb " + toStr(st.borrows) + " 处、vref " + toStr(st.refs) + " 处、两类格都有的函数 " + toStr(st.both) + " 个 / " + toStr(st.looked) + " 个程序");
+    }
+    let verdict = "PASS";
+    if (st.failed > 0 || tooMany || st.ran == 0 || uncovered) {
+        verdict = "FAIL";
+    }
+    let what = "seed " + toStr(o.seed) + ", fns " + toStr(o.fns) + ", stmts " + toStr(o.stmts);
+    if (!generated) {
+        what = "corpus " + o.corpus;
+    }
+    print("SUMMARY " + verdict + " codegen-diff: " + toStr(st.ran) + " programs, " + toStr(st.checks) + " checks, " + toStr(st.failed) + " failed, "
+        + toStr(st.rejected) + " rejected, " + toStr(st.nonzero) + " nonzero-exit (variants " + names + "; cross " + cross + "; " + what + ", jobs "
+        + toStr(o.jobs) + ", " + toStr(secs) + " s)");
+    if (verdict == "FAIL") {
+        return 1;
+    }
+    return 0;
+}
+
+function main(argv: []string): int {
+    return run(argv) catch (e) {
+        eprint("test_codegen_diff: " + e.message);
+        return 1;
+    };
+}

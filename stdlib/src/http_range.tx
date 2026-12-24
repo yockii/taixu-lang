@@ -1,0 +1,155 @@
+// HTTP 范围请求的字段（std/http_range，RFC 9110 §13、§14）：纯函数，不做 I/O。
+//
+// 请求侧：httpRangeHeader(first, last) 生成 `Range: bytes=first-last`（last 为 -1 即 `first-`，到末尾），httpIfRangeHeader(validator)
+// 生成 `If-Range`（验证符取自上一次响应，见 httpRangeValidator）。
+// 响应侧：httpContentRange(head) 解析 `Content-Range: bytes first-last/total`（206）与 `bytes */total`（416），total 为 `*` 时得 -1；
+// httpAcceptsRanges(head) 看 `Accept-Ranges` 是否含 bytes；httpValidators(head) 取 ETag 与 Last-Modified；httpContentLength(head) 取
+// 按 Content-Length 分帧的正文长度（chunked 等为 -1）；httpIdentityCoded(head) 判断正文是否未经内容编码。
+//
+// 用法（配合 std/fetch 的流式取）：第一次不带 Range 取，记下 httpRangeValidator 与已收字节数；续取时带 Range 与 If-Range——服务器回 206
+// 且 Content-Range 的起点等于请求的起点才能接着写，回 200 表示资源变了或不支持范围、须从头收。范围按字节计，只对未经内容编码的正文有
+// 意义，所以范围请求须同时发 `Accept-Encoding: identity`（std/fetch 的流式取已这样做）。要直接下载到文件用 std/fetch_download。
+import { HttpHead, HttpHeader, httpHeaderValues } from "./http_wire";
+import { httpLower, httpNumber, httpTrim } from "./http_fields";
+
+/// Content-Range 的内容。unsatisfied 为真是 `bytes */total` 形式（416），此时 first、last 为 -1；total 为 -1 表示服务器写的是 `*`（总长未知）。
+export struct HttpContentRange {
+    unsatisfied: bool,
+    first: int,
+    last: int,
+    total: int,
+}
+
+/// 响应里的验证符：etag 为 ETag 的原样取值（含引号与 `W/` 前缀，没有为空串），strong 表示它是强验证符；lastModified 为 Last-Modified 的原样取值。
+export struct HttpValidators {
+    etag: string,
+    strong: bool,
+    lastModified: string,
+}
+
+// 字节位置的上限：留出加减的余量。
+const maxPosition: int = 4611686018427387903;
+
+/// `Range: bytes=first-last`；last 为 -1 时写成 `first-`（从 first 到末尾）。first 须 ≥ 0，last 须为 -1 或 ≥ first。
+export function httpRangeHeader(first: int, last: int): HttpHeader | Error {
+    if (first < 0 || first > maxPosition || last < -1 || last > maxPosition || (last >= 0 && last < first)) { return err("http range: 范围不合法"); }
+    let value = "bytes=" + toStr(first) + "-";
+    if (last >= 0) { value = value + toStr(last); }
+    return HttpHeader { name: "Range", value: bytesFromStr(value) };
+}
+
+/// `If-Range: validator`：validator 为强 ETag 或 Last-Modified 的原样取值（httpRangeValidator 的结果）；空串或弱 ETag 得错误。
+export function httpIfRangeHeader(validator: string): HttpHeader | Error {
+    if (len(validator) == 0) { return err("http range: 没有可用于 If-Range 的验证符"); }
+    if (strFind(validator, "W/") == 0) { return err("http range: 弱 ETag 不能用于 If-Range"); }
+    return HttpHeader { name: "If-Range", value: bytesFromStr(validator) };
+}
+
+// 首个同名字段去掉首尾空白后的文本；没有、重复而取值不同、或不是合法 UTF-8 时得空串并置 ok 为假。
+struct Single { present: bool, ok: bool, value: string }
+
+function single(head: Ref<HttpHead>, name: string): Single {
+    const values = httpHeaderValues(head, name);
+    if (listLen(values) == 0) { return Single { present: false, ok: true, value: "" }; }
+    let text = "";
+    let first = true;
+    for (v in values) {
+        const t = bytesToStr(httpTrim(v)) catch (e) { return Single { present: true, ok: false, value: "" }; };
+        if (!first && t != text) { return Single { present: true, ok: false, value: "" }; }
+        text = t;
+        first = false;
+    }
+    return Single { present: true, ok: true, value: text };
+}
+
+/// 解析一个 Content-Range 取值（`bytes 0-99/200`、`bytes 0-99/*`、`bytes */200`）；单位不是 bytes、数字不合法、last < first 或
+/// last ≥ total 都是错误。
+export function httpParseContentRange(value: string): HttpContentRange | Error {
+    if (strFind(httpLower(value), "bytes ") != 0) { return err("http range: Content-Range 的单位不是 bytes"); }
+    let rest = strSlice(value, 6, len(value));
+    while (len(rest) > 0 && byteAt(rest, 0) == 32) { rest = strSlice(rest, 1, len(rest)); }
+    const slash = strFind(rest, "/");
+    if (slash < 1 || slash == len(rest) - 1) { return err("http range: Content-Range 格式不对"); }
+    const span = strSlice(rest, 0, slash);
+    const totalText = strSlice(rest, slash + 1, len(rest));
+    let total = -1;
+    if (totalText != "*") { total = httpNumber(totalText, 10, maxPosition) catch (e) { return err("http range: Content-Range 的总长不合法"); }; }
+    if (span == "*") {
+        if (total < 0) { return err("http range: Content-Range 格式不对"); }
+        return HttpContentRange { unsatisfied: true, first: -1, last: -1, total: total };
+    }
+    const dash = strFind(span, "-");
+    if (dash < 1 || dash == len(span) - 1) { return err("http range: Content-Range 格式不对"); }
+    const first = httpNumber(strSlice(span, 0, dash), 10, maxPosition) catch (e) { return err("http range: Content-Range 的起点不合法"); };
+    const last = httpNumber(strSlice(span, dash + 1, len(span)), 10, maxPosition) catch (e) { return err("http range: Content-Range 的终点不合法"); };
+    if (last < first || (total >= 0 && last >= total)) { return err("http range: Content-Range 的范围与总长矛盾"); }
+    return HttpContentRange { unsatisfied: false, first: first, last: last, total: total };
+}
+
+/// 响应头里的 Content-Range；没有这个头、重复而取值不同或解析失败都是错误。
+export function httpContentRange(head: Ref<HttpHead>): HttpContentRange | Error {
+    const s = single(head, "content-range");
+    if (!s.present) { return err("http range: 响应没有 Content-Range"); }
+    if (!s.ok) { return err("http range: Content-Range 重复或不是文本"); }
+    return httpParseContentRange(s.value);
+}
+
+/// 响应是否声明支持字节范围（`Accept-Ranges` 含 bytes）。没有这个头不等于不支持：是否支持以带 Range 请求时回不回 206 为准。
+export function httpAcceptsRanges(head: Ref<HttpHead>): bool {
+    for (v in httpHeaderValues(head, "accept-ranges")) {
+        const t = bytesToStr(v) catch "";
+        for (item in strSplit(t, ",")) {
+            if (httpLower(bytesToStr(httpTrim(bytesFromStr(item))) catch "") == "bytes") { return true; }
+        }
+    }
+    return false;
+}
+
+/// 响应里的验证符。ETag 须是 `"…"` 或 `W/"…"` 的形式，否则按没有处理；重复而取值不同的头也按没有处理。
+export function httpValidators(head: Ref<HttpHead>): HttpValidators {
+    let etag = "";
+    let strong = false;
+    const e = single(head, "etag");
+    if (e.present && e.ok) {
+        let quoted = e.value;
+        const weak = strFind(quoted, "W/") == 0;
+        if (weak) { quoted = strSlice(quoted, 2, len(quoted)); }
+        if (len(quoted) >= 2 && byteAt(quoted, 0) == 34 && byteAt(quoted, len(quoted) - 1) == 34 && strFind(strSlice(quoted, 1, len(quoted) - 1), "\"") < 0) {
+            etag = e.value;
+            strong = !weak;
+        }
+    }
+    let modified = "";
+    const m = single(head, "last-modified");
+    if (m.present && m.ok) { modified = m.value; }
+    return HttpValidators { etag: etag, strong: strong, lastModified: modified };
+}
+
+/// 续取时放进 If-Range 的验证符：有强 ETag 用它，否则用 Last-Modified，都没有得空串（这样的资源不能安全地续取）。
+export function httpRangeValidator(head: Ref<HttpHead>): string {
+    const v = httpValidators(head);
+    if (v.strong) { return v.etag; }
+    return v.lastModified;
+}
+
+/// 按 Content-Length 分帧的正文长度；chunked、读到连接关闭为止、或没有正文的响应得 -1。
+export function httpContentLength(head: Ref<HttpHead>): int {
+    if (head.bodyFraming != "length") { return -1; }
+    const s = single(head, "content-length");
+    if (!s.present || !s.ok) { return -1; }
+    // “5, 5”这种重复写法已由分帧层核对一致，取第一段。
+    const firstItem = listTryGet(strSplit(s.value, ","), 0) ?? "";
+    return httpNumber(bytesToStr(httpTrim(bytesFromStr(firstItem))) catch "", 10, maxPosition) catch -1;
+}
+
+/// 正文是否未经内容编码（没有 Content-Encoding，或只有 identity）。经过编码的正文，其字节范围对解码后的内容没有意义。
+export function httpIdentityCoded(head: Ref<HttpHead>): bool {
+    for (v in httpHeaderValues(head, "content-encoding")) {
+        const t = bytesToStr(v) catch (e) { return false; };
+        for (item in strSplit(t, ",")) {
+            const coding = httpLower(bytesToStr(httpTrim(bytesFromStr(item))) catch "?");
+            if (len(coding) > 0 && coding != "identity") { return false; }
+        }
+    }
+    return true;
+}

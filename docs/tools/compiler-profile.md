@@ -1,6 +1,6 @@
 # 编译画像：供人阅读，也供 AI 调用
 
-`taixu profile compile` 用太虚实现，走与 `build` 相同的原生生产管线，编译一次并分析工作量。它不运行目标程序、不写出可执行文件。当前支持 x86_64 Windows／Linux。
+`taixu profile compile` 用太虚实现，走与 `build` 相同的原生生产管线，编译一次并分析工作量。它不运行目标程序、不写出可执行文件。可在任一宿主上分析全部八个产物目标，缺省为宿主目标，用 `--target=<三元组>` 选择。
 
 ```sh
 taixu profile compile app.tx
@@ -8,6 +8,7 @@ taixu profile compile app.tx --sort=instructions --top 10
 taixu profile compile app.tx --format=json --top 0
 taixu profile compile bootstrap/taixu.tx --toolchain --format=json --top 0
 taixu profile compile app.tx --target=linux
+taixu profile compile app.tx --target=aarch64-macos
 taixu profile compile app.tx --regalloc=off --format=json --top 0
 taixu profile compile --help
 ```

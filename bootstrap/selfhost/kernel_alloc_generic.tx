@@ -6,8 +6,9 @@
 // 用户指针＝基址＋32（[用户指针−16] 仍是总长，释放据此区分大小块）；释放时缓存未满（≤16 项、≤64 MiB）则入缓存，否则整页归还。
 // 页经平台适配例程取得与归还（kname）。只保证私有约定：易失寄存器被破坏（调用点核查见 kernel_rc_generic.tx 的文件注释）。
 import { StructuredBuffer } from "./assemble";
-import { RtFn, L, I, A } from "./rtfn_base";
-import { rtBegin, rtEnd, rtFailed, rtSet, rtOp, rtShift, rtLoad, rtStore, rtLabel, rtJump, rtIf, rtCall1, rtCall2, rtCall3, rtCall4, rtRet, rtRetVoid } from "./rtfn";
+import { RtFn, RtOp, L, I, A } from "./rtfn_base";
+import { rtBegin, rtEnd, rtFailed, rtSet, rtOp, rtShift, rtLoad, rtStore, rtLabel, rtJump, rtIf, rtCall1, rtCall2, rtCall3, rtCall4, rtRet, rtRetVoid, rtTail1, rtTailList } from "./rtfn";
+import { CLASS_TABLE_MAX, SMALL_HEAD_MAX, blockPop, blockPush, sizeClassTable } from "./kernel_fast_generic";
 import { TB_MEM_STATE, TB_MEM_PAGES, TB_BIG_CACHE, TB_BIG_LIST } from "./thread_block_abi";
 import { tSysV, tRawSyscall, tMacos, tKernel32 } from "./target";
 
@@ -18,8 +19,6 @@ const BIG_NEED_MAX: int = 9223372036854771680;
 /// 本就是零，缓存命中时先整块清零（手写版、本可移植版与测试页堆 kernel_alloc_check.tx 都如此）；要全零的调用方对大块不必再清
 /// （nrt_bytes.tx 的 bytesNew）。小块从空闲链复用，内容无定义。
 export const SMALL_MAX: int = 16384;
-// 释放时据块头长度区分：小块的数据尺寸 ≤ 16384，大块的总长 ≥ 20480。
-const SMALL_HEAD_MAX: int = 16400;
 const CACHE_ITEMS: int = 16;
 const CACHE_BYTES: int = 67108864;
 // VirtualAlloc 的 MEM_COMMIT|MEM_RESERVE、PAGE_READWRITE；VirtualFree 的 MEM_RELEASE（页适配器按同样的实参位置取用）。
@@ -60,9 +59,43 @@ function classList(f: Ref<RtFn>, fl: string, size: string, k: string, tag: strin
     rtLabel(f, tag + "done");
 }
 
-// __tx_native_mem_alloc(size, align) → 指针，或 0（size 为负、align 不是 1..16 的 2 的幂、大块长度溢出、取页失败）。
+// __tx_native_mem_alloc(size, align) 的快路径（无帧叶函数）：1 ≤ size ≤ 1024、align 为 1 或 8、本类空闲链非空时就地取块；其余
+// 尾跳 __tx_native_mem_alloc_slow。
+function allocFastFn(b: Ref<StructuredBuffer>, failures: List<string>): void {
+    const f = rtBegin(b, "__tx_native_mem_alloc", "size align", "u v x fl", 2, MODULE);
+    rtOp(f, "u", L("size"), "sub", I(1));
+    rtIf(f, L("u"), "uge", I(CLASS_TABLE_MAX), "slow");
+    rtIf(f, L("align"), "eq", I(8), "aligned");
+    rtIf(f, L("align"), "ne", I(1), "slow");
+    rtLabel(f, "aligned");
+    rtShift(f, "u", L("u"), "shr", 4);
+    rtOp(f, "u", L("u"), "add", I(1));
+    blockPop(f, "v", "u", "x", "fl", "slow");
+    rtRet(f, L("v"));
+    rtLabel(f, "slow");
+    const xs: List<Ref<RtOp>> = listNew();
+    listPush(xs, L("size")); listPush(xs, L("align"));
+    rtTailList(f, "__tx_native_mem_alloc_slow", xs);
+    done(f, failures);
+}
+
+// __tx_native_mem_free(ptr) 的快路径（无帧叶函数）：尺寸类表内的小块就地推回空闲链，空指针什么也不做，其余尾跳
+// __tx_native_mem_free_slow。
+function freeFastFn(b: Ref<StructuredBuffer>, failures: List<string>): void {
+    const f = rtBegin(b, "__tx_native_mem_free", "ptr", "h x fl", 1, MODULE);
+    rtIf(f, L("ptr"), "eq", I(0), "out");
+    rtSet(f, "h", L("ptr"));
+    blockPush(f, "h", "x", "fl", "slow");
+    rtLabel(f, "out");
+    rtRetVoid(f);
+    rtLabel(f, "slow");
+    rtTail1(f, "__tx_native_mem_free_slow", L("ptr"));
+    done(f, failures);
+}
+
+// __tx_native_mem_alloc_slow(size, align) → 指针，或 0（size 为负、align 不是 1..16 的 2 的幂、大块长度溢出、取页失败）。
 function allocFn(b: Ref<StructuredBuffer>, failures: List<string>, t: int): void {
-    const f = rtBegin(b, "__tx_native_mem_alloc", "size align", "need total cache n i e base x ds fl k head pp page cur stride", 4, MODULE);
+    const f = rtBegin(b, "__tx_native_mem_alloc_slow", "size align", "need total cache n i e base x ds fl k head pp page cur stride", 4, MODULE);
     rtIf(f, L("size"), "lt", I(0), "null");
     rtIf(f, L("align"), "eq", I(0), "null");
     rtIf(f, L("align"), "ugt", I(16), "null");
@@ -127,14 +160,17 @@ function allocFn(b: Ref<StructuredBuffer>, failures: List<string>, t: int): void
     rtLabel(f, "null");
     rtRet(f, I(0));
     // 小块：数据尺寸从 16 倍增到 ≥ need，本类链非空则取链头。
+    // 尺寸翻倍的同时链头地址后移一项（同 classList，一趟算完）。
     rtLabel(f, "small");
     rtSet(f, "ds", I(16));
+    rtSet(f, "fl", A("__tx_nrt_tb"));
+    rtOp(f, "fl", L("fl"), "add", I(TB_MEM_STATE));
     rtLabel(f, "grow");
     rtIf(f, L("ds"), "uge", L("need"), "grown");
     rtOp(f, "ds", L("ds"), "add", L("ds"));
+    rtOp(f, "fl", L("fl"), "add", I(8));
     rtJump(f, "grow");
     rtLabel(f, "grown");
-    classList(f, "fl", "ds", "k", "ci");
     rtLoad(f, "head", L("fl"), 0, 8);
     rtIf(f, L("head"), "eq", I(0), "carve");
     rtLoad(f, "x", L("head"), 0, 8);
@@ -176,9 +212,9 @@ function allocFn(b: Ref<StructuredBuffer>, failures: List<string>, t: int): void
     done(f, failures);
 }
 
-// __tx_native_mem_free(ptr)：空指针什么也不做。小块推入本类链；大块先从本线程的大块链摘下，再入缓存或整页归还。
+// __tx_native_mem_free_slow(ptr)：空指针什么也不做。小块推入本类链；大块先从本线程的大块链摘下，再入缓存或整页归还。
 function freeFn(b: Ref<StructuredBuffer>, failures: List<string>, t: int): void {
-    const f = rtBegin(b, "__tx_native_mem_free", "ptr", "h size base prev next cache n x fl k", 3, MODULE);
+    const f = rtBegin(b, "__tx_native_mem_free_slow", "ptr", "h size base prev next cache n x fl k", 3, MODULE);
     rtIf(f, L("ptr"), "eq", I(0), "out");
     rtOp(f, "h", L("ptr"), "sub", I(16));
     rtLoad(f, "size", L("h"), 0, 8);
@@ -249,6 +285,9 @@ function reallocFn(b: Ref<StructuredBuffer>, failures: List<string>, t: int): vo
 
 /// 发出分配器的函数；rtfn 的失败记进 failures。t 为目标编号（只在语义随目标不同时用）。
 export function allocGenericEmit(b: Ref<StructuredBuffer>, failures: List<string>, t: int): void {
+    sizeClassTable(b);
+    allocFastFn(b, failures);
+    freeFastFn(b, failures);
     allocFn(b, failures, t);
     freeFn(b, failures, t);
     reallocFn(b, failures, t);

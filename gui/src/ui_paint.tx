@@ -1,0 +1,578 @@
+// ============================================================================
+// gui/ui_paint —— gui/ui 渲染器的一帧：收集焦点、悬停、动画相位与布局的变化，再整窗重画或只重画脏区（规则见
+// gui/ui 的文件头）。节点表与组件实例在 gui/ui_scene。
+// ============================================================================
+
+import { Scene, MNode, markPaint, markId, zoneSync, drain, indeterminate } from "gui/ui_scene";
+import { flexLayout } from "gui/ui_flex";
+import { Canvas, paintText, paintFillRect, paintStrokeRect, drawButtonC, drawInputC, drawCheckbox, drawProgress, drawSeparator } from "gui/components";
+import { App, focusTopId } from "gui/app";
+import { surfaceClear, surfaceFillRect, guiQuery, dipToPxK, CAP_ANIM_MS } from "gui/surface";
+import { Surf, surfAt } from "./engine/raster";
+import { textInk, textInkBegin, textInkEnd } from "./engine/text";
+
+// 节点种类（与 gui/ui 的 K_* 同值）。
+const K_COL: int = 0;
+const K_ROW: int = 1;
+const K_TEXT: int = 2;
+const K_BUTTON: int = 3;
+const K_INPUT: int = 4;
+const K_CHECK: int = 5;
+const K_BAR: int = 6;
+
+const INPUT_H: int = 18;
+
+const OP_LINE: int = 4; // 绘制记录里的种类码与每条的项数（engine/raster 的约定）
+const OP_BLIT: int = 5;
+const OP_TEXT: int = 7;
+const OP_SLOTS: int = 8;
+
+// 画一个节点（容器只画底色与边框）。
+function paintNode(sc: Ref<Scene>, app: Ref<App>, cv: Ref<Canvas>, i: int, nd: Ref<MNode>): void {
+    const it = listGet(sc.flex, i);
+    const kind: int = nd.kind;
+    if (kind == K_COL || kind == K_ROW) {
+        if (nd.fill >= 0) {
+            paintFillRect(cv, it.x, it.y, it.w, it.h, nd.fill);
+        }
+        if (nd.stroke >= 0) {
+            paintStrokeRect(cv, it.x, it.y, it.w, it.h, nd.stroke);
+        }
+    } else if (kind == K_TEXT) {
+        paintText(cv, it.x, it.y, nd.color, nd.text);
+    } else if (kind == K_BUTTON) {
+        const b = listGet(sc.buttons, nd.wi);
+        b.x = it.x;
+        b.y = it.y;
+        b.w = it.w;
+        b.h = it.h;
+        b.hovered = nd.id == sc.hover_id;
+        drawButtonC(cv, b);
+    } else if (kind == K_INPUT) {
+        const inp = listGet(sc.inputs, nd.wi);
+        inp.x = it.x;
+        inp.y = it.y;
+        inp.w = it.w;
+        inp.focused = nd.id == sc.focus_id;
+        drawInputC(cv, inp);
+    } else if (kind == K_CHECK) {
+        const cb = listGet(sc.checks, nd.wi);
+        cb.x = it.x;
+        cb.y = it.y;
+        cb.hovered = nd.id == sc.hover_id;
+        drawCheckbox(cv, cb);
+    } else if (kind == K_BAR) {
+        const pb = listGet(sc.bars, nd.wi);
+        pb.x = it.x;
+        pb.y = it.y;
+        pb.w = it.w;
+        drawProgress(cv, pb);
+    } else {
+        drawSeparator(cv, it.x, it.y, it.w);
+    }
+}
+
+// 文字墨迹（相对行顶原点）进节点的缓存：同一段文字、字号、字体只算一次。
+function inkOfText(sc: Ref<Scene>, nd: Ref<MNode>, t: string, size_px: int, font: int): void {
+    if (nd.ik_size == size_px && nd.ik_font == font && nd.ik_text == t) {
+        return;
+    }
+    textInk(font, size_px, t, sc.ink);
+    nd.ik_text = t;
+    nd.ik_size = size_px;
+    nd.ik_font = font;
+    nd.rx0 = listGet(sc.ink, 0);
+    nd.ry0 = listGet(sc.ink, 1);
+    nd.rx1 = listGet(sc.ink, 2);
+    nd.ry1 = listGet(sc.ink, 3);
+}
+
+// 把矩形并进节点自己的墨迹。
+function inkAdd(nd: Ref<MNode>, x0: int, y0: int, x1: int, y1: int): void {
+    if (x0 >= x1 || y0 >= y1) {
+        return;
+    }
+    if (nd.ix0 >= nd.ix1) {
+        nd.ix0 = x0;
+        nd.iy0 = y0;
+        nd.ix1 = x1;
+        nd.iy1 = y1;
+        return;
+    }
+    if (x0 < nd.ix0) {
+        nd.ix0 = x0;
+    }
+    if (y0 < nd.iy0) {
+        nd.iy0 = y0;
+    }
+    if (x1 > nd.ix1) {
+        nd.ix1 = x1;
+    }
+    if (y1 > nd.iy1) {
+        nd.iy1 = y1;
+    }
+}
+
+// 画一个节点并记下它实际动过的范围（它的墨迹）：文字的范围由文字引擎在绘制时记账，其余从绘制记录里读。
+function paintKeep(sc: Ref<Scene>, app: Ref<App>, cv: Ref<Canvas>, i: int, nd: Ref<MNode>, ops: List<int>): void {
+    const mark: int = listLen(ops);
+    textInkBegin();
+    paintNode(sc, app, cv, i, nd);
+    const any: bool = textInkEnd(sc.ink);
+    capture(sc, i, nd, ops, mark);
+    if (any) {
+        inkAdd(nd, listGet(sc.ink, 0), listGet(sc.ink, 1), listGet(sc.ink, 2), listGet(sc.ink, 3));
+    }
+}
+
+function capture(sc: Ref<Scene>, i: int, nd: Ref<MNode>, ops: List<int>, mark: int): void {
+    nd.ix0 = 0;
+    nd.iy0 = 0;
+    nd.ix1 = 0;
+    nd.iy1 = 0;
+    nd.painted = true;
+    const it = listGet(sc.flex, i);
+    nd.px = dipToPxK(it.x, sc.k);
+    nd.py = dipToPxK(it.y, sc.k);
+    let at: int = mark;
+    const end: int = listLen(ops);
+    while (at < end) {
+        const op: int = listGet(ops, at);
+        const a: int = listGet(ops, at + 1);
+        const b: int = listGet(ops, at + 2);
+        const c: int = listGet(ops, at + 3);
+        const d: int = listGet(ops, at + 4);
+        if (op == OP_TEXT) {
+            // 文字的范围由 paintKeep 从文字引擎取。
+        } else if (op == OP_LINE) {
+            let x0: int = a;
+            let x1: int = c;
+            if (c < a) {
+                x0 = c;
+                x1 = a;
+            }
+            let y0: int = b;
+            let y1: int = d;
+            if (d < b) {
+                y0 = d;
+                y1 = b;
+            }
+            inkAdd(nd, x0, y0, x1 + 1, y1 + 1);
+        } else if (op == OP_BLIT) {
+            const e: int = listGet(ops, at + 5);
+            const f: int = listGet(ops, at + 6);
+            inkAdd(nd, e, f, e + c, f + d);
+        } else {
+            inkAdd(nd, a, b, a + c, b + d);
+        }
+        at = at + OP_SLOTS;
+    }
+}
+
+// 整窗重画：清底，按先序画所有可见节点；keep 为真时记下各节点的墨迹并重算子树范围。
+export function paintFull(sc: Ref<Scene>, app: Ref<App>, cv: Ref<Canvas>, keep: bool): void {
+    surfaceClear(cv.h, sc.bg);
+    const s: Surf = surfAt(cv.h);
+    const ops: List<int> = s.ops;
+    const n: int = listLen(sc.nodes);
+    let i: int = 0;
+    while (i < n) {
+        const nd = listGet(sc.nodes, i);
+        if (!nd.vis) {
+            if (keep) {
+                nd.painted = false;
+                nd.pd = false;
+            }
+            i = i + 1;
+            continue;
+        }
+        if (!keep) {
+            paintNode(sc, app, cv, i, nd);
+        } else {
+            paintKeep(sc, app, cv, i, nd, ops);
+            nd.pd = false;
+            nd.bx0 = nd.ix0;
+            nd.by0 = nd.iy0;
+            nd.bx1 = nd.ix1;
+            nd.by1 = nd.iy1;
+        }
+        i = i + 1;
+    }
+    if (!keep) {
+        return;
+    }
+    i = n - 1;
+    while (i > 0) {
+        const nd = listGet(sc.nodes, i);
+        if (nd.vis && nd.bx0 < nd.bx1) {
+            boundAdd(listGet(sc.nodes, listGet(sc.flex, i).parent), nd.bx0, nd.by0, nd.bx1, nd.by1);
+        }
+        i = i - 1;
+    }
+    drain(sc.q_paint);
+    sc.full = false;
+    sc.full_paints = sc.full_paints + 1;
+}
+
+// 把矩形并进节点的子树范围；范围没变返回 false。
+function boundAdd(nd: Ref<MNode>, x0: int, y0: int, x1: int, y1: int): bool {
+    if (nd.bx0 >= nd.bx1) {
+        nd.bx0 = x0;
+        nd.by0 = y0;
+        nd.bx1 = x1;
+        nd.by1 = y1;
+        return true;
+    }
+    let any: bool = false;
+    if (x0 < nd.bx0) {
+        nd.bx0 = x0;
+        any = true;
+    }
+    if (y0 < nd.by0) {
+        nd.by0 = y0;
+        any = true;
+    }
+    if (x1 > nd.bx1) {
+        nd.bx1 = x1;
+        any = true;
+    }
+    if (y1 > nd.by1) {
+        nd.by1 = y1;
+        any = true;
+    }
+    return any;
+}
+
+// 节点自己的墨迹并进它与各级祖先的子树范围。
+function boundUp(sc: Ref<Scene>, i: int, nd: Ref<MNode>): void {
+    if (nd.ix0 >= nd.ix1) {
+        return;
+    }
+    let k: int = i;
+    while (k >= 0) {
+        if (!boundAdd(listGet(sc.nodes, k), nd.ix0, nd.iy0, nd.ix1, nd.iy1)) {
+            return;
+        }
+        k = listGet(sc.flex, k).parent;
+    }
+}
+
+// 矩形并进脏区。
+function dirtyAdd(sc: Ref<Scene>, x0: int, y0: int, x1: int, y1: int): void {
+    if (x0 >= x1 || y0 >= y1) {
+        return;
+    }
+    const d = sc.d;
+    if (listGet(d, 0) >= listGet(d, 2)) {
+        listSet(d, 0, x0);
+        listSet(d, 1, y0);
+        listSet(d, 2, x1);
+        listSet(d, 3, y1);
+        return;
+    }
+    if (x0 < listGet(d, 0)) {
+        listSet(d, 0, x0);
+    }
+    if (y0 < listGet(d, 1)) {
+        listSet(d, 1, y0);
+    }
+    if (x1 > listGet(d, 2)) {
+        listSet(d, 2, x1);
+    }
+    if (y1 > listGet(d, 3)) {
+        listSet(d, 3, y1);
+    }
+}
+
+// 待重画节点的新墨迹的估计（画之前要用它定脏区）：文字按字形精确算；容器是它的盒子；其余组件取盒子并上
+// 旧墨迹平移到新位置。估计不准（比如输入的文字溢出了框）会在画完后被查出，改为整窗重画。
+function predict(sc: Ref<Scene>, i: int, nd: Ref<MNode>): void {
+    const it = listGet(sc.flex, i);
+    const k: int = sc.k;
+    const x: int = dipToPxK(it.x, k);
+    const y: int = dipToPxK(it.y, k);
+    const kind: int = nd.kind;
+    if (kind == K_TEXT) {
+        inkOfText(sc, nd, nd.text, dipToPxK(sc.size, k), sc.font);
+        nd.ix0 = x + nd.rx0;
+        nd.iy0 = y + nd.ry0;
+        nd.ix1 = x + nd.rx1;
+        nd.iy1 = y + nd.ry1;
+        return;
+    }
+    const w: int = dipToPxK(it.x + it.w, k) - x;
+    let h: int = dipToPxK(it.y + it.h, k) - y;
+    if (kind == K_COL || kind == K_ROW) {
+        nd.ix0 = 0;
+        nd.iy0 = 0;
+        nd.ix1 = 0;
+        nd.iy1 = 0;
+        if (nd.fill >= 0 || nd.stroke >= 0) {
+            inkAdd(nd, x, y, x + w, y + h);
+        }
+        return;
+    }
+    if (kind == K_INPUT) {
+        h = dipToPxK(it.y + INPUT_H, k) - y;
+    }
+    if (nd.painted) {
+        const dx: int = x - nd.px;
+        const dy: int = y - nd.py;
+        nd.ix0 = nd.ix0 + dx;
+        nd.ix1 = nd.ix1 + dx;
+        nd.iy0 = nd.iy0 + dy;
+        nd.iy1 = nd.iy1 + dy;
+    } else {
+        nd.ix0 = 0;
+        nd.iy0 = 0;
+        nd.ix1 = 0;
+        nd.iy1 = 0;
+    }
+    inkAdd(nd, x, y, x + w, y + h);
+}
+
+// 闭包的一趟：与脏区相交、又没被脏区包住的不可裁剪节点（容器以外的都是）整个并进脏区。按子树范围剪枝。
+function closeOver(sc: Ref<Scene>, i: int, sw: int, sh: int): void {
+    const nd = listGet(sc.nodes, i);
+    const d = sc.d;
+    if (!nd.vis || nd.bx0 >= listGet(d, 2) || nd.bx1 <= listGet(d, 0) || nd.by0 >= listGet(d, 3) || nd.by1 <= listGet(d, 1)) {
+        return;
+    }
+    if (nd.kind != K_COL && nd.kind != K_ROW) {
+        let x0: int = nd.ix0;
+        let y0: int = nd.iy0;
+        let x1: int = nd.ix1;
+        let y1: int = nd.iy1;
+        if (x0 < 0) {
+            x0 = 0;
+        }
+        if (y0 < 0) {
+            y0 = 0;
+        }
+        if (x1 > sw) {
+            x1 = sw;
+        }
+        if (y1 > sh) {
+            y1 = sh;
+        }
+        if (x0 >= x1 || y0 >= y1 || x0 >= listGet(d, 2) || x1 <= listGet(d, 0) || y0 >= listGet(d, 3) || y1 <= listGet(d, 1)) {
+            return;
+        }
+        if (x0 < listGet(d, 0) || y0 < listGet(d, 1) || x1 > listGet(d, 2) || y1 > listGet(d, 3)) {
+            dirtyAdd(sc, x0, y0, x1, y1);
+            sc.grown = true;
+        }
+        return;
+    }
+    let k: int = listGet(sc.flex, i).first;
+    while (k >= 0) {
+        closeOver(sc, k, sw, sh);
+        k = listGet(sc.flex, k).next;
+    }
+}
+
+// 重画脏区内的节点：容器的底色经裁到脏区的画布画（填充可以精确裁剪），其余节点整个画并核对墨迹没有越出脏区。
+function paintIn(sc: Ref<Scene>, app: Ref<App>, i: int, ops: List<int>, sw: int, sh: int): void {
+    const nd = listGet(sc.nodes, i);
+    const d = sc.d;
+    if (!nd.vis || nd.bx0 >= listGet(d, 2) || nd.bx1 <= listGet(d, 0) || nd.by0 >= listGet(d, 3) || nd.by1 <= listGet(d, 1)) {
+        return;
+    }
+    if (nd.kind != K_COL && nd.kind != K_ROW) {
+        if (nd.ix0 >= listGet(d, 2) || nd.ix1 <= listGet(d, 0) || nd.iy0 >= listGet(d, 3) || nd.iy1 <= listGet(d, 1)) {
+            return;
+        }
+        paintKeep(sc, app, listGet(sc.cvs, 0), i, nd, ops);
+        boundUp(sc, i, nd);
+        let x0: int = nd.ix0;
+        let y0: int = nd.iy0;
+        let x1: int = nd.ix1;
+        let y1: int = nd.iy1;
+        if (x0 < 0) {
+            x0 = 0;
+        }
+        if (y0 < 0) {
+            y0 = 0;
+        }
+        if (x1 > sw) {
+            x1 = sw;
+        }
+        if (y1 > sh) {
+            y1 = sh;
+        }
+        if (x0 < x1 && y0 < y1 && (x0 < listGet(d, 0) || y0 < listGet(d, 1) || x1 > listGet(d, 2) || y1 > listGet(d, 3))) {
+            sc.overflow = true;
+        }
+        return;
+    }
+    if (nd.fill >= 0 || nd.stroke >= 0) {
+        paintNode(sc, app, listGet(sc.cvs, 1), i, nd);
+        nd.painted = true;
+    }
+    let k: int = listGet(sc.flex, i).first;
+    while (k >= 0) {
+        paintIn(sc, app, k, ops, sw, sh);
+        k = listGet(sc.flex, k).next;
+    }
+}
+
+// 脏区与面 [0, sw) × [0, sh) 求交，返回求交后的面积。
+function dirtyArea(sc: Ref<Scene>, sw: int, sh: int): int {
+    const d = sc.d;
+    if (listGet(d, 0) < 0) {
+        listSet(d, 0, 0);
+    }
+    if (listGet(d, 1) < 0) {
+        listSet(d, 1, 0);
+    }
+    if (listGet(d, 2) > sw) {
+        listSet(d, 2, sw);
+    }
+    if (listGet(d, 3) > sh) {
+        listSet(d, 3, sh);
+    }
+    if (listGet(d, 0) >= listGet(d, 2) || listGet(d, 1) >= listGet(d, 3)) {
+        return 0;
+    }
+    return (listGet(d, 2) - listGet(d, 0)) * (listGet(d, 3) - listGet(d, 1));
+}
+
+// 局部重画。返回有没有动过像素。
+function paintDamage(sc: Ref<Scene>, app: Ref<App>, cv: Ref<Canvas>): bool {
+    const d = sc.d;
+    const sw: int = cv.clip_w;
+    const sh: int = cv.clip_h;
+    // 先用便宜的估计（旧墨迹并上新盒子，不排字形）看脏区是否已过半：过半就直接整窗重画，省掉逐个预估文字墨迹。
+    listSet(d, 0, 0);
+    listSet(d, 2, 0);
+    for (i in sc.q_paint) {
+        const nd = listGet(sc.nodes, i);
+        if (nd.painted) {
+            dirtyAdd(sc, nd.ix0, nd.iy0, nd.ix1, nd.iy1);
+        }
+        if (nd.vis) {
+            const it = listGet(sc.flex, i);
+            const x: int = dipToPxK(it.x, sc.k);
+            const y: int = dipToPxK(it.y, sc.k);
+            dirtyAdd(sc, x, y, dipToPxK(it.x + it.w, sc.k), dipToPxK(it.y + it.h, sc.k));
+        }
+    }
+    if (dirtyArea(sc, sw, sh) * 2 > sw * sh) {
+        paintFull(sc, app, cv, true);
+        return true;
+    }
+    listSet(d, 0, 0);
+    listSet(d, 2, 0);
+    for (i in sc.q_paint) {
+        const nd = listGet(sc.nodes, i);
+        nd.pd = false;
+        if (nd.painted) {
+            dirtyAdd(sc, nd.ix0, nd.iy0, nd.ix1, nd.iy1);
+        }
+        if (nd.vis) {
+            predict(sc, i, nd);
+            dirtyAdd(sc, nd.ix0, nd.iy0, nd.ix1, nd.iy1);
+            boundUp(sc, i, nd);
+        } else {
+            nd.painted = false;
+        }
+    }
+    drain(sc.q_paint);
+    if (dirtyArea(sc, sw, sh) == 0) {
+        sc.skips = sc.skips + 1;
+        return false;
+    }
+    sc.grown = true;
+    while (sc.grown) {
+        sc.grown = false;
+        closeOver(sc, 0, sw, sh);
+    }
+    const dw: int = listGet(d, 2) - listGet(d, 0);
+    const dh: int = listGet(d, 3) - listGet(d, 1);
+    if (dw * dh * 2 > sw * sh) {
+        paintFull(sc, app, cv, true);
+        return true;
+    }
+    const part = listGet(sc.cvs, 1);
+    part.clip_x = listGet(d, 0);
+    part.clip_y = listGet(d, 1);
+    part.clip_w = dw;
+    part.clip_h = dh;
+    surfaceFillRect(cv.h, listGet(d, 0), listGet(d, 1), dw, dh, sc.bg);
+    const s: Surf = surfAt(cv.h);
+    sc.overflow = false;
+    paintIn(sc, app, 0, s.ops, sw, sh);
+    if (sc.overflow) {
+        paintFull(sc, app, cv, true);
+        return true;
+    }
+    sc.part_paints = sc.part_paints + 1;
+    return true;
+}
+
+/// 一帧里收集焦点、悬停、动画相位与布局的变化，再整窗或局部重画。always 为真时恒整窗重画。返回这一帧有没有动过像素。
+export function sceneFrame(sc: Ref<Scene>, app: Ref<App>, cv: Ref<Canvas>, always: bool): bool {
+    const focus: int = focusTopId(app);
+    if (focus != sc.focus_id) {
+        markId(sc, sc.focus_id);
+        sc.focus_node = markId(sc, focus);
+        sc.focus_id = focus;
+        if (sc.focus_node >= 0 && listGet(sc.nodes, sc.focus_node).kind != K_INPUT) {
+            sc.focus_node = -1; // 只有输入框的画面随光标闪烁相位变
+        }
+    }
+    if (app.hover_id != sc.hover_id) {
+        markId(sc, sc.hover_id);
+        markId(sc, app.hover_id);
+        sc.hover_id = app.hover_id;
+    }
+    if (sc.focus_node >= 0 || sc.indet > 0) {
+        const anim: int = guiQuery(CAP_ANIM_MS);
+        if (sc.focus_node >= 0 && (anim / 530) % 2 != sc.blink) {
+            sc.blink = (anim / 530) % 2;
+            markPaint(sc, sc.focus_node);
+        }
+        if (sc.indet > 0 && (anim / 64) % 12 != sc.stripe) {
+            sc.stripe = (anim / 64) % 12;
+            for (i, nd in sc.nodes) {
+                if (nd.kind == K_BAR && indeterminate(listGet(sc.bars, nd.wi))) {
+                    markPaint(sc, i);
+                }
+            }
+        }
+    }
+    if (sc.lay) {
+        sc.lay = false;
+        flexLayout(sc.flex, app.w, app.h, sc.changed);
+        for (i in sc.changed) {
+            const nd = listGet(sc.nodes, i);
+            zoneSync(sc, i, nd);
+            if (nd.vis) {
+                markPaint(sc, i);
+            }
+        }
+        drain(sc.changed);
+        for (r in sc.q_shown) {
+            let i: int = r;
+            const end: int = listGet(sc.flex, r).end;
+            while (i < end) {
+                const nd = listGet(sc.nodes, i);
+                zoneSync(sc, i, nd);
+                if (nd.vis) {
+                    markPaint(sc, i);
+                }
+                i = i + 1;
+            }
+        }
+        drain(sc.q_shown);
+    }
+    if (sc.full || always) {
+        paintFull(sc, app, cv, true);
+        return true;
+    }
+    if (listLen(sc.q_paint) == 0) {
+        sc.skips = sc.skips + 1;
+        return false;
+    }
+    return paintDamage(sc, app, cv);
+}

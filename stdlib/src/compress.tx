@@ -4,13 +4,13 @@
 //
 // 解压全量（RFC 1951 §3.2 inflate：stored＋fixed Huffman＋dynamic Huffman
 // 三形态；RFC 1950 §2 zlib 包装＋adler32；RFC 1952 §2 gzip 包装＋CRC32＋
-// ISIZE）。压缩面＝stored 块写入器（roundtrip 正确、压缩比 1.0；真实
-// Huffman 压缩编码器**登记评估位不实施**——README 如实注记；写入器输出
-// 与 Python zlib level-0 stored 布局对单块载荷逐字节一致——向量文件
-// tests/vectors/ 下 zlib_store0/gzip_store 行）。
+// ISIZE）。压缩面：deflate／zlibCompress／gzipCompress（LZ77＋动态或固定
+// 哈夫曼、按块择优、stored 兜底，级别 0..9，见文件末节）；另保留 stored 块
+// 写入器 deflateStore 等（输出与 Python zlib level-0 stored 布局对单块载荷
+// 逐字节一致——向量文件 tests/vectors/ 下 zlib_store0/gzip_store 行）。
 //
-// 字节域容器＝List<int>（元素 0..255）：语言面 string 恒良构 UTF-8（D3 §一），
-// 任意二进制不经 string——bytes.tx 头注同源。解压输出上限 64 MiB
+// 字节域容器＝Bytes：输入经 bytesAsList 零拷贝当作 List<u8> 读，输出直接写进 Bytes；
+// 任意二进制不经 string（string 恒为良构 UTF-8）。解压输出上限 64 MiB
 //（解压炸弹结构化拒绝）。实现取 puff.c（Mark Adler，公有领域）的
 // 规范解码结构：counts/symbols 规范码构造＋逐位解码；oversubscribed 拒绝、
 // incomplete 仅在"单长 1 码"形态容忍（lencode/dencode 同 puff 判据）。
@@ -162,13 +162,13 @@ function dext(): List<int> {
 // —— 位读取器（LSB-first；不足 need 位返回 -1＝流终）——
 
 struct BitR {
-    data: List<int>,
+    data: List<u8>,
     pos: int,
     bitbuf: int,
     bitcnt: int,
 }
 
-function newBitR(data: List<int>): Ref<BitR> {
+function newBitR(data: List<u8>): Ref<BitR> {
     return new BitR { data: data, pos: 0, bitbuf: 0, bitcnt: 0 };
 }
 
@@ -177,7 +177,7 @@ function bits(br: Ref<BitR>, need: int): int {
         if (br.pos >= listLen(br.data)) {
             return -1;
         }
-        br.bitbuf = br.bitbuf | ((listTryGet(br.data, br.pos) catch 0) << br.bitcnt);
+        br.bitbuf = br.bitbuf | (((listTryGet(br.data, br.pos) catch 0) as int) << br.bitcnt);
         br.pos = br.pos + 1;
         br.bitcnt = br.bitcnt + 8;
     }
@@ -319,7 +319,7 @@ function fixedDist(): Ref<Huff> {
 
 // Huffman 块解码（litlen＋dist 表；输出写入 out；返回 0 ok / -1 err）。
 function decodeCodes(br: Ref<BitR>, litlen: Ref<Huff>, dist: Ref<Huff>,
-    out: List<int>, maximum: int): int {
+    out: Bytes, maximum: int): int {
     const lb: List<int> = lbase();
     const lx: List<int> = lext();
     const db: List<int> = dbase();
@@ -331,10 +331,10 @@ function decodeCodes(br: Ref<BitR>, litlen: Ref<Huff>, dist: Ref<Huff>,
             return -1;
         }
         if (sym < 256) {
-            if (listLen(out) >= maximum) {
+            if (bytesLen(out) >= maximum) {
                 return -1;
             }
-            listPush(out, sym);
+            bytesPush(out, sym);
         } else if (sym == 256) {
             running = false;
         } else {
@@ -356,16 +356,16 @@ function decodeCodes(br: Ref<BitR>, litlen: Ref<Huff>, dist: Ref<Huff>,
                 return -1;
             }
             const distance: int = (listTryGet(db, dsym) catch 0) + extraD;
-            if (distance > listLen(out)) {
+            if (distance > bytesLen(out)) {
                 return -1; // 回引越界
             }
             let i: int = 0;
             while (i < length) {
-                if (listLen(out) >= maximum) {
+                if (bytesLen(out) >= maximum) {
                     return -1;
                 }
-                const from: int = listLen(out) - distance;
-                listPush(out, listTryGet(out, from) catch 0);
+                const from: int = bytesLen(out) - distance;
+                bytesPush(out, bytesGet(out, from) ?? 0);
                 i = i + 1;
             }
         }
@@ -517,17 +517,19 @@ function tailFrom(xs: List<int>, from: int): List<int> {
 
 // —— inflate 主循环（RFC 1951 §3.2.4 三块形态） ——
 
-export function inflate(data: List<int>): List<int> | Error {
+/// 解一条原始 DEFLATE 流（RFC 1951，stored、固定与动态哈夫曼三种块）；输出超过 64 MiB、截断或坏码返回 Error。
+export function inflate(data: Bytes): Bytes | Error {
     return (inflatePart(data, 0, MAX_OUT)?).data;
 }
 
-export struct InflatePart { data: List<int>, next: int }
-// 从 start 解一条 DEFLATE 流，next 是末块后首字节；膨胀中即限制输出。
-export function inflatePart(data: List<int>, start: int, maximum: int): InflatePart | Error {
-    if (start < 0 || start > listLen(data) || maximum < 0 || maximum > MAX_OUT) { return err("compress: 无效输入位置或输出上限"); }
-    const br: Ref<BitR> = newBitR(data);
+/// inflatePart 的结果：data 为解出的字节，next 为流末块之后第一个字节的位置。
+export struct InflatePart { data: Bytes, next: int }
+/// 从 start 处解一条 DEFLATE 流，输出至多 maximum 字节（0..64 MiB，膨胀途中即限制）；流之后的字节不读，位置见 next。
+export function inflatePart(data: Bytes, start: int, maximum: int): InflatePart | Error {
+    if (start < 0 || start > bytesLen(data) || maximum < 0 || maximum > MAX_OUT) { return err("compress: 无效输入位置或输出上限"); }
+    const br: Ref<BitR> = newBitR(bytesAsList(data));
     br.pos = start;
-    const out: List<int> = listNew();
+    const out: Bytes = bytesNew(0);
     const litFixed: Ref<Huff> = fixedLitlen();
     const distFixed: Ref<Huff> = fixedDist();
     let final: int = 0;
@@ -544,10 +546,10 @@ export function inflatePart(data: List<int>, start: int, maximum: int): InflateP
             if (br.pos + 4 > listLen(br.data)) {
                 return err("compress: stored 头截断");
             }
-            const l0: int = listTryGet(br.data, br.pos) catch 0;
-            const l1: int = listTryGet(br.data, br.pos + 1) catch 0;
-            const n0: int = listTryGet(br.data, br.pos + 2) catch 0;
-            const n1: int = listTryGet(br.data, br.pos + 3) catch 0;
+            const l0: int = (listTryGet(br.data, br.pos) catch 0) as int;
+            const l1: int = (listTryGet(br.data, br.pos + 1) catch 0) as int;
+            const n0: int = (listTryGet(br.data, br.pos + 2) catch 0) as int;
+            const n1: int = (listTryGet(br.data, br.pos + 3) catch 0) as int;
             br.pos = br.pos + 4;
             const blockLen: int = l0 | (l1 << 8);
             const nlen: int = n0 | (n1 << 8);
@@ -557,14 +559,10 @@ export function inflatePart(data: List<int>, start: int, maximum: int): InflateP
             if (br.pos + blockLen > listLen(br.data)) {
                 return err("compress: stored 数据截断");
             }
-            if (blockLen > maximum - listLen(out)) {
+            if (blockLen > maximum - bytesLen(out)) {
                 return err("compress: 输出超上限");
             }
-            let i: int = 0;
-            while (i < blockLen) {
-                listPush(out, listTryGet(br.data, br.pos + i) catch 0);
-                i = i + 1;
-            }
+            bytesAppend(out, bytesSlice(data, br.pos, blockLen));
             br.pos = br.pos + blockLen;
         } else if (btype == 1) {
             const r: int = decodeCodes(br, litFixed, distFixed, out, maximum);
@@ -590,11 +588,12 @@ export function inflatePart(data: List<int>, start: int, maximum: int): InflateP
 
 // —— 校验和（adler32 RFC 1950 §8；crc32 ISO 3309/ITU-T V.42）——
 
-export function adler32(data: List<int>): int {
+/// Adler-32 校验和（RFC 1950 §8.2），结果在 0..2^32-1。
+export function adler32(data: Bytes): int {
     let a: int = 1;
     let b: int = 0;
-    for (d in data) {
-        a = (a + d) % 65521;
+    for (d in bytesAsList(data)) {
+        a = (a + (d as int)) % 65521;
         b = (b + a) % 65521;
     }
     return b * 65536 + a;
@@ -620,23 +619,30 @@ function crcTable(): List<int> {
     return t;
 }
 
-export function crc32(data: List<int>): int {
+/// CRC-32（ISO 3309／ITU-T V.42，gzip 与 PNG 所用多项式 0xEDB88320），结果在 0..2^32-1。
+export function crc32(data: Bytes): int {
     const t: List<int> = crcTable();
     let c: int = 4294967295;
-    for (d in data) {
-        c = (listTryGet(t, (c ^ d) & 0xFF) catch 0) ^ (c >>> 8);
+    for (d in bytesAsList(data)) {
+        c = (listTryGet(t, (c ^ (d as int)) & 0xFF) catch 0) ^ (c >>> 8);
     }
     return (c ^ 4294967295) & 0xFFFFFFFF;
 }
 
 // —— zlib 包装（RFC 1950 §2；CMF/FLG 头＋adler32 尾）——
 
-export function zlibDecompress(data: List<int>): List<int> | Error {
-    if (listLen(data) < 6) {
+function at(data: Bytes, i: int): int {
+    return bytesGet(data, i) ?? 0;
+}
+
+/// 解 zlib 流（RFC 1950）：核对 CMF/FLG 头与 adler32 尾；不支持预置字典。输出超过 64 MiB 或校验不符返回 Error。
+export function zlibDecompress(data: Bytes): Bytes | Error {
+    const n: int = bytesLen(data);
+    if (n < 6) {
         return err("zlib: 流过短");
     }
-    const cmf: int = listTryGet(data, 0) catch 0;
-    const flg: int = listTryGet(data, 1) catch 0;
+    const cmf: int = at(data, 0);
+    const flg: int = at(data, 1);
     if ((cmf & 0x0F) != 8) {
         return err("zlib: 压缩方法非 deflate");
     }
@@ -649,12 +655,8 @@ export function zlibDecompress(data: List<int>): List<int> | Error {
     if ((flg & 32) != 0) {
         return err("zlib: 预置字典不支持");
     }
-    const body: List<int> = subList(data, 2, listLen(data) - 4);
-    const out: List<int> = inflate(body)?;
-    const want: int = ((listTryGet(data, listLen(data) - 4) catch 0) << 24)
-    | ((listTryGet(data, listLen(data) - 3) catch 0) << 16)
-    | ((listTryGet(data, listLen(data) - 2) catch 0) << 8)
-    | (listTryGet(data, listLen(data) - 1) catch 0);
+    const out: Bytes = inflate(bytesSlice(data, 2, n - 6))?;
+    const want: int = (at(data, n - 4) << 24) | (at(data, n - 3) << 16) | (at(data, n - 2) << 8) | at(data, n - 1);
     if (adler32(out) != want) {
         return err("zlib: adler32 校验失败");
     }
@@ -669,18 +671,19 @@ const GZIP_FCOMMENT: int = 16;
 const GZIP_FHCRC: int = 2;
 const GZIP_FRESERVED: int = 224;
 
-export function gzipDecompress(data: List<int>): List<int> | Error {
-    const n: int = listLen(data);
+/// 解单个 gzip 成员（RFC 1952）：跳过 FEXTRA、FNAME、FCOMMENT、FHCRC，核对 CRC32 与 ISIZE。多成员与有界解码用 std/gzip 的 gzipDecode。
+export function gzipDecompress(data: Bytes): Bytes | Error {
+    const n: int = bytesLen(data);
     if (n < 18) {
         return err("gzip: 流过短");
     }
-    if ((listTryGet(data, 0) catch 0) != 0x1F || (listTryGet(data, 1) catch 0) != 0x8B) {
+    if (at(data, 0) != 0x1F || at(data, 1) != 0x8B) {
         return err("gzip: magic 不符");
     }
-    if ((listTryGet(data, 2) catch 0) != 8) {
+    if (at(data, 2) != 8) {
         return err("gzip: 压缩方法非 deflate");
     }
-    const flg: int = listTryGet(data, 3) catch 0;
+    const flg: int = at(data, 3);
     if ((flg & GZIP_FRESERVED) != 0) {
         return err("gzip: 保留位置位");
     }
@@ -689,20 +692,20 @@ export function gzipDecompress(data: List<int>): List<int> | Error {
         if (p + 2 > n) {
             return err("gzip: FEXTRA 截断");
         }
-        const xlen: int = ((listTryGet(data, p) catch 0) | ((listTryGet(data, p + 1) catch 0) << 8));
+        const xlen: int = at(data, p) | (at(data, p + 1) << 8);
         p = p + 2 + xlen;
         if (p > n) {
             return err("gzip: FEXTRA 截断");
         }
     }
     if ((flg & GZIP_FNAME) != 0) {
-        while (p < n && (listTryGet(data, p) catch 1) != 0) {
+        while (p < n && at(data, p) != 0) {
             p = p + 1;
         }
         p = p + 1;
     }
     if ((flg & GZIP_FCOMMENT) != 0) {
-        while (p < n && (listTryGet(data, p) catch 1) != 0) {
+        while (p < n && at(data, p) != 0) {
             p = p + 1;
         }
         p = p + 1;
@@ -713,46 +716,31 @@ export function gzipDecompress(data: List<int>): List<int> | Error {
     if (p + 8 > n) {
         return err("gzip: 体/尾截断");
     }
-    const body: List<int> = subList(data, p, n - 8);
-    const out: List<int> = inflate(body)?;
-    const wantCrc: int = ((listTryGet(data, n - 8) catch 0) | ((listTryGet(data, n - 7) catch 0) << 8)
-        | ((listTryGet(data, n - 6) catch 0) << 16) | ((listTryGet(data, n - 5) catch 0) << 24))
-    & 0xFFFFFFFF;
+    const out: Bytes = inflate(bytesSlice(data, p, n - 8 - p))?;
+    const wantCrc: int = (at(data, n - 8) | (at(data, n - 7) << 8) | (at(data, n - 6) << 16) | (at(data, n - 5) << 24)) & 0xFFFFFFFF;
     if (crc32(out) != wantCrc) {
         return err("gzip: crc32 校验失败");
     }
-    const wantSize: int = (listTryGet(data, n - 4) catch 0) | ((listTryGet(data, n - 3) catch 0) << 8)
-    | ((listTryGet(data, n - 2) catch 0) << 16) | ((listTryGet(data, n - 1) catch 0) << 24);
-    if ((listLen(out) & 0xFFFFFFFF) != (wantSize & 0xFFFFFFFF)) {
+    const wantSize: int = at(data, n - 4) | (at(data, n - 3) << 8) | (at(data, n - 2) << 16) | (at(data, n - 1) << 24);
+    if ((bytesLen(out) & 0xFFFFFFFF) != (wantSize & 0xFFFFFFFF)) {
         return err("gzip: ISIZE 不符");
     }
     return out;
 }
 
-function subList(xs: List<int>, from: int, to: int): List<int> {
-    const t: List<int> = listNew();
-    let i: int = from;
-    while (i < to && i < listLen(xs)) {
-        listPush(t, listTryGet(xs, i) catch 0);
-        i = i + 1;
-    }
-    return t;
-}
+// —— stored 块写入器（只存不压，压缩比 1.0；真正的压缩见文件末节 deflate）——
 
-// —— stored 块写入器（压缩面：roundtrip 正确；压缩比 1.0——真实
-//     Huffman 压缩编码器登记评估位不实施）——
-
-function storeBlocks(data: List<int>): List<int> {
-    const out: List<int> = listNew();
-    const n: int = listLen(data);
+function storeBlocks(data: Bytes): Bytes {
+    const out: Bytes = bytesNew(0);
+    const n: int = bytesLen(data);
     let off: int = 0;
     if (n == 0) {
         // 空输入：单 final stored 空块（01 00 00 FF FF——zlib 同形）。
-        listPush(out, 1);
-        listPush(out, 0);
-        listPush(out, 0);
-        listPush(out, 255);
-        listPush(out, 255);
+        bytesPush(out, 1);
+        bytesPush(out, 0);
+        bytesPush(out, 0);
+        bytesPush(out, 255);
+        bytesPush(out, 255);
         return out;
     }
     while (off < n) {
@@ -765,69 +753,835 @@ function storeBlocks(data: List<int>): List<int> {
         if (off + take >= n) {
             isLast = 1;
         }
-        listPush(out, isLast);
-        listPush(out, take & 0xFF);
-        listPush(out, (take >>> 8) & 0xFF);
-        listPush(out, (~take) & 0xFF);
-        listPush(out, ((~take) >>> 8) & 0xFF);
-        let i: int = 0;
-        while (i < take) {
-            listPush(out, listTryGet(data, off + i) catch 0);
-            i = i + 1;
-        }
+        bytesPush(out, isLast);
+        bytesPush(out, take & 0xFF);
+        bytesPush(out, (take >>> 8) & 0xFF);
+        bytesPush(out, (~take) & 0xFF);
+        bytesPush(out, ((~take) >>> 8) & 0xFF);
+        bytesAppend(out, bytesSlice(data, off, take));
         off = off + take;
     }
     return out;
 }
 
-export function deflateStore(data: List<int>): List<int> {
+/// 只写 stored 块（不压缩）的原始 DEFLATE 流：输出比输入略大（每 65535 字节一块，每块 5 字节块头），压缩比约 1.0。
+/// 需要真正压缩时用 deflate／deflateLevel。
+export function deflateStore(data: Bytes): Bytes {
     return storeBlocks(data);
 }
 
-export function zlibCompressStore(data: List<int>): List<int> {
-    const out: List<int> = listNew();
+/// 只写 stored 块的 zlib 流：压缩比约 1.0，另有 2 字节头、4 字节 adler32 尾与每块 5 字节块头的固定开销。
+/// 需要真正压缩时用 zlibCompress／zlibCompressLevel。
+export function zlibCompressStore(data: Bytes): Bytes {
+    const out: Bytes = bytesNew(0);
     // CMF=0x78（deflate＋32K 窗）；FLG=0x01（FLEVEL=0 最快——头校验 0x7801%31==0）。
-    listPush(out, 0x78);
-    listPush(out, 0x01);
-    appendAll(out, storeBlocks(data));
-    const a: int = adler32(data);
-    listPush(out, (a >>> 24) & 0xFF);
-    listPush(out, (a >>> 16) & 0xFF);
-    listPush(out, (a >>> 8) & 0xFF);
-    listPush(out, a & 0xFF);
+    bytesPush(out, 0x78);
+    bytesPush(out, 0x01);
+    bytesAppend(out, storeBlocks(data));
+    putBE32(out, adler32(data));
     return out;
 }
 
-export function gzipCompressStore(data: List<int>): List<int> {
-    const out: List<int> = listNew();
+/// 只写 stored 块的 gzip 成员：压缩比约 1.0，另有 10 字节头、8 字节尾（CRC32 与 ISIZE）与每块 5 字节块头的固定开销。
+/// 需要真正压缩时用 gzipCompress／gzipCompressLevel。
+export function gzipCompressStore(data: Bytes): Bytes {
     // 固定头：magic/CM/FLG=0/MTIME=0/XFL=0/OS=255(unknown)——canonical 形。
-    listPush(out, 0x1F);
-    listPush(out, 0x8B);
-    listPush(out, 8);
-    listPush(out, 0);
+    const out: Bytes = gzipHeader(0);
+    bytesAppend(out, storeBlocks(data));
+    gzipTrailer(out, data);
+    return out;
+}
+
+function putBE32(out: Bytes, v: int): void {
+    bytesPush(out, (v >>> 24) & 0xFF);
+    bytesPush(out, (v >>> 16) & 0xFF);
+    bytesPush(out, (v >>> 8) & 0xFF);
+    bytesPush(out, v & 0xFF);
+}
+
+function putLE32(out: Bytes, v: int): void {
+    bytesPush(out, v & 0xFF);
+    bytesPush(out, (v >>> 8) & 0xFF);
+    bytesPush(out, (v >>> 16) & 0xFF);
+    bytesPush(out, (v >>> 24) & 0xFF);
+}
+
+function gzipHeader(xfl: int): Bytes {
+    const out: Bytes = bytesNew(10);
+    bytesSet(out, 0, 0x1F);
+    bytesSet(out, 1, 0x8B);
+    bytesSet(out, 2, 8);
+    bytesSet(out, 8, xfl);
+    bytesSet(out, 9, 255);
+    return out;
+}
+
+function gzipTrailer(out: Bytes, data: Bytes): void {
+    putLE32(out, crc32(data));
+    putLE32(out, bytesLen(data) & 0xFFFFFFFF);
+}
+
+// ============================================================================
+// DEFLATE 压缩器（RFC 1951）：LZ77（3 字节散列链、32 KiB 窗口、可选一步惰性匹配）
+// ＋按块择优的哈夫曼编码。每块（至多 16384 个记号）分别算出动态哈夫曼、固定哈夫曼与
+// stored 三种写法的确切位数，取最小者；stored 兜底保证输出不会比输入大出块头开销以上。
+// 每个输入位置的匹配搜索步数由级别的链长上限封顶，整体为线性时间。
+// 级别 1～9 的取值仿 zlib：链长 4…4096、够长即停的长度 8…258；4 级起做惰性匹配。
+// ============================================================================
+
+const WSIZE: int = 32768;
+const WMASK: int = 32767;
+const HASH_MASK: int = 32767;
+const MIN_MATCH: int = 3;
+const MAX_MATCH: int = 258;
+const BLOCK_TOKENS: int = 16384;
+const TOO_FAR: int = 4096; // 长 3 的匹配距离超过它时不如直接写字面量
+
+// 级别参数：链长上限、够长即停、惰性匹配阈值（0＝不做惰性匹配）。
+function levelChain(level: int): int {
+    const t: List<int> = [0, 4, 8, 32, 16, 32, 128, 256, 1024, 4096];
+    return listGet(t, level);
+}
+
+function levelNice(level: int): int {
+    const t: List<int> = [0, 8, 16, 32, 16, 32, 128, 128, 258, 258];
+    return listGet(t, level);
+}
+
+function levelLazy(level: int): int {
+    const t: List<int> = [0, 0, 0, 0, 4, 16, 16, 32, 128, 258];
+    return listGet(t, level);
+}
+
+// —— 位写入器（LSB 先出，与 BitR 对称）——
+
+struct BitW {
+    out: Bytes,
+    buf: int,
+    cnt: int,
+}
+
+function putBits(w: Ref<BitW>, value: int, n: int): void {
+    w.buf = w.buf | (value << w.cnt);
+    w.cnt = w.cnt + n;
+    while (w.cnt >= 8) {
+        bytesPush(w.out, w.buf & 0xFF);
+        w.buf = w.buf >>> 8;
+        w.cnt = w.cnt - 8;
+    }
+}
+
+function alignByte(w: Ref<BitW>): void {
+    if (w.cnt > 0) {
+        bytesPush(w.out, w.buf & 0xFF);
+        w.buf = 0;
+        w.cnt = 0;
+    }
+}
+
+// —— 编码器状态 ——
+
+struct Enc {
+    data: List<u8>,
+    n: int,
+    tokens: List<int>, // 字面量＝字节值；匹配＝(距离 << 9) | 长度
+    litFreq: List<int>,
+    distFreq: List<int>,
+    lenSym: List<int>, // 长度 3..258 → 长度码序号 0..28
+    distSym: List<int>, // 距离 1..32768 → 距离码 0..29
+    lb: List<int>,
+    lx: List<int>,
+    db: List<int>,
+    dx: List<int>,
+    w: Ref<BitW>,
+}
+
+function filled(n: int, v: int): List<int> {
+    const t: List<int> = listNew();
     let i: int = 0;
-    while (i < 4) {
-        listPush(out, 0);
+    while (i < n) {
+        listPush(t, v);
         i = i + 1;
     }
-    listPush(out, 0);
-    listPush(out, 255);
-    appendAll(out, storeBlocks(data));
-    const c: int = crc32(data);
-    listPush(out, c & 0xFF);
-    listPush(out, (c >>> 8) & 0xFF);
-    listPush(out, (c >>> 16) & 0xFF);
-    listPush(out, (c >>> 24) & 0xFF);
-    const sz: int = listLen(data) & 0xFFFFFFFF;
-    listPush(out, sz & 0xFF);
-    listPush(out, (sz >>> 8) & 0xFF);
-    listPush(out, (sz >>> 16) & 0xFF);
-    listPush(out, (sz >>> 24) & 0xFF);
+    return t;
+}
+
+function newEnc(data: Bytes): Ref<Enc> {
+    const lb: List<int> = lbase();
+    const lx: List<int> = lext();
+    const db: List<int> = dbase();
+    const dx: List<int> = dext();
+    const lenSym: List<int> = filled(MAX_MATCH + 1, 0);
+    let s: int = 0;
+    while (s < 29) {
+        const lo: int = listGet(lb, s);
+        let hi: int = lo + (1 << listGet(lx, s)) - 1;
+        if (s == 27) {
+            hi = 257; // 长度 258 另有专码 285
+        }
+        let l: int = lo;
+        while (l <= hi && l <= MAX_MATCH) {
+            listSet(lenSym, l, s);
+            l = l + 1;
+        }
+        s = s + 1;
+    }
+    listSet(lenSym, MAX_MATCH, 28);
+    const distSym: List<int> = filled(WSIZE + 1, 0);
+    s = 0;
+    while (s < 30) {
+        const lo: int = listGet(db, s);
+        const hi: int = lo + (1 << listGet(dx, s)) - 1;
+        let d: int = lo;
+        while (d <= hi && d <= WSIZE) {
+            listSet(distSym, d, s);
+            d = d + 1;
+        }
+        s = s + 1;
+    }
+    return new Enc {
+        data: bytesAsList(data),
+        n: bytesLen(data),
+        tokens: listNew(),
+        litFreq: filled(286, 0),
+        distFreq: filled(30, 0),
+        lenSym: lenSym,
+        distSym: distSym,
+        lb: lb,
+        lx: lx,
+        db: db,
+        dx: dx,
+        w: new BitW { out: bytesNew(0), buf: 0, cnt: 0 },
+    };
+}
+
+function hash3(d: List<u8>, i: int): int {
+    return (((listGet(d, i) as int) << 10) ^ ((listGet(d, i + 1) as int) << 5) ^ (listGet(d, i + 2) as int)) & HASH_MASK;
+}
+
+// 登记位置 i（须 i + 3 <= n）。
+function insertAt(d: List<u8>, head: List<int>, prev: List<int>, i: int): void {
+    const h: int = hash3(d, i);
+    listSet(prev, i & WMASK, listGet(head, h));
+    listSet(head, h, i);
+}
+
+// 在 i 处找最长匹配（只看 i 之前已登记的位置）；返回 (距离 << 9) | 长度，无匹配得 0。
+function longestMatch(d: List<u8>, n: int, head: List<int>, prev: List<int>, i: int,
+    maxChain: int, nice: int): int {
+    if (i + MIN_MATCH > n) {
+        return 0;
+    }
+    let maxLen: int = n - i;
+    if (maxLen > MAX_MATCH) {
+        maxLen = MAX_MATCH;
+    }
+    const limit: int = i - WSIZE;
+    let best: int = MIN_MATCH - 1;
+    let bestDist: int = 0;
+    let chain: int = maxChain;
+    let j: int = listGet(head, hash3(d, i));
+    while (j >= 0 && j >= limit && chain > 0) {
+        if (listGet(d, j + best) == listGet(d, i + best)) {
+            let k: int = 0;
+            while (k < maxLen && listGet(d, j + k) == listGet(d, i + k)) {
+                k = k + 1;
+            }
+            if (k > best) {
+                best = k;
+                bestDist = i - j;
+                if (k >= nice || k >= maxLen) {
+                    break;
+                }
+            }
+        }
+        const nj: int = listGet(prev, j & WMASK);
+        if (nj >= j) {
+            break;
+        }
+        j = nj;
+        chain = chain - 1;
+    }
+    if (best < MIN_MATCH || (best == MIN_MATCH && bestDist > TOO_FAR)) {
+        return 0;
+    }
+    return (bestDist << 9) | best;
+}
+
+// —— 哈夫曼码长（限长）与规范码 ——
+
+// 由频次求码长：两队列法建树；超过 maxBits 时把频次减半（非零保持非零）重建，直到不超。
+function huffLengths(freq: List<int>, n: int, maxBits: int): List<int> {
+    const f: List<int> = listNew();
+    let i: int = 0;
+    while (i < n) {
+        listPush(f, listGet(freq, i));
+        i = i + 1;
+    }
+    let lens: List<int> = treeLengths(f, n);
+    while (maxOf(lens) > maxBits) {
+        i = 0;
+        while (i < n) {
+            const v: int = listGet(f, i);
+            if (v > 0) {
+                listSet(f, i, (v + 1) >>> 1);
+            }
+            i = i + 1;
+        }
+        lens = treeLengths(f, n);
+    }
+    return lens;
+}
+
+function maxOf(xs: List<int>): int {
+    let m: int = 0;
+    for (v in xs) {
+        if (v > m) {
+            m = v;
+        }
+    }
+    return m;
+}
+
+function treeLengths(f: List<int>, n: int): List<int> {
+    const lens: List<int> = filled(n, 0);
+    // 用到的符号按（频次, 符号）升序，插入排序（n ≤ 286）。
+    const syms: List<int> = listNew();
+    let i: int = 0;
+    while (i < n) {
+        if (listGet(f, i) > 0) {
+            listPush(syms, i);
+            let k: int = listLen(syms) - 1;
+            while (k > 0 && listGet(f, listGet(syms, k - 1)) > listGet(f, i)) {
+                listSet(syms, k, listGet(syms, k - 1));
+                k = k - 1;
+            }
+            listSet(syms, k, i);
+        }
+        i = i + 1;
+    }
+    const c: int = listLen(syms);
+    if (c == 0) {
+        return lens;
+    }
+    if (c == 1) {
+        listSet(lens, listGet(syms, 0), 1);
+        return lens;
+    }
+    const total: int = 2 * c - 1;
+    const weight: List<int> = listNew();
+    i = 0;
+    while (i < c) {
+        listPush(weight, listGet(f, listGet(syms, i)));
+        i = i + 1;
+    }
+    const parent: List<int> = filled(total, 0);
+    let leaf: int = 0;
+    let inner: int = c;
+    let next: int = c;
+    while (next < total) {
+        let pick: int = 0;
+        let sum: int = 0;
+        while (pick < 2) {
+            let take: int = 0;
+            if (leaf < c && (inner >= next || listGet(weight, leaf) <= listGet(weight, inner))) {
+                take = leaf;
+                leaf = leaf + 1;
+            } else {
+                take = inner;
+                inner = inner + 1;
+            }
+            listSet(parent, take, next);
+            sum = sum + listGet(weight, take);
+            pick = pick + 1;
+        }
+        listPush(weight, sum);
+        next = next + 1;
+    }
+    const depth: List<int> = filled(total, 0);
+    i = total - 2;
+    while (i >= 0) {
+        listSet(depth, i, listGet(depth, listGet(parent, i)) + 1);
+        i = i - 1;
+    }
+    i = 0;
+    while (i < c) {
+        listSet(lens, listGet(syms, i), listGet(depth, i));
+        i = i + 1;
+    }
+    return lens;
+}
+
+// 规范码（RFC 1951 §3.2.2），按写出顺序反转好位序。
+function huffCodes(lens: List<int>): List<int> {
+    const n: int = listLen(lens);
+    const blCount: List<int> = filled(MAXBITS + 1, 0);
+    for (l in lens) {
+        if (l > 0) {
+            listSet(blCount, l, listGet(blCount, l) + 1);
+        }
+    }
+    const nextCode: List<int> = filled(MAXBITS + 2, 0);
+    let code: int = 0;
+    let b: int = 1;
+    while (b <= MAXBITS) {
+        code = (code + listGet(blCount, b - 1)) << 1;
+        listSet(nextCode, b, code);
+        b = b + 1;
+    }
+    const codes: List<int> = filled(n, 0);
+    let s: int = 0;
+    while (s < n) {
+        const l: int = listGet(lens, s);
+        if (l > 0) {
+            const c: int = listGet(nextCode, l);
+            listSet(nextCode, l, c + 1);
+            listSet(codes, s, reverseBits(c, l));
+        }
+        s = s + 1;
+    }
+    return codes;
+}
+
+function reverseBits(v: int, n: int): int {
+    let r: int = 0;
+    let i: int = 0;
+    let x: int = v;
+    while (i < n) {
+        r = (r << 1) | (x & 1);
+        x = x >>> 1;
+        i = i + 1;
+    }
+    return r;
+}
+
+// 至少两个符号有频次：单符号或空树写不成完全码，补一个占位（不影响正确性，只多一个码字）。
+function atLeastTwo(freq: List<int>, n: int): List<int> {
+    const f: List<int> = listNew();
+    let used: int = 0;
+    let i: int = 0;
+    while (i < n) {
+        const v: int = listGet(freq, i);
+        listPush(f, v);
+        if (v > 0) {
+            used = used + 1;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while (used < 2 && i < n) {
+        if (listGet(f, i) == 0) {
+            listSet(f, i, 1);
+            used = used + 1;
+        }
+        i = i + 1;
+    }
+    return f;
+}
+
+// 记号区按给定码长的位数（含附加位，不含块头与块尾码）。
+function tokenBits(e: Ref<Enc>, litLens: List<int>, distLens: List<int>): int {
+    let bits: int = 0;
+    let s: int = 0;
+    while (s < 286) {
+        const fr: int = listGet(e.litFreq, s);
+        if (fr > 0) {
+            let extra: int = 0;
+            if (s > 256) {
+                extra = listGet(e.lx, s - 257);
+            }
+            bits = bits + fr * (listGet(litLens, s) + extra);
+        }
+        s = s + 1;
+    }
+    s = 0;
+    while (s < 30) {
+        const fr: int = listGet(e.distFreq, s);
+        if (fr > 0) {
+            bits = bits + fr * (listGet(distLens, s) + listGet(e.dx, s));
+        }
+        s = s + 1;
+    }
+    return bits;
+}
+
+function fixedLitLens(): List<int> {
+    const t: List<int> = listNew();
+    let i: int = 0;
+    while (i < 288) {
+        if (i < 144) {
+            listPush(t, 8);
+        } else if (i < 256) {
+            listPush(t, 9);
+        } else if (i < 280) {
+            listPush(t, 7);
+        } else {
+            listPush(t, 8);
+        }
+        i = i + 1;
+    }
+    return t;
+}
+
+// 码长序列的游程编码：元素为 符号 | (附加值 << 5)；16＝重复前值 3..6，17＝零 3..10，18＝零 11..138。
+function rleLengths(lens: List<int>): List<int> {
+    const out: List<int> = listNew();
+    const total: int = listLen(lens);
+    let i: int = 0;
+    while (i < total) {
+        const cur: int = listGet(lens, i);
+        let run: int = 1;
+        while (i + run < total && listGet(lens, i + run) == cur) {
+            run = run + 1;
+        }
+        i = i + run;
+        if (cur == 0) {
+            while (run >= 3) {
+                if (run >= 11) {
+                    let r: int = run;
+                    if (r > 138) {
+                        r = 138;
+                    }
+                    listPush(out, 18 | ((r - 11) << 5));
+                    run = run - r;
+                } else {
+                    listPush(out, 17 | ((run - 3) << 5));
+                    run = 0;
+                }
+            }
+        } else {
+            listPush(out, cur);
+            run = run - 1;
+            while (run >= 3) {
+                let r: int = run;
+                if (r > 6) {
+                    r = 6;
+                }
+                listPush(out, 16 | ((r - 3) << 5));
+                run = run - r;
+            }
+        }
+        while (run > 0) {
+            listPush(out, cur);
+            run = run - 1;
+        }
+    }
     return out;
 }
 
-function appendAll(dst: List<int>, src: List<int>): void {
-    for (v in src) {
-        listPush(dst, v);
+function lastNonZero(xs: List<int>, floor: int): int {
+    let n: int = listLen(xs);
+    while (n > floor && listGet(xs, n - 1) == 0) {
+        n = n - 1;
     }
+    return n;
+}
+
+// stored 写法的确切位数（从当前位位置起；超过 65535 字节分成多个 stored 块）。
+function storedBits(cnt: int, length: int): int {
+    let bits: int = 0;
+    let remain: int = length;
+    let pos: int = cnt;
+    let first: bool = true;
+    while (first || remain > 0) {
+        first = false;
+        let take: int = remain;
+        if (take > 65535) {
+            take = 65535;
+        }
+        const pad: int = (8 - ((pos + 3) & 7)) & 7;
+        bits = bits + 3 + pad + 32 + 8 * take;
+        pos = 0;
+        remain = remain - take;
+    }
+    return bits;
+}
+
+function writeStored(e: Ref<Enc>, start: int, end: int, final: bool): void {
+    let off: int = start;
+    let first: bool = true;
+    while (first || off < end) {
+        first = false;
+        let take: int = end - off;
+        if (take > 65535) {
+            take = 65535;
+        }
+        let last: int = 0;
+        if (final && off + take >= end) {
+            last = 1;
+        }
+        putBits(e.w, last, 1);
+        putBits(e.w, 0, 2);
+        alignByte(e.w);
+        const out: Bytes = e.w.out;
+        bytesPush(out, take & 0xFF);
+        bytesPush(out, (take >>> 8) & 0xFF);
+        bytesPush(out, (~take) & 0xFF);
+        bytesPush(out, ((~take) >>> 8) & 0xFF);
+        let i: int = 0;
+        while (i < take) {
+            bytesPush(out, listGet(e.data, off + i) as int);
+            i = i + 1;
+        }
+        off = off + take;
+    }
+}
+
+function writeTokens(e: Ref<Enc>, litLens: List<int>, distLens: List<int>): void {
+    const litCodes: List<int> = huffCodes(litLens);
+    const distCodes: List<int> = huffCodes(distLens);
+    const w: Ref<BitW> = e.w;
+    for (t in e.tokens) {
+        if (t < 512) {
+            putBits(w, listGet(litCodes, t), listGet(litLens, t));
+        } else {
+            const length: int = t & 511;
+            const dist: int = t >>> 9;
+            const ls: int = listGet(e.lenSym, length);
+            putBits(w, listGet(litCodes, 257 + ls), listGet(litLens, 257 + ls));
+            const lxb: int = listGet(e.lx, ls);
+            if (lxb > 0) {
+                putBits(w, length - listGet(e.lb, ls), lxb);
+            }
+            const ds: int = listGet(e.distSym, dist);
+            putBits(w, listGet(distCodes, ds), listGet(distLens, ds));
+            const dxb: int = listGet(e.dx, ds);
+            if (dxb > 0) {
+                putBits(w, dist - listGet(e.db, ds), dxb);
+            }
+        }
+    }
+    putBits(w, listGet(litCodes, 256), listGet(litLens, 256));
+}
+
+// 写出一块：覆盖输入 [start, end)，记号在 e.tokens；三种写法取位数最小者。
+function flushBlock(e: Ref<Enc>, start: int, end: int, final: bool): void {
+    listSet(e.litFreq, 256, 1);
+    const litLens: List<int> = huffLengths(atLeastTwo(e.litFreq, 286), 286, 15);
+    const distLens: List<int> = huffLengths(atLeastTwo(e.distFreq, 30), 30, 15);
+    const hlit: int = lastNonZero(litLens, 257);
+    const hdist: int = lastNonZero(distLens, 1);
+    const seq: List<int> = listNew();
+    let i: int = 0;
+    while (i < hlit) {
+        listPush(seq, listGet(litLens, i));
+        i = i + 1;
+    }
+    i = 0;
+    while (i < hdist) {
+        listPush(seq, listGet(distLens, i));
+        i = i + 1;
+    }
+    const rle: List<int> = rleLengths(seq);
+    const clFreq: List<int> = filled(19, 0);
+    for (r in rle) {
+        const s: int = r & 31;
+        listSet(clFreq, s, listGet(clFreq, s) + 1);
+    }
+    const clLens: List<int> = huffLengths(atLeastTwo(clFreq, 19), 19, 7);
+    const order: List<int> = codeOrder();
+    let hclen: int = 19;
+    while (hclen > 4 && listGet(clLens, listGet(order, hclen - 1)) == 0) {
+        hclen = hclen - 1;
+    }
+    let dynBits: int = 3 + 14 + 3 * hclen + tokenBits(e, litLens, distLens);
+    for (r in rle) {
+        const s: int = r & 31;
+        dynBits = dynBits + listGet(clLens, s);
+        if (s == 16) {
+            dynBits = dynBits + 2;
+        } else if (s == 17) {
+            dynBits = dynBits + 3;
+        } else if (s == 18) {
+            dynBits = dynBits + 7;
+        }
+    }
+    const fixLit: List<int> = fixedLitLens();
+    const fixDist: List<int> = filled(30, 5);
+    const fixBits: int = 3 + tokenBits(e, fixLit, fixDist);
+    const stBits: int = storedBits(e.w.cnt, end - start);
+    let fin: int = 0;
+    if (final) {
+        fin = 1;
+    }
+    if (stBits < dynBits && stBits < fixBits) {
+        writeStored(e, start, end, final);
+    } else if (fixBits <= dynBits) {
+        putBits(e.w, fin, 1);
+        putBits(e.w, 1, 2);
+        writeTokens(e, fixLit, fixDist);
+    } else {
+        putBits(e.w, fin, 1);
+        putBits(e.w, 2, 2);
+        putBits(e.w, hlit - 257, 5);
+        putBits(e.w, hdist - 1, 5);
+        putBits(e.w, hclen - 4, 4);
+        i = 0;
+        while (i < hclen) {
+            putBits(e.w, listGet(clLens, listGet(order, i)), 3);
+            i = i + 1;
+        }
+        const clCodes: List<int> = huffCodes(clLens);
+        for (r in rle) {
+            const s: int = r & 31;
+            putBits(e.w, listGet(clCodes, s), listGet(clLens, s));
+            if (s == 16) {
+                putBits(e.w, r >>> 5, 2);
+            } else if (s == 17) {
+                putBits(e.w, r >>> 5, 3);
+            } else if (s == 18) {
+                putBits(e.w, r >>> 5, 7);
+            }
+        }
+        writeTokens(e, litLens, distLens);
+    }
+    e.tokens = listNew();
+    i = 0;
+    while (i < 286) {
+        listSet(e.litFreq, i, 0);
+        i = i + 1;
+    }
+    i = 0;
+    while (i < 30) {
+        listSet(e.distFreq, i, 0);
+        i = i + 1;
+    }
+}
+
+function compressRaw(data: Bytes, level: int): Bytes {
+    if (level == 0) {
+        return storeBlocks(data);
+    }
+    const e: Ref<Enc> = newEnc(data);
+    const d: List<u8> = e.data;
+    const n: int = e.n;
+    const head: List<int> = filled(HASH_MASK + 1, -1); // 散列 → 最近位置（-1＝无）
+    const prev: List<int> = filled(WSIZE, -1); // 位置 & WMASK → 同散列的前一位置
+    const maxChain: int = levelChain(level);
+    const nice: int = levelNice(level);
+    const lazy: int = levelLazy(level);
+    const litFreq: List<int> = e.litFreq;
+    const distFreq: List<int> = e.distFreq;
+    const lenSym: List<int> = e.lenSym;
+    const distSym: List<int> = e.distSym;
+    let tokens: List<int> = e.tokens;
+    let i: int = 0;
+    let blockStart: int = 0;
+    let cached: int = -1; // 惰性匹配时已算好的 i 处匹配；-1＝没有
+    while (i < n) {
+        if (listLen(tokens) >= BLOCK_TOKENS) {
+            flushBlock(e, blockStart, i, false);
+            tokens = e.tokens;
+            blockStart = i;
+        }
+        let m: int = cached;
+        cached = -1;
+        if (m < 0) {
+            m = longestMatch(d, n, head, prev, i, maxChain, nice);
+        }
+        if (i + MIN_MATCH <= n) {
+            insertAt(d, head, prev, i);
+        }
+        let mLen: int = m & 511;
+        if (mLen >= MIN_MATCH && mLen < lazy && i + 1 < n) {
+            const next: int = longestMatch(d, n, head, prev, i + 1, maxChain, nice);
+            if ((next & 511) > mLen) {
+                mLen = 0; // 本位置改写字面量，下一位置用更长的匹配
+                cached = next;
+            }
+        }
+        if (mLen >= MIN_MATCH) {
+            const mDist: int = m >>> 9;
+            listPush(tokens, m);
+            const ls: int = 257 + listGet(lenSym, mLen);
+            listSet(litFreq, ls, listGet(litFreq, ls) + 1);
+            const ds: int = listGet(distSym, mDist);
+            listSet(distFreq, ds, listGet(distFreq, ds) + 1);
+            let k: int = 1;
+            while (k < mLen && i + k + MIN_MATCH <= n) {
+                insertAt(d, head, prev, i + k);
+                k = k + 1;
+            }
+            i = i + mLen;
+        } else {
+            const b: int = listGet(d, i) as int;
+            listPush(tokens, b);
+            listSet(litFreq, b, listGet(litFreq, b) + 1);
+            i = i + 1;
+        }
+    }
+    flushBlock(e, blockStart, n, true);
+    alignByte(e.w);
+    return e.w.out;
+}
+
+/// 原始 DEFLATE 流（RFC 1951），缺省级别 6。
+export function deflate(data: Bytes): Bytes {
+    return compressRaw(data, 6);
+}
+
+/// 原始 DEFLATE 流，指定级别：0＝只用 stored 块，1 最快，9 压得最小；级别越界返回 Error。
+export function deflateLevel(data: Bytes, level: int): Bytes | Error {
+    if (level < 0 || level > 9) {
+        return err("compress: 压缩级别须在 0..9，得 " + toStr(level));
+    }
+    return compressRaw(data, level);
+}
+
+/// zlib 流（RFC 1950：CMF/FLG 头＋DEFLATE＋adler32），缺省级别 6。
+export function zlibCompress(data: Bytes): Bytes {
+    return zlibWrap(data, 6);
+}
+
+/// zlib 流，指定级别 0..9；FLG 的 FLEVEL 按级别填写。级别越界返回 Error。
+export function zlibCompressLevel(data: Bytes, level: int): Bytes | Error {
+    if (level < 0 || level > 9) {
+        return err("compress: 压缩级别须在 0..9，得 " + toStr(level));
+    }
+    return zlibWrap(data, level);
+}
+
+function zlibWrap(data: Bytes, level: int): Bytes {
+    let flevel: int = 2;
+    if (level <= 1) {
+        flevel = 0;
+    } else if (level <= 5) {
+        flevel = 1;
+    } else if (level >= 7) {
+        flevel = 3;
+    }
+    let flg: int = flevel << 6;
+    flg = flg + (31 - ((0x78 * 256 + flg) % 31)) % 31;
+    const out: Bytes = bytesNew(0);
+    bytesPush(out, 0x78);
+    bytesPush(out, flg);
+    bytesAppend(out, compressRaw(data, level));
+    putBE32(out, adler32(data));
+    return out;
+}
+
+/// gzip 成员（RFC 1952：MTIME=0、OS=255 的固定头＋DEFLATE＋CRC32＋ISIZE），缺省级别 6。
+export function gzipCompress(data: Bytes): Bytes {
+    return gzipWrap(data, 6);
+}
+
+/// gzip 成员，指定级别 0..9；XFL 按级别填写（9 为 2，1 为 4）。级别越界返回 Error。
+export function gzipCompressLevel(data: Bytes, level: int): Bytes | Error {
+    if (level < 0 || level > 9) {
+        return err("compress: 压缩级别须在 0..9，得 " + toStr(level));
+    }
+    return gzipWrap(data, level);
+}
+
+function gzipWrap(data: Bytes, level: int): Bytes {
+    let xfl: int = 0;
+    if (level == 9) {
+        xfl = 2;
+    } else if (level == 1) {
+        xfl = 4;
+    }
+    const out: Bytes = gzipHeader(xfl);
+    bytesAppend(out, compressRaw(data, level));
+    gzipTrailer(out, data);
+    return out;
 }

@@ -8,16 +8,25 @@
 // 系统面在 file_sys_windows.tx（kernel32）／file_sys_linux.tx（from syscall）／
 // file_sys_macos.tx（libSystem）。
 //
-// 句柄是 int，取自核心仓内核的进程级句柄表（同 std/net 的套接字）：可以在线程之间传递；带代数，关闭后
+// 句柄是 int，取自运行时的进程级句柄表：可以在线程之间传递；带代数，关闭后
 // 旧句柄失效，槽位复用时新句柄与旧的不同。一个线程关闭句柄的同时另一个线程正在用它，属调用方的同步责任。
+//
+// 存储件（日志、快照一类要求落盘可靠的写入）：fileSync／fileDataSync 刷盘，fileTruncate 截断到指定长度，
+// fileLock／fileTryLock／fileUnlock 整文件锁；可覆盖的原子改名与目录刷盘在 std/fs（fsRename、fsSyncDir）。
+// 典型的“写新快照再替换”：写临时文件 → fileSync → fileClose → fsRename 覆盖旧文件 → fsSyncDir 所在目录。
 // ============================================================================
 
-import { sysFileOpen, sysFileRead, sysFileWrite, sysFileSeek, sysFileClose } from "./file_sys";
+import { sysFileOpen, sysFileRead, sysFileWrite, sysFileSeek, sysFileClose, sysFileSync, sysFileTruncate, sysFileLock, sysFileUnlock } from "./file_sys";
 
 // 打开方式。
 export const FILE_READ: int = 0; // 只读；文件须存在，不能是目录
 export const FILE_WRITE: int = 1; // 只写；新建或截断
 export const FILE_APPEND: int = 2; // 只写；新建或追加，每次写都落在末尾
+export const FILE_READ_WRITE: int = 3; // 读写；新建或打开已有文件，不截断，位置在起点
+
+// 文件锁的种类。
+export const FILE_LOCK_SHARED: int = 0; // 共享锁：可与其他共享锁并存
+export const FILE_LOCK_EXCLUSIVE: int = 1; // 独占锁：与任何其他锁互斥
 
 // 定位基准。
 export const SEEK_START: int = 0;
@@ -27,13 +36,15 @@ export const SEEK_END: int = 2;
 // 单次读、单块写的上限（Windows ReadFile/WriteFile 的长度是 32 位）。
 const FILE_CHUNK: int = 1073741824;
 
-// 系统面的返回码：≥0 成功；−1 系统调用失败；−2 无效句柄；−3 不支持（导出面基准文件）。
+// 系统面的返回码：≥0 成功；−1 系统调用失败；−2 无效句柄；−3 本目标不支持（现有各平台都不返回）。
+// 加锁另有 1：锁被别的句柄持有（只在不等待时返回）。
 const BAD_HANDLE: int = -2;
 const UNSUPPORTED: int = -3;
+const LOCK_BUSY: int = 1;
 
 // fileOpen：按打开方式打开文件，返回句柄。
 export function fileOpen(path: string, mode: int): int | Error {
-    if (mode < FILE_READ || mode > FILE_APPEND) {
+    if (mode < FILE_READ || mode > FILE_READ_WRITE) {
         return err("file: bad open mode: " + toStr(mode));
     }
     const h = sysFileOpen(path, mode);
@@ -109,11 +120,110 @@ export function fileSeek(f: int, offset: int, whence: int): int | Error {
     return p;
 }
 
-// fileClose：关闭并作废句柄；无效或已关闭的句柄为空操作。
+// fileClose：关闭并作废句柄；无效或已关闭的句柄为空操作。关闭会释放该句柄持有的文件锁。
 export function fileClose(f: int): void {
     sysFileClose(f);
 }
 
-// void | Error 的成功出口（语言没有裸 `return;` 的形式，返回一个 void 调用）。
+// fileSync：把文件的数据与元数据（长度、修改时间等）刷到存储设备，返回后断电不丢。
+// - Linux：fsync。
+// - macOS：fcntl(F_FULLFSYNC)，连同磁盘自身的写缓存一起刷（普通 fsync 在 macOS 上只交给磁盘、不等它落盘）；
+//   文件系统不支持 F_FULLFSYNC 时（如部分网络文件系统）退回 fsync。
+// - Windows：FlushFileBuffers；句柄须有写权限，FILE_READ 打开的句柄在 Windows 上刷盘为 Error（类 Unix 上可以）。
+// 新建文件或改过名的文件，要让目录项也落盘，另对所在目录调 std/fs 的 fsSyncDir。
+export function fileSync(f: int): void | Error {
+    return syncStep(f, false, "file: sync failed");
+}
+
+// fileDataSync：只保证数据与读回数据所需的元数据（如长度）落盘，不等修改时间等落盘，通常比 fileSync 快。
+// - Linux：fdatasync。
+// - macOS：同 fileSync（F_FULLFSYNC；macOS 的 fdatasync 不刷磁盘写缓存）。
+// - Windows：同 fileSync（FlushFileBuffers，没有只刷数据的形式）。
+export function fileDataSync(f: int): void | Error {
+    return syncStep(f, true, "file: data sync failed");
+}
+
+// fileTruncate：把文件长度改为 size 字节：变短丢掉尾部，变长在尾部补零。读写位置不变（位置越过新的文件尾时，
+// 下一次写在中间补零，同 fileSeek）。句柄须有写权限：FILE_WRITE、FILE_READ_WRITE；FILE_APPEND 的句柄在类 Unix 上
+// 可以，在 Windows 上为 Error（追加句柄没有改写已有内容的权限）。截断本身不刷盘，要落盘再调 fileSync。
+// 实现：Linux、macOS 为 ftruncate；Windows 为 SetFileInformationByHandle(FileEndOfFileInfo)。
+export function fileTruncate(f: int, size: int): void | Error {
+    if (size < 0) {
+        return err("file: truncate size must not be negative: " + toStr(size));
+    }
+    const r = sysFileTruncate(f, size);
+    if (r == BAD_HANDLE) {
+        return err("file: bad handle");
+    }
+    if (r < 0) {
+        return err("file: truncate failed");
+    }
+    return done();
+}
+
+// fileLock：给整个文件加锁（FILE_LOCK_SHARED 或 FILE_LOCK_EXCLUSIVE），锁被别的句柄持有时阻塞等待。
+// 锁属于句柄：同一进程里另开的句柄与别的进程一样受它约束；fileUnlock 或 fileClose 释放，进程退出时由系统释放。
+// 同一句柄再次加锁即转换锁的种类（先放后加，中间可能被别人抢到，不是原子的升降级）。
+// - Linux、macOS：flock，建议锁——只约束同样加锁的程序，不加锁的读写照常进行；不跨 fork 区分（子进程继承的
+//   描述符与父进程共用同一把锁）；在 NFS 等网络文件系统上的效果取决于系统。
+// - Windows：LockFileEx 锁住整个字节范围，强制锁——独占锁下别的句柄（含本进程另开的）读写都失败，持锁的
+//   句柄自己照常读写；共享锁下所有句柄（含持锁的）都能读、都不能写。
+// 各端加锁都不要求写权限，FILE_READ 打开的句柄也能加锁。
+export function fileLock(f: int, kind: int): void | Error {
+    if (kind != FILE_LOCK_SHARED && kind != FILE_LOCK_EXCLUSIVE) {
+        return err("file: bad lock kind: " + toStr(kind));
+    }
+    const r = sysFileLock(f, kind == FILE_LOCK_EXCLUSIVE, true);
+    if (r == BAD_HANDLE) {
+        return err("file: bad handle");
+    }
+    if (r != 0) {
+        return err("file: lock failed");
+    }
+    return done();
+}
+
+// fileTryLock：同 fileLock，但不等待：拿到锁得 true，锁被别的句柄持有得 false，其他失败为 Error。
+export function fileTryLock(f: int, kind: int): bool | Error {
+    if (kind != FILE_LOCK_SHARED && kind != FILE_LOCK_EXCLUSIVE) {
+        return err("file: bad lock kind: " + toStr(kind));
+    }
+    const r = sysFileLock(f, kind == FILE_LOCK_EXCLUSIVE, false);
+    if (r == BAD_HANDLE) {
+        return err("file: bad handle");
+    }
+    if (r == LOCK_BUSY) {
+        return false;
+    }
+    if (r != 0) {
+        return err("file: lock failed");
+    }
+    return true;
+}
+
+// fileUnlock：释放本句柄持有的锁；没有持锁时为空操作。
+export function fileUnlock(f: int): void | Error {
+    const r = sysFileUnlock(f);
+    if (r == BAD_HANDLE) {
+        return err("file: bad handle");
+    }
+    if (r < 0) {
+        return err("file: unlock failed");
+    }
+    return done();
+}
+
+function syncStep(f: int, dataOnly: bool, failText: string): void | Error {
+    const r = sysFileSync(f, dataOnly);
+    if (r == BAD_HANDLE) {
+        return err("file: bad handle");
+    }
+    if (r < 0) {
+        return err(failText);
+    }
+    return done();
+}
+
+// void | Error 的成功出口（返回一个 void 调用，等同裸 `return;`）。
 function done(): void {
 }

@@ -1,7 +1,9 @@
-// std/file 系统面的 Windows 目标文件（导出面同 file_sys.tx）：kernel32 的 CreateFileW、ReadFile、WriteFile、
+// std/file 系统面的 Windows 目标文件（导出面同 file_sys_linux.tx）：kernel32 的 CreateFileW、ReadFile、WriteFile、
 // SetFilePointerEx、CloseHandle。共享模式为读、写、删除；路径经 wstr 转 UTF-16，含 NUL 的路径按失败处理。
 // 追加按 Rust 的做法只要 FILE_APPEND_DATA、不要 FILE_WRITE_DATA，每次写都落在末尾。目录不能打开（CreateFileW
-// 不带 FILE_FLAG_BACKUP_SEMANTICS）。
+// 不带 FILE_FLAG_BACKUP_SEMANTICS）。读写打开要 GENERIC_READ｜GENERIC_WRITE、已有文件不截断。
+// 刷盘为 FlushFileBuffers，截断为 SetFileInformationByHandle(FileEndOfFileInfo)（不动读写位置），文件锁为
+// LockFileEx／UnlockFileEx 锁住整个字节范围（强制锁）。
 import { u16At, nulFree } from "./sys_text";
 
 declare type SECURITY_ATTRIBUTES;
@@ -11,11 +13,25 @@ declare function ReadFile(h: isize, buf: Bytes, n: u32, got: Bytes, ov: OVERLAPP
 declare function WriteFile(h: isize, buf: Bytes, n: u32, put: Bytes, ov: OVERLAPPED?): i32 from "kernel32";
 declare function SetFilePointerEx(h: isize, dist: i64, pos: Bytes, method: u32): i32 from "kernel32";
 declare function CloseHandle(h: isize): i32 from "kernel32";
+declare function FlushFileBuffers(h: isize): i32 from "kernel32";
+declare function SetFileInformationByHandle(h: isize, class: i32, info: Bytes, size: u32): i32 from "kernel32";
+declare function LockFileEx(h: isize, flags: u32, reserved: u32, lowLen: u32, highLen: u32, ov: Bytes): i32 from "kernel32";
+declare function UnlockFileEx(h: isize, reserved: u32, lowLen: u32, highLen: u32, ov: Bytes): i32 from "kernel32";
 
-// GENERIC_READ；GENERIC_WRITE；FILE_GENERIC_WRITE 去掉 FILE_WRITE_DATA（0x120114）。
+// GENERIC_READ；GENERIC_WRITE；FILE_GENERIC_WRITE 去掉 FILE_WRITE_DATA（0x120114）；GENERIC_READ｜GENERIC_WRITE。
 const ACCESS_READ: int = 2147483648;
 const ACCESS_WRITE: int = 1073741824;
 const ACCESS_APPEND: int = 1179924;
+const ACCESS_READ_WRITE: int = 3221225472;
+const FILE_END_OF_FILE_INFO: int = 6;
+const LOCKFILE_FAIL_IMMEDIATELY: int = 1;
+const LOCKFILE_EXCLUSIVE_LOCK: int = 2;
+const ERROR_LOCK_VIOLATION: int = 33;
+const ERROR_NOT_LOCKED: int = 158;
+// 锁的范围：从偏移 0 起 2^64−1 字节（低、高 32 位都取全 1），即整个文件含将来增长的部分。
+const LOCK_ALL: int = 4294967295;
+// OVERLAPPED 在 64 位上 32 字节；全零即偏移 0、无事件。
+const OVERLAPPED_SIZE: int = 32;
 // FILE_SHARE_READ｜FILE_SHARE_WRITE｜FILE_SHARE_DELETE。
 const SHARE_ALL: int = 7;
 const OPEN_EXISTING: int = 3;
@@ -34,6 +50,9 @@ export function sysFileOpen(path: string, mode: int): int {
         disp = CREATE_ALWAYS;
     } else if (mode == 2) {
         access = ACCESS_APPEND;
+        disp = OPEN_ALWAYS;
+    } else if (mode == 3) {
+        access = ACCESS_READ_WRITE;
         disp = OPEN_ALWAYS;
     }
     const raw = CreateFileW(path, access as u32, SHARE_ALL as u32, None, disp as u32, FILE_ATTRIBUTE_NORMAL as u32, 0 as isize);
@@ -97,6 +116,70 @@ export function sysFileClose(h: int): void {
     if (raw >= 0) {
         CloseHandle(raw as isize);
     }
+}
+
+// Windows 没有只刷数据的形式，dataOnly 不区分。
+export function sysFileSync(h: int, dataOnly: bool): int {
+    const raw = __rtHandlePeek(h);
+    if (raw < 0) {
+        return -2;
+    }
+    if (FlushFileBuffers(raw as isize) == 0) {
+        return -1;
+    }
+    return 0;
+}
+
+export function sysFileTruncate(h: int, size: int): int {
+    const raw = __rtHandlePeek(h);
+    if (raw < 0) {
+        return -2;
+    }
+    const info = bytesNew(8);
+    bytesSetLE<int>(info, 0, size);
+    if (SetFileInformationByHandle(raw as isize, FILE_END_OF_FILE_INFO as i32, info, 8 as u32) == 0) {
+        return -1;
+    }
+    return 0;
+}
+
+// 返回 0 拿到锁，1 锁被别人持有（只在不等待时），−1 失败。同一句柄先放掉已持有的锁再加，与 flock 的转换
+// 语义一致（LockFileEx 本身不转换：同一句柄重复加锁会叠加，独占锁还会等自己）。
+export function sysFileLock(h: int, exclusive: bool, wait: bool): int {
+    const raw = __rtHandlePeek(h);
+    if (raw < 0) {
+        return -2;
+    }
+    UnlockFileEx(raw as isize, 0 as u32, LOCK_ALL as u32, LOCK_ALL as u32, bytesNew(OVERLAPPED_SIZE));
+    let flags: int = 0;
+    if (exclusive) {
+        flags = LOCKFILE_EXCLUSIVE_LOCK;
+    }
+    if (!wait) {
+        flags = flags + LOCKFILE_FAIL_IMMEDIATELY;
+    }
+    if (LockFileEx(raw as isize, flags as u32, 0 as u32, LOCK_ALL as u32, LOCK_ALL as u32, bytesNew(OVERLAPPED_SIZE)) != 0) {
+        return 0;
+    }
+    if (ffiLastError() == ERROR_LOCK_VIOLATION) {
+        return 1;
+    }
+    return -1;
+}
+
+// 没有持锁（ERROR_NOT_LOCKED）按成功处理，同 flock(LOCK_UN)。
+export function sysFileUnlock(h: int): int {
+    const raw = __rtHandlePeek(h);
+    if (raw < 0) {
+        return -2;
+    }
+    if (UnlockFileEx(raw as isize, 0 as u32, LOCK_ALL as u32, LOCK_ALL as u32, bytesNew(OVERLAPPED_SIZE)) != 0) {
+        return 0;
+    }
+    if (ffiLastError() == ERROR_NOT_LOCKED) {
+        return 0;
+    }
+    return -1;
 }
 
 function u32At(b: Bytes, off: int): int {

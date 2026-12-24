@@ -2,15 +2,19 @@
 // 引用计数、trap 与内建调用。只经 gen_ops 的指令宏出指令；语义照 emitmirror 的原生形态逐条对照，标号与之同名
 // （.L<函数>_<pc><后缀>），帧内偏移沿用记录给出的 x86 rsp 相对值（escape 缓冲、字符串构建状态、[SP+32..55] 的出参区）。
 // 首版不做 run 内寄存器分配：每个定义直接写回值槽。跨调用要留的值放 K0／K1，调用后 T0–T3 失效。
-import { Gen, G_W, G_K0, G_K1, G_T0, G_T1, G_T2, G_T3, G_SP, genLabel, genJmp, genMov, genMovI, genLd, genSt, genStI, genLdX, genLea, genLeaSym, genOpI, genBrI, genCall, genRes, gaI, gaR, gaLea, gaSym, GArg } from "./gen_ops";
+import { Gen, G_W, G_K0, G_K1, G_T0, G_T1, G_T2, G_T3, G_SP, genLabel, genJmp, genMov, genMovI, genLd, genSt, genStI, genLdX, genStX, genLea, genLeaSym, genOpI, genBrI, genCall, genRes, gaI, gaR, gaLea, gaSym, GArg, genFToG, genFFromG, genFLd, genFSt } from "./gen_ops";
 import { VALUE_BYTES, VALUE_PAYLOAD_OFFSET } from "./value_abi";
-import { TB_MASK } from "./thread_block_abi";
+import { TB_MASK, TB_SLOTS } from "./thread_block_abi";
 import { emCallbiTargetFor, emRecordInt } from "../emitmirror";
 
 // run 里的一条值形操作（记录 op 及其载荷）。
 export struct POp {
     pc: int, kind: string, u0: int, t0: int, u1: int, t1: int, def: int, ot: int, nt: int, bx: int,
     val: int, fval: string, msgI: int, msgL: int, msg2I: int, msg2L: int, msgN: int,
+    // hasImm＝1：第二个读是立即数 imm（imm 记录），u1 不是槽。
+    hasImm: int, imm: int,
+    // nof＝1：整数加减乘不会溢出（nof 记录），不发溢出检查。
+    nof: int,
 }
 
 export struct PCtx {
@@ -47,14 +51,42 @@ export struct PCtx {
     runLbls: List<int>,
     pendingPayload: string,
     pendingLiveN: int,
+    // 家（emit_record.tx §4b）：本函数用到的通用、浮点家个数（已按本指令集截断）；homeOf 为下一个运行段里各槽的记录家号（-1 无），
+    // homeBound 为已绑定的槽（段后清掉）。
+    homeGp: int,
+    homeFp: int,
+    homeOf: List<int>,
+    homeBound: List<int>,
+    homeSeq: int,
+    // useScalar（记录 ruse）：紧接着的一条 lop 里槽 useSlot 的值从家寄存器 useReg 取（useFp：浮点家）；lop 处理完即清。
+    useSlot: int,
+    useReg: int,
+    useFp: bool,
+    // rusef：同 ruse，另带该值的标签 useTag（-1 无）；lop 的慢路径把帧交给内核读之前先把家写回帧（useWriteBack）。
+    useTag: int,
+    // viewfast：第二个这样取的槽（只有 listSet 的主路径用）。
+    use2Slot: int, use2Reg: int, use2Fp: bool, use2Tag: int,
+    // defScalar（记录 rdef）：紧接着的一条 lop 把槽 defSlot 的标量结果直接写进家寄存器 defReg（defFp：浮点家），帧不写；
+    // 认得的形态写完即把 defSlot 清成 -1，不认得的形态照常写帧，lop 之后由 dispatch 从帧读回家。
+    defSlot: int,
+    defReg: int,
+    defFp: bool,
+    // 视图外提（记录 vhfill，emit_record.tx 的 viewHoistPlan）：本函数各视图的环区间 [vhH, vhE]、帧格偏移、列表槽、是否写用。
+    vhH: List<int>,
+    vhE: List<int>,
+    vhOff: List<int>,
+    vhSlot: List<int>,
+    vhW: List<int>,
+    // 环内引用（记录 vref，emit_record.tx 的 lxPlan）：环区间、寄存器组号（-1 只在帧上）、视图格、引用格。
+    vrH: List<int>, vrE: List<int>, vrRing: List<int>, vrCell: List<int>, vrOff: List<int>,
     rejFn: List<int>,
     rejPc: List<int>,
     rejCode: List<string>,
     rejDetail: List<string>,
 }
 
-export function pAt(xs: List<int>, i: int): int { return listGet(xs, i) catch 0; }
-export function pField(rec: List<string>, i: int, dflt: int): int { return emRecordInt(listGet(rec, i) catch toStr(dflt)); }
+export function pAt(xs: List<int>, i: int): int { return listTryGet(xs, i) catch 0; }
+export function pField(rec: List<string>, i: int, dflt: int): int { return emRecordInt(listTryGet(rec, i) catch toStr(dflt)); }
 export function pRej(c: Ref<PCtx>, pc: int, code: string, detail: string): void {
     listPush(c.rejFn, c.fnIdx); listPush(c.rejPc, pc); listPush(c.rejCode, code); listPush(c.rejDetail, detail);
 }
@@ -64,7 +96,51 @@ export function pcLbl(c: Ref<PCtx>, pc: int): string { return ".L" + toStr(c.fnI
 export function epiLbl(c: Ref<PCtx>): string { return ".L" + toStr(c.fnIdx) + "_epi"; }
 
 // —— 值槽读写（标签按 emitmirror 的宽度：比较读 1 字节，写入多为 4 字节，整槽搬运 8 字节）——
-export function ldPay(c: Ref<PCtx>, r: int, slot: int): void { genLd(c.g, 8, r, G_W, payOff(slot)); }
+export function ldPay(c: Ref<PCtx>, r: int, slot: int): void {
+    if (slot == c.useSlot && c.useSlot >= 0) {
+        if (c.useFp) { genFToG(c.g, r, c.useReg); } else { genMov(c.g, r, c.useReg); }
+        return;
+    }
+    if (slot == c.use2Slot && c.use2Slot >= 0) {
+        if (c.use2Fp) { genFToG(c.g, r, c.use2Reg); } else { genMov(c.g, r, c.use2Reg); }
+        return;
+    }
+    genLd(c.g, 8, r, G_W, payOff(slot));
+}
+/// rusef 的值写回帧（载荷与标签），之后这条 lop 改从帧读它。
+export function useWriteBack(c: Ref<PCtx>): void {
+    if (c.useSlot < 0) { return; }
+    if (c.useFp) { genFSt(c.g, G_W, payOff(c.useSlot), c.useReg); } else { genSt(c.g, 8, G_W, payOff(c.useSlot), c.useReg); }
+    genStI(c.g, 4, G_W, tagOff(c.useSlot), c.useTag);
+    c.useSlot = -1;
+    if (c.use2Slot < 0) { return; }
+    if (c.use2Fp) { genFSt(c.g, G_W, payOff(c.use2Slot), c.use2Reg); } else { genSt(c.g, 8, G_W, payOff(c.use2Slot), c.use2Reg); }
+    genStI(c.g, 4, G_W, tagOff(c.use2Slot), c.use2Tag);
+    c.use2Slot = -1;
+}
+/// rdef：结果在通用寄存器 r 里（载荷位型），写进家；校验构建另写帧（载荷与标签）。
+export function defFromG(c: Ref<PCtx>, r: int, tag: int, check: bool): void {
+    if (c.defFp) { genFFromG(c.g, c.defReg, r); } else { genMov(c.g, c.defReg, r); }
+    if (check) { genSt(c.g, 8, G_W, payOff(c.defSlot), r); genStI(c.g, 4, G_W, tagOff(c.defSlot), tag); }
+}
+/// rdef 的校验构建（TXRA_CHECK=1）：家里的新值同写帧槽（载荷与标签）。
+export function defCheckStore(c: Ref<PCtx>, tag: int): void {
+    if (c.defFp) { genFSt(c.g, G_W, payOff(c.defSlot), c.defReg); } else { genSt(c.g, 8, G_W, payOff(c.defSlot), c.defReg); }
+    genStI(c.g, 4, G_W, tagOff(c.defSlot), tag);
+}
+let pcHomeCheck: int = -1;
+/// 校验构建（开发用，TXRA_CHECK=1；记录层与 emit_portable.tx 同设）。
+export function homeCheck(): bool {
+    if (pcHomeCheck < 0) {
+        pcHomeCheck = 0;
+        if ((getEnv("TXRA_CHECK") catch "") == "1") { pcHomeCheck = 1; }
+    }
+    return pcHomeCheck == 1;
+}
+/// rdef 的慢路径：内核已写好帧槽，从帧读进家。
+export function defFromFrame(c: Ref<PCtx>): void {
+    if (c.defFp) { genFLd(c.g, c.defReg, G_W, payOff(c.defSlot)); } else { genLd(c.g, 8, c.defReg, G_W, payOff(c.defSlot)); }
+}
 export function ldPay32(c: Ref<PCtx>, r: int, slot: int): void { genLd(c.g, 4, r, G_W, payOff(slot)); }
 export function ldTag(c: Ref<PCtx>, r: int, slot: int): void { genLd(c.g, 1, r, G_W, tagOff(slot)); }
 export function ldTagQ(c: Ref<PCtx>, r: int, slot: int): void { genLd(c.g, 8, r, G_W, tagOff(slot)); }
@@ -90,11 +166,34 @@ export function notHeapBr(c: Ref<PCtx>, tagReg: int, label: string): void {
     genLdX(c.g, 1, G_T3, G_T3, tagReg, false);
     genBrI(c.g, "eq", G_T3, 0, label);
 }
+// rcinl：加一就地做、释放走 __tx_release_h（emit_record.tx 的 OFF_RCINL）。
+let rcInline: bool = true;
+export function epSetRcInline(on: bool): void { rcInline = on; }
+/// [base + off] 处的值已知是堆引用时放掉它（T 寄存器失效）。
+export function releaseHeld(c: Ref<PCtx>, a: Ref<GArg>): void {
+    if (rcInline) { genCall(c.g, "__tx_release_h", argsOf1(a)); } else { genCall(c.g, "__tx_release", argsOf1(a)); }
+}
+// [base + off] 处的值已知是堆引用时加一（永生的不动）：槽表 rc[idx]，同 __tx_retain。改写 T0..T3；base 须是 K 寄存器或 W。
+function retainHeld(c: Ref<PCtx>, base: int, off: int, done: string): void {
+    if (!rcInline) {
+        if (off == 0 && base != G_W) { genCall(c.g, "__tx_retain", argsOf1(gaR(base))); } else { genCall(c.g, "__tx_retain", argsOf1(gaLea(base, off))); }
+        return;
+    }
+    genLd(c.g, 4, G_T0, base, off + VALUE_PAYLOAD_OFFSET);
+    tbInto(c, G_T1);
+    genLd(c.g, 8, G_T1, G_T1, TB_SLOTS);
+    genLd(c.g, 8, G_T1, G_T1, 0);
+    genLdX(c.g, 4, G_T2, G_T1, G_T0, true);
+    genOpI(c.g, "shr", G_T3, G_T2, 31);
+    genBrI(c.g, "ne", G_T3, 0, done);
+    genOpI(c.g, "add", G_T2, G_T2, 1);
+    genStX(c.g, 4, G_T1, G_T0, G_T2, true);
+}
 /// 覆写前释放槽里的旧值（堆引用才调 __tx_release）。之后 T 寄存器失效。
 export function releaseOld(c: Ref<PCtx>, slot: int, suffix: string): void {
     ldTag(c, G_T0, slot);
     notHeapBr(c, G_T0, suffix);
-    genCall(c.g, "__tx_release", argsOf1(gaLea(G_W, tagOff(slot))));
+    releaseHeld(c, gaLea(G_W, tagOff(slot)));
     genLabel(c.g, suffix);
 }
 /// 同 releaseOld，标签 0..4（未初始化、int、float、bool、None）先放过。
@@ -108,20 +207,20 @@ export function releaseOldQuick(c: Ref<PCtx>, slot: int, suffix: string): void {
 export function retainAt(c: Ref<PCtx>, addr: int, suffix: string): void {
     genLd(c.g, 1, G_T0, addr, 0);
     notHeapBr(c, G_T0, suffix);
-    genCall(c.g, "__tx_retain", argsOf1(gaR(addr)));
+    retainHeld(c, addr, 0, suffix);
     genLabel(c.g, suffix);
 }
 export function releaseAt(c: Ref<PCtx>, addr: int, suffix: string): void {
     genLd(c.g, 1, G_T0, addr, 0);
     notHeapBr(c, G_T0, suffix);
-    genCall(c.g, "__tx_release", argsOf1(gaR(addr)));
+    releaseHeld(c, gaR(addr));
     genLabel(c.g, suffix);
 }
 /// [W + off] 处的值是堆引用则 retain。
 export function retainSlotOff(c: Ref<PCtx>, off: int, suffix: string): void {
     genLd(c.g, 1, G_T0, G_W, off);
     notHeapBr(c, G_T0, suffix);
-    genCall(c.g, "__tx_retain", argsOf1(gaLea(G_W, off)));
+    retainHeld(c, G_W, off, suffix);
     genLabel(c.g, suffix);
 }
 

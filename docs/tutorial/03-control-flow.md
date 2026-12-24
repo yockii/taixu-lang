@@ -15,9 +15,17 @@ for (let j = 0; j < 3; j = j + 1) { }   // C 风格；init 的类型可推断
 for (v in xs) { ... }                   // for-in
 ```
 
-for-in 能遍历：`List`（下标序）、`string`（逐**字节**，得 `int`）、数组
-`[N]T` 与切片 `[]T`、`Map`（单变量得键，`for (k, v in m)` 得键值对，插入序）、
-`Set`（元素，插入序）、生成器 `Gen<T>`（12 章）。双变量只用于 `Map`。
+for-in 能遍历：`List`（下标序）、`string`（逐**字符**，得码点 `int`；要逐字节
+就用下标循环与 `byteAt`）、数组 `[N]T` 与切片 `[]T`、`Map`（单变量得键，插入序）、
+`Set`（元素，插入序）、生成器 `Gen<T>`（12 章）。双变量形式：
+
+```tx
+for (k, v in m) { ... }          // Map：键与值
+for (i, x in xs) { ... }         // List、数组、切片：下标与元素
+for (i, c in s) { ... }          // string：字节偏移与码点
+for (i in range(10)) { ... }     // 计数循环 0..9，不分配；range(a, b) 即 a..b-1
+```
+
 `in` 是上下文关键字，其余场合是普通标识符。break/continue 与 TS 同义：
 
 ```tx

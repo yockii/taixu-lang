@@ -10,20 +10,23 @@
 
 | 平台 | 发布包 |
 |---|---|
-| Windows x86_64 | `taixu-0.3.0-beta.3-x86_64-windows.zip` |
-| Linux x86_64 | `taixu-0.3.0-beta.3-x86_64-linux.tar.gz` |
-| macOS x86_64 | `taixu-0.3.0-beta.3-x86_64-macos.tar.gz` |
-| macOS arm64（Apple 芯片） | `taixu-0.3.0-beta.3-aarch64-macos.tar.gz` |
+| Windows x86_64 | `taixu-0.3.0-beta.4-x86_64-windows.zip` |
+| Linux x86_64 | `taixu-0.3.0-beta.4-x86_64-linux.tar.gz` |
+| macOS x86_64（13 及以上） | `taixu-0.3.0-beta.4-x86_64-macos.tar.gz` |
+| macOS arm64（Apple 芯片，13 及以上） | `taixu-0.3.0-beta.4-aarch64-macos.tar.gz` |
 
-只支持上面四个目标。包内结构：
+发布包只有上面四种；编译器另能为别的几个平台交叉编译（09 章）。包内结构：
 
 ```text
 taixu（Windows 为 taixu.exe）   编译器与全部工具（run/build/test/fmt/doc/lsp/dap/mcp……）
 stdlib/                         标准库（与可执行文件同目录，自动发现，零配置）
+gui/                            GUI 库（可选，同样自动发现，见 10 章）
 examples/                       样例
-docs/                           本教程、语言规范与 AI 指南
+docs/                           本教程、速查手册、语言规范与 AI 指南
+tools/                          随工具链使用的辅助程序（取包等）
 skill/                          给 AI 代理的 skill 包
-README.md                       快速上手与已知限制
+README.md                       快速上手与已知限制（英文版 README.en.md）
+CHANGELOG.md                    更新历史
 LICENSE-APACHE、LICENSE-MIT     许可证
 ```
 
@@ -36,7 +39,7 @@ taixu --version
 输出形如：
 
 ```text
-taixu 0.3.0-beta.3 native bootstrap compiler (x86_64-windows)
+taixu 0.3.0-beta.4 native bootstrap compiler (x86_64-windows)
 ```
 
 括号里是本机目标（如 `x86_64-linux`、`aarch64-macos`）。
@@ -64,17 +67,18 @@ Hello, 太虚!
 再用脚手架建一个自己的项目：
 
 ```bash
-taixu init hello        # 生成 hello/main.tx（console 模板）
+taixu init hello        # 生成 hello/main.tx 与 hello/pkg.tx（console 模板）
 cd hello
 taixu run main.tx
 ```
 
 ```text
-init: 1 个文件写入 hello（模板 console）
+init: 2 个文件写入 hello（模板 console）
 hello from hello
 ```
 
-`taixu init` 只生成一个文件 `hello/main.tx`，项目怎么分目录由你决定；
+`taixu init` 只生成入口 `hello/main.tx` 与包清单 `hello/pkg.tx`，项目怎么分目录由你决定。
+生成的 `main` 声明为 `int | Error`，体内可以直接用 `?` 传播错误（04 章）；
 也可以写成 `taixu init console hello`。另有库模板
 `taixu init mylib --template=library`，生成 `mylib/src/mylib.tx` 与冒烟测试
 `mylib/tests/smoke.tx`；窗口程序的模板 `taixu init gui mytool` 见第 10 章。

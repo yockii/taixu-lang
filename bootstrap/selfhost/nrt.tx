@@ -3,7 +3,7 @@
 // Provides, under their existing names, the host symbols that generated code
 // and the generated kernel link against.
 import { StructuredBuffer, asBufferLabel, asBufferSection, asBufferAlign, asBufferByte, asBufferQuad, asBufferZero, asBufferAddress, asBufferInstruction, asManualBegin, asManualLeaf, asBufferFunctionEnd, asStructuredMissing, asStructuredReg, asStructuredImm, asStructuredTarget, asStructuredMem } from "./assemble";
-import { ARITY, check, text, memcpyName, fatal, trapText, arity, argTag, nrtBaseReset, nrtTarget, nrtLastError } from "./nrt_base";
+import { ARITY, check, text, memcpyName, fatal, trapText, arity, argTag, argSlot, objAddr, nrtBaseReset, nrtTarget, nrtLastError } from "./nrt_base";
 import { tElf, tSysV, tKernel32, tRawSyscall, tUnix, tMacos, tLinux, tPe, tA64 } from "./target";
 import { targetAbi } from "./target_abi";
 import { uxSys, uxMac } from "./unix_sys";
@@ -19,7 +19,8 @@ import { emitNrtFloat } from "./nrt_float";
 import { nrtFfiEmit, nrtFfiBss, nrtFfiExports } from "./nrt_ffi";
 import { emitNrtFfiMem, NRT_FFIMEM_EXPORTS } from "./nrt_ffimem";
 import { RtFn, RtOp, L, I, A, G } from "./rtfn_base";
-import { rtBegin, rtFailed, rtSet, rtSetGlobal, rtOp, rtShift, rtDivMod, rtLoad, rtStore, rtAddrOf, rtLabel, rtJump, rtIf, rtIf32, rtCall0, rtCall1, rtCall2, rtCall3, rtCall4, rtCall5, rtCall6, rtCallList, rtCallC, rtSyscall, rtRet, rtRetVoid, rtRdataBytes, rtF64ToF32Bits } from "./rtfn";
+import { rtBegin, rtFailed, rtSet, rtSetGlobal, rtOp, rtShift, rtDivMod, rtLoad, rtStore, rtAddrOf, rtLabel, rtJump, rtIf, rtIf32, rtCall0, rtCall1, rtCall2, rtCall3, rtCall4, rtCall5, rtCall6, rtCallList, rtCallC, rtSyscall, rtRet, rtRetVoid, rtRdataBytes, rtF64ToF32Bits, rtTail1, rtTailList } from "./rtfn";
+import { slotObject, slotPeek, slotTake, storeOwned } from "./kernel_fast_generic";
 import { TB_MASK, TB_SLOTS, TB_HEADER, TB_STACK_INIT, TB_REGION, TB_ZERO_DEPTH, TB_ZERO_PENDING } from "./thread_block_abi";
 import { EXTERN_ID_BASE, BI_TABLE_LEN, RT_BI_BASE, RT_BI_COUNT, rtBiName } from "./builtin_names";
 import { emitNrtRt, nrtRtBss } from "./nrt_rt";
@@ -52,6 +53,8 @@ export const NRT_IMG_NTYPES: int = 88;
 export const NRT_IMG_SENDABLE: int = 96;
 // Per-function record (8 quads): reg_count, module, nparams, nlines, lines_ptr,
 // nconsts, consts_ptr (4 quads each: kind, a, b, c), code_len.
+// Line entry (one quad per pc): line (u32) | col (u32) << 32. When bit 31 of the line word is set the
+// instruction was inlined from another module: line = low 31 bits, col = bits 32..47, module = bits 48..62.
 export const NRT_FN_STRIDE: int = 64;
 // Per-module record (4 quads): nfields, state_ty, init_fn, path_string.
 export const NRT_MOD_STRIDE: int = 32;
@@ -287,6 +290,10 @@ function emitHotLeaves(b: Ref<StructuredBuffer>): void {
     asBufferFunctionEnd(b);
 }
 
+// 槽表是标准形态（不是页堆内核的号码隔离形态）时，建串就地取号。
+let inlineSlots: bool = false;
+export function nrtInlineSlots(on: bool): void { inlineSlots = on; }
+
 function emitStore(b: Ref<StructuredBuffer>): void {
     // __tx_native_object_create_v1(spec*) → idx: native slot + native Obj72 init.
     let f = rtBegin(b, "__tx_native_object_create_v1", "spec", "idx obj ok", 2, "bootstrap/selfhost/nrt.tx");
@@ -320,7 +327,33 @@ function emitStore(b: Ref<StructuredBuffer>): void {
     check(f);
 
     // __tx_nrt_new_bytes(kind, ptr, len, site) → idx; kind 1 str / 2 err.
-    f = rtBegin(b, "__tx_nrt_new_bytes", "kind ptr n site", "s0 s1 s2 s3 s4 s5 s6 s7 sp", 1, "bootstrap/selfhost/nrt.tx");
+    // 槽表有空闲或没用过的号时就地取号并直接写表项（同 __tx_native_object_init_v1 写出的各项），否则转 __tx_nrt_new_bytes_slow。
+    let newBytes = "__tx_nrt_new_bytes";
+    if (inlineSlots) {
+        f = rtBegin(b, newBytes, "kind ptr n site", "st idx x y o", 4, "bootstrap/selfhost/nrt.tx");
+        rtSet(f, "st", G("__tx_nrt_slots"));
+        slotPeek(f, "st", "idx", "y", "s", "slow");
+        slotTake(f, "st", "idx", "x", "y", "t");
+        slotObject(f, "st", "o", "idx", "x");
+        rtStore(f, L("o"), 0, I(0), 8);
+        rtStore(f, L("o"), 8, L("site"), 4);
+        rtStore(f, L("o"), 12, L("kind"), 4);
+        rtStore(f, L("o"), 16, I(-4294967296), 8);
+        rtStore(f, L("o"), 24, I(0), 8);
+        rtStore(f, L("o"), 32, L("ptr"), 8);
+        rtStore(f, L("o"), 40, L("n"), 8);
+        rtStore(f, L("o"), 48, I(0), 8);
+        rtStore(f, L("o"), 56, I(4), 8);
+        rtStore(f, L("o"), 64, I(0), 8);
+        rtRet(f, L("idx"));
+        rtLabel(f, "slow");
+        const xs: List<Ref<RtOp>> = listNew();
+        listPush(xs, L("kind")); listPush(xs, L("ptr")); listPush(xs, L("n")); listPush(xs, L("site"));
+        rtTailList(f, "__tx_nrt_new_bytes_slow", xs);
+        check(f);
+        newBytes = "__tx_nrt_new_bytes_slow";
+    }
+    f = rtBegin(b, newBytes, "kind ptr n site", "s0 s1 s2 s3 s4 s5 s6 s7 sp", 1, "bootstrap/selfhost/nrt.tx");
     rtSet(f, "s0", L("kind"));
     rtSet(f, "s1", L("site"));
     rtSet(f, "s2", L("ptr")); rtSet(f, "s3", L("n")); rtSet(f, "s4", I(0)); rtSet(f, "s5", I(0)); rtSet(f, "s6", I(4)); rtSet(f, "s7", I(0));
@@ -364,14 +397,21 @@ function emitStore(b: Ref<StructuredBuffer>): void {
 
     // __tx_store_new_str_take(ptr, len, site): kernel-owned bytes move into a str.
     f = rtBegin(b, "__tx_store_new_str_take", "ptr n site", "", 4, "bootstrap/selfhost/nrt.tx");
+    const takeArgs: List<Ref<RtOp>> = listNew();
+    listPush(takeArgs, I(1)); listPush(takeArgs, L("ptr")); listPush(takeArgs, L("n")); listPush(takeArgs, L("site"));
     rtIf(f, L("n"), "ne", I(0), "take");
-    rtIf(f, L("ptr"), "eq", I(0), "empty");
-    rtCall1(f, "", "__tx_native_mem_free", L("ptr"));
-    rtLabel(f, "empty");
+    rtIf(f, L("ptr"), "ne", I(0), "drop");
     rtSet(f, "ptr", I(1));
     rtLabel(f, "take");
-    rtCall4(f, "n", "__tx_nrt_new_bytes", I(1), L("ptr"), L("n"), L("site"));
-    rtRet(f, L("n"));
+    rtTailList(f, "__tx_nrt_new_bytes", takeArgs);
+    // 长度为 0 而有块（极少）：还块后按空串建。
+    rtLabel(f, "drop");
+    rtTail1(f, "__tx_nrt_new_str_drop", L("ptr"));
+    check(f);
+    f = rtBegin(b, "__tx_nrt_new_str_drop", "ptr", "x", 4, "bootstrap/selfhost/nrt.tx");
+    rtCall1(f, "", "__tx_native_mem_free", L("ptr"));
+    rtCall4(f, "x", "__tx_nrt_new_bytes", I(1), I(1), I(0), I(0));
+    rtRet(f, L("x"));
     check(f);
 
     // __tx_nrt_intern(ptr, len) → immortal str idx (bytes are image constants).
@@ -905,13 +945,13 @@ function emitTrap(b: Ref<StructuredBuffer>): void {
     const names = strSplit(RUNTIME_NAMES, " ");
     const labels: List<string> = listNew();
     let k = 0;
-    while (k < listLen(names)) { listPush(labels, text(b, listGet(names, k) catch "")); k = k + 1; }
+    while (k < listLen(names)) { listPush(labels, text(b, listTryGet(names, k) catch "")); k = k + 1; }
     const fallback = text(b, "runtime_error");
     asBufferSection(b, 1, 1);
     asBufferAlign(b, 3, 1);
     asBufferLabel(b, "__tx_nrt_code_names", 1);
     k = 0;
-    while (k < listLen(names)) { asBufferAddress(b, listGet(labels, k) catch "", 1); asBufferQuad(b, len(listGet(names, k) catch ""), 1); k = k + 1; }
+    while (k < listLen(names)) { asBufferAddress(b, listTryGet(labels, k) catch "", 1); asBufferQuad(b, len(listTryGet(names, k) catch ""), 1); k = k + 1; }
     asBufferSection(b, 0, 1);
 
     // __tx_nrt_put(buf, pos, ptr, n) → new pos (bounded by 1000).
@@ -995,6 +1035,12 @@ function emitTrap(b: Ref<StructuredBuffer>): void {
     rtIf(f, L("pc"), "uge", L("nl"), "nameit");
     rtLoad(f, "lp", L("e"), 32, 8); rtShift(f, "x", L("pc"), "shl", 3); rtOp(f, "lp", L("lp"), "add", L("x"));
     rtLoad(f, "line", L("lp"), 0, 4); rtLoad(f, "col", L("lp"), 4, 4);
+    // 行的第 31 位置位：这条指令是叶内联从别的模块搬来的，行取低 31 位、列取低 16 位、模块号在列字的高 16 位。
+    rtShift(f, "x", L("line"), "shr", 31); rtOp(f, "x", L("x"), "and", I(1));
+    rtIf(f, L("x"), "eq", I(0), "nameit");
+    rtOp(f, "line", L("line"), "and", I(2147483647));
+    rtShift(f, "mod", L("col"), "shr", 16); rtOp(f, "mod", L("mod"), "and", I(32767));
+    rtOp(f, "col", L("col"), "and", I(65535));
     rtLabel(f, "nameit");
     rtLoad(f, "x", L("img"), NRT_IMG_NMODULES, 8);
     rtIf(f, L("mod"), "uge", L("x"), "unknown");
@@ -1088,13 +1134,9 @@ function emitBuiltins2(b: Ref<StructuredBuffer>): void {
     rtRet(f, L("v")); check(f);
 
     // __tx_nrt_set_new(win, a, tag, payload): write an owned value, release the old one.
-    f = rtBegin(b, "__tx_nrt_set_new", "win a tag pay", "p ot op oa", 1, "bootstrap/selfhost/nrt.tx");
+    f = rtBegin(b, "__tx_nrt_set_new", "win a tag pay", "p c x y", 1, "bootstrap/selfhost/nrt.tx");
     rtOp(f, "p", L("a"), "and", I(4294967295)); rtShift(f, "p", L("p"), "shl", 4); rtOp(f, "p", L("p"), "add", L("win"));
-    rtLoad(f, "ot", L("p"), 0, 8); rtLoad(f, "op", L("p"), 8, 8);
-    rtStore(f, L("p"), 0, L("tag"), 8); rtStore(f, L("p"), 8, L("pay"), 8);
-    rtAddrOf(f, "oa", "ot");
-    rtCall1(f, "", "__tx_release", L("oa"));
-    rtRetVoid(f); check(f);
+    storeOwned(f, "p", L("tag"), "pay", "c", "x", "y", "r"); check(f);
 
     // __tx_nrt_str_copy(ptr, n, kind) → new str (1) / err (2) object owning a copy.
     f = rtBegin(b, "__tx_nrt_str_copy", "ptr n kind", "q", 4, "bootstrap/selfhost/nrt.tx");
@@ -1186,29 +1228,29 @@ function emitBuiltins2(b: Ref<StructuredBuffer>): void {
     // strConcat(s...): one allocation for all string arguments. 首叶唯一持有（rc==1、非帧、非驻留）、
     // 非空且至少两叶时改为在首叶对象上按容量追加其余各叶：结果与首叶
     // 同一对象，结果槽另持一个引用；rc==1 意味着别的叶不可能是同一对象。
-    f = rtBegin(b, "__tx_bi_str_concat", "win fn pc a nargs", "i v t o total q at n", 5, "bootstrap/selfhost/nrt.tx");
+    f = rtBegin(b, "__tx_bi_str_concat", "win fn pc a nargs", "i v t o total q at n w", 5, "bootstrap/selfhost/nrt.tx");
     rtIf32(f, L("nargs"), "lt", I(1), "few");
     rtOp(f, "nargs", L("nargs"), "and", I(4294967295));
     rtSet(f, "total", I(0)); rtSet(f, "i", I(0));
     rtLabel(f, "sum");
     rtIf(f, L("i"), "ge", L("nargs"), "summed");
-    rtCall3(f, "v", "__tx_nrt_arg", L("win"), L("a"), L("i"));
+    argSlot(f, "v", L("i"));
     rtLoad(f, "t", L("v"), 0, 1); rtIf(f, L("t"), "ne", I(6), "type");
-    rtLoad(f, "o", L("v"), 8, 4); rtCall1(f, "o", "__tx_native_object_address_v1", L("o")); rtLoad(f, "n", L("o"), 40, 8);
+    rtLoad(f, "o", L("v"), 8, 4); objAddr(f, "o", L("o"), "w"); rtLoad(f, "n", L("o"), 40, 8);
     rtOp(f, "total", L("total"), "add", L("n")); rtOp(f, "i", L("i"), "add", I(1));
     rtJump(f, "sum");
     rtLabel(f, "summed");
     rtIf32(f, L("nargs"), "lt", I(2), "fresh");
-    rtCall3(f, "v", "__tx_nrt_arg", L("win"), L("a"), I(0));
-    rtLoad(f, "t", L("v"), 8, 4); rtCall1(f, "o", "__tx_native_object_address_v1", L("t"));
+    argSlot(f, "v", I(0));
+    rtLoad(f, "t", L("v"), 8, 4); objAddr(f, "o", L("t"), "w");
     rtLoad(f, "n", L("o"), 40, 8); rtIf(f, L("n"), "eq", I(0), "fresh");
     rtCall1(f, "q", "__tx_store_str_reuse_ok", L("t")); rtIf(f, L("q"), "eq", I(0), "fresh");
     rtCall2(f, "", "__tx_nrt_bytes_reserve", L("o"), L("total"));
     rtSet(f, "at", L("n")); rtSet(f, "i", I(1));
     rtLabel(f, "app");
     rtIf(f, L("i"), "ge", L("nargs"), "appended");
-    rtCall3(f, "v", "__tx_nrt_arg", L("win"), L("a"), L("i"));
-    rtLoad(f, "q", L("v"), 8, 4); rtCall1(f, "q", "__tx_native_object_address_v1", L("q"));
+    argSlot(f, "v", L("i"));
+    rtLoad(f, "q", L("v"), 8, 4); objAddr(f, "q", L("q"), "w");
     rtLoad(f, "n", L("q"), 40, 8); rtLoad(f, "q", L("q"), 32, 8);
     rtLoad(f, "t", L("o"), 32, 8); rtOp(f, "t", L("t"), "add", L("at"));
     rtCall3(f, "", memcpyName(), L("t"), L("q"), L("n"));
@@ -1216,7 +1258,7 @@ function emitBuiltins2(b: Ref<StructuredBuffer>): void {
     rtJump(f, "app");
     rtLabel(f, "appended");
     rtStore(f, L("o"), 40, L("total"), 8);
-    rtCall3(f, "v", "__tx_nrt_arg", L("win"), L("a"), I(0));
+    argSlot(f, "v", I(0));
     rtCall1(f, "", "__tx_retain", L("v"));
     rtLoad(f, "t", L("v"), 8, 4);
     rtCall4(f, "", "__tx_nrt_set_new", L("win"), L("a"), I(6), L("t"));
@@ -1228,8 +1270,8 @@ function emitBuiltins2(b: Ref<StructuredBuffer>): void {
     rtSet(f, "at", I(0)); rtSet(f, "i", I(0));
     rtLabel(f, "copy");
     rtIf(f, L("i"), "ge", L("nargs"), "make");
-    rtCall3(f, "v", "__tx_nrt_arg", L("win"), L("a"), L("i"));
-    rtLoad(f, "o", L("v"), 8, 4); rtCall1(f, "o", "__tx_native_object_address_v1", L("o"));
+    argSlot(f, "v", L("i"));
+    rtLoad(f, "o", L("v"), 8, 4); objAddr(f, "o", L("o"), "w");
     rtLoad(f, "n", L("o"), 40, 8); rtLoad(f, "o", L("o"), 32, 8);
     rtOp(f, "t", L("q"), "add", L("at"));
     rtCall3(f, "", memcpyName(), L("t"), L("o"), L("n"));
@@ -1250,7 +1292,7 @@ function emitBuiltins2(b: Ref<StructuredBuffer>): void {
     const minText = text(b, "-9223372036854775808");
     f = rtBegin(b, "__tx_bi_to_str", "win fn pc a nargs", "v t x o n q t0 t1 t2 p r neg", 5, "bootstrap/selfhost/nrt.tx");
     arity(b, f, 1);
-    rtCall3(f, "v", "__tx_nrt_arg", L("win"), L("a"), I(0));
+    argSlot(f, "v", I(0));
     rtLoad(f, "t", L("v"), 0, 1); rtLoad(f, "x", L("v"), 8, 8);
     rtIf(f, L("t"), "eq", I(6), "string");
     rtIf(f, L("t"), "eq", I(1), "int");
@@ -1404,7 +1446,7 @@ function emitBuiltins2(b: Ref<StructuredBuffer>): void {
 export function nrtBss(b: Ref<StructuredBuffer>): void {
     const names = strSplit("__tx_rt_table_ptr __tx_rt_table_len __tx_nrt_rc_flags __tx_nrt_out __tx_nrt_err __tx_nrt_envp", " ");
     let k = 0;
-    while (k < listLen(names)) { asBufferLabel(b, listGet(names, k) catch "", 1); asBufferZero(b, 8, 1); k = k + 1; }
+    while (k < listLen(names)) { asBufferLabel(b, listTryGet(names, k) catch "", 1); asBufferZero(b, 8, 1); k = k + 1; }
     // macOS：SIGPIPE 处置的状态字（工具链例程 __tx_tool_nopipe 写，内核写标准输出／错误遇 EPIPE 时读；M3）。
     if (tMacos(nrtTarget())) { asBufferLabel(b, "__tx_nrt_nopipe", 1); asBufferZero(b, 8, 1); }
     // macOS：fork 锁的锁字（nrt_proc.tx 的 __tx_nrt_fork_lock）。
@@ -1428,13 +1470,13 @@ export function nrtExports(): List<string> {
     const out: List<string> = listNew();
     const fixed = strSplit("__tx_nrt_str_copy __tx_host_entry_setup __tx_entry_stage __tx_entry_win_ptr __tx_entry_finish __tx_host_argv_fail __tx_native_object_address_v1 __tx_native_object_create_v1 __tx_native_object_oom_v1 __tx_native_construct_stat_v1 __tx_rc_base __tx_rc_scalar_flag __tx_rc_probe_counts __tx_rc_zero_cascade __tx_site_of __tx_store_new_str_take __tx_store_str_ptr __tx_store_str_len __tx_store_str_set_span __tx_store_str_reuse_ok __tx_store_payload_view __tx_store_equal_view_v1 __tx_store_weak_dead_v1 __tx_store_zero_kind __tx_store_zero_tail __tx_trap __tx_callbi __tx_bi_print __tx_native_handler_error_v1 __tx_native_object_handler_error_v1 __tx_native_error_message_v1 __tx_store_clone_materialize __tx_store_clone_view __tx_store_clone_depth __tx_clone __tx_native_construct_facts_v1 __tx_strb_stat __tx_bi_errf __tx_bi_to_str __tx_bi_f32_str __tx_bi_assertf __tx_bi_panicf __tx_bi_list_new __tx_bi_str_concat __tx_switch_tag __tx_rt_table_ptr __tx_rt_table_len __tx_trap_bare", " ");
     let k = 0;
-    while (k < listLen(fixed)) { listPush(out, listGet(fixed, k) catch ""); k = k + 1; }
+    while (k < listLen(fixed)) { listPush(out, listTryGet(fixed, k) catch ""); k = k + 1; }
     // 链接器据此建立平台 TLS：Windows 的 TLS 目录（数据目录 9）、Linux 的 PT_TLS 模板。
     // macOS 的 TLV 描述符由链接器合成（link_macho.tx），内核不带模板。
     if (tElf(nrtTarget())) { listPush(out, "__tx_tls_template"); } else if (tPe(nrtTarget())) { listPush(out, "__tx_tls_directory"); }
     const more = strSplit(NRT_THREAD_EXPORTS + " " + NRT_ASYNC_EXPORTS + " " + NRT_GEN_EXPORTS + " " + nrtSpawnExports() + " " + NRT_SHARED_EXPORTS + " " + NRT_LIST_EXPORTS + " " + NRT_TEXT_EXPORTS + " " + NRT_SYS_EXPORTS + " " + NRT_PROC_EXPORTS + " " + NRT_BYTES_EXPORTS + " " + NRT_ERROR_EXPORTS + " " + nrtFfiExports() + " " + NRT_FFIMEM_EXPORTS, " ");
     k = 0;
-    while (k < listLen(more)) { listPush(out, listGet(more, k) catch ""); k = k + 1; }
+    while (k < listLen(more)) { listPush(out, listTryGet(more, k) catch ""); k = k + 1; }
     if (tElf(nrtTarget())) { listPush(out, "_start"); }
     // __rt 内部内建由程序的内建表引用（rt 段，见 __tx_callbi）。
     k = 0;

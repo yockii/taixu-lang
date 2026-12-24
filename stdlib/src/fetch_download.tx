@@ -1,0 +1,533 @@
+// 下载到文件（std/fetch_download）：流式写盘、断点续传（HTTP Range）、进度回调；建在 std/fetch 的流式取与 std/http_range 之上。
+// 用于模型权重、更新包一类按 GB 计的文件：正文每次至多读 64 KiB 就写进文件，占用的内存与文件大小无关。
+//
+// 接口
+//   fetchDownload(url, path, options, cancelled)            阻塞调用线程；cancelled 为真即放弃（界面程序放到工作线程里调）
+//   fetchDownloadUntil(url, path, deadline, options, cancelled)   同上，截止为调用方给的绝对时刻（std/deadline），不看 options.timeoutMs
+//   fetchDownloadAsync(url, path, options)                  async：等网络时只让出本线程的调度泵；取消即取消外层任务
+//   fetchDownloadAsyncUntil(url, path, deadline, options)   同上，截止为绝对时刻
+//   fetchDownloadDefaults()                                 缺省选项
+// 成功时 path 是完整的文件，结果 FetchDownloadResult 给出最终 URL、长度、从哪个字节续起等；失败是 Error，path 不被触碰。
+//
+// 文件
+//   <path>.part        正文写到这里；完成后刷盘（fileSync）、原子改名为 path（fsRename，覆盖已有文件）、再刷所在目录。
+//   <path>.part.meta   续传用的记录：请求的 URL、最终 URL、ETag、Last-Modified、总长、已落盘的字节数，末行是前面各行的 SHA-256。
+//                      每收满 checkpointBytes 字节、以及出错或被取消退出时：先刷 .part 的数据，再写新记录（写 <path>.part.meta.tmp、
+//                      刷盘、改名覆盖）。所以记录里的字节数从不超过已经落盘的数据；进程被强行终止或断电后，至多丢最后一段没记下的字节。
+//                      途中某次记录没写成不算下载失败，磁盘上仍是上一次的记录。
+//   两个临时文件的名字只由 path 决定，与响应头（Content-Disposition 等）无关。path 所在目录须已存在。
+//   同一个 path 同时只能有一个下载：.part 上加独占文件锁（std/file 的 fileTryLock），拿不到锁即报错。
+//
+// 断点续传
+//   再次调用时（options.resume 为真），若记录完好、URL 相同、.part 不短于记录的字节数、且上次的响应带强 ETag 或 Last-Modified，就从记录的
+//   字节数续起：请求带 `Range: bytes=N-` 与 `If-Range: <验证符>`（有强 ETag 用它，否则用 Last-Modified）。
+//   - 服务器回 206 且 Content-Range 从 N 开始：接着写。回应里的 ETag／Last-Modified／总长与记录不同（资源变了）：丢掉已有部分，重发一次
+//     不带 Range 的请求从头下载。
+//   - 服务器回 200（不支持范围，或 If-Range 不成立）：丢掉已有部分，就用这次的正文从头写。
+//   - 服务器回 416：Content-Range 为 `bytes */N`（已有部分就是整个文件）则直接完成；否则丢掉已有部分从头下载。
+//   - 记录里已落盘的字节数等于总长（上次在改名前中断）：不联网，直接校验、改名。
+//   - 没有可用验证符的资源不能续传：不写记录，失败时删掉 .part，下次从头下载。
+//   跳转：每次请求都从调用方给的 URL 出发重新跟随跳转，Range 与 If-Range 带到最终的地址，由最终的服务器按它当前的验证符判断；所以跳转目标
+//   换了文件时服务器回 200、从头重来。记录按“请求的 URL”匹配，最终 URL 可以每次不同（带签名的下载地址）。
+//   重新开始在一次调用里至多一次；仍不成立即报错。
+//
+// 内容编码
+//   范围按传输的字节计，经压缩的正文不能按字节续传，所以请求恒带 `Accept-Encoding: identity`（std/fetch 的流式取设置，调用方不能改）；
+//   服务器仍回了 Content-Encoding（identity 除外）即报错。分块传输（chunked）是分帧不是内容编码，照常处理。
+//
+// 校验
+//   服务器声明的长度（Content-Length，或 Content-Range 的范围）是准绳：正文超过它或不足它即报错（已收到的合法部分保留，可续传）；
+//   options.expectedLength ≥ 0 时另与总长核对，不符即报错并删掉临时文件。options.check 在改名前以 .part 的路径调用（此时文件已刷盘、
+//   已关闭），可在其中算哈希；它返回 Error 即下载失败并删掉临时文件。没有 Content-Length 也不分块、读到连接关闭为止的响应无法察觉截断，
+//   对这种服务器请给 expectedLength 或 check。
+//
+// 时限
+//   timeoutMs 是整次下载的时限；stallMs 是“没有进展”的时限——建立连接并拿到响应头、之后每一次等数据，各自最多等这么久（0 为不设）。
+//   截止与取消的检查点同 std/conn（阻塞版）与 std/conn_async（异步版）；被取消或超时退出时照常写一次记录，下次可续。
+//
+// 各端差异：改名覆盖在 Windows 上要求 path 没有被别的程序以不共享删除的方式打开；目录刷盘在 Windows 上是空操作（见 std/fs）。
+import { FetchOptions, FetchStream, FetchSyncStream, fetchOpenAsyncUntil, fetchReadAsync, fetchCloseAsync, fetchStreamDeadlineAsync, fetchOpenUntil, fetchRead, fetchClose, fetchStreamDeadline } from "./fetch";
+import { HttpHead, HttpHeader } from "./http_wire";
+import { httpLower } from "./http_fields";
+import { httpAddress } from "./http_client";
+import { httpRangeHeader, httpIfRangeHeader, httpContentRange, httpValidators, httpContentLength, httpIdentityCoded } from "./http_range";
+import { deadlineAfterMs, monotonicNs } from "./deadline";
+import { fileOpen, fileRead, fileWrite, fileSeek, fileClose, fileSync, fileDataSync, fileTruncate, fileTryLock, FILE_READ, FILE_WRITE, FILE_READ_WRITE, FILE_LOCK_EXCLUSIVE, SEEK_START } from "./file";
+import { fsExists, fsRemove, fsRename, fsSyncDir, statSize, statIsDir } from "./fs";
+import { sha256SumHex } from "./hash";
+
+export struct FetchDownloadOptions {
+    // 整次下载的时限，毫秒，1..604800000（7 天）。
+    timeoutMs: int,
+    // 没有进展的时限，毫秒，0..3600000；0 为不设。
+    stallMs: int,
+    // 文件总长的上限，字节，1..2^62。
+    maxBytes: int,
+    // 跟随跳转的次数上限，0..20。
+    maxRedirects: int,
+    // 信任锚（DER 证书）；空表用操作系统的信任。
+    roots: List<Bytes>,
+    // 另带的请求头（Authorization 等，规则同 fetchAsyncWith）；Range、If-Range、Accept-Encoding 由本模块生成，不许给。
+    headers: List<HttpHeader>,
+    // 为假时不看已有的临时文件，从头下载。
+    resume: bool,
+    // 期望的文件长度；-1 为不核对。
+    expectedLength: int,
+    // 每收满这么多字节刷一次盘并写一次续传记录，65536..1073741824。
+    checkpointBytes: int,
+    // 进度：(已有字节数, 总长)，总长未知时为 -1；拿到响应头时调一次，之后每写入一块调一次，完成时再调一次。
+    progress: (int, int) => void,
+    // 改名前的校验：参数是 .part 的路径；返回 Error 即下载失败。
+    check: (string) => void | Error,
+}
+
+export struct FetchDownloadResult {
+    // 下载到的文件（即传入的 path）。
+    path: string,
+    // 最后一次请求的最终 URL（跟随跳转之后）；没有联网就完成时为空串。
+    url: string,
+    // 文件长度。
+    length: int,
+    // 本次调用开始时从哪个字节续起；从头下载为 0。
+    resumedFrom: int,
+    // 本次调用里是否丢掉过已有部分、从头重来。
+    restarted: bool,
+    // 最后一次响应的状态码（200、206 或 416）；没有联网就完成时为 0。
+    status: int,
+    redirects: int,
+    // 最后一次响应的 ETag 与 Last-Modified 原样取值，没有为空串。
+    etag: string,
+    lastModified: string,
+}
+
+/// 缺省选项：整次 24 小时、60 秒没有进展即放弃、总长上限 1 TiB、跳转 10 次、系统信任、续传、不核对长度、每 16 MiB 记一次。
+export function fetchDownloadDefaults(): FetchDownloadOptions {
+    return FetchDownloadOptions { timeoutMs: 86400000, stallMs: 60000, maxBytes: 1099511627776, maxRedirects: 10, roots: listNew(), headers: listNew(),
+        resume: true, expectedLength: -1, checkpointBytes: 16777216, progress: (received: int, total: int): void => {},
+        check: (part: string): void | Error => {} };
+}
+
+// 一次下载的状态。received 是 .part 里有效的字节数（也是写位置），committed 是已刷盘并写进记录的字节数。
+struct Job {
+    url: string,
+    path: string,
+    partPath: string,
+    metaPath: string,
+    options: FetchDownloadOptions,
+    file: int,
+    offset: int,
+    received: int,
+    committed: int,
+    total: int,
+    etag: string,
+    strong: bool,
+    lastModified: string,
+    finalUrl: string,
+    status: int,
+    redirects: int,
+    resumedFrom: int,
+    restarted: bool,
+    // 本次响应应有的正文字节数（-1 未知）与已收到的字节数。
+    bodyLimit: int,
+    bodyGot: int,
+    // 已有字节数到这里时做下一次途中记录。
+    nextCheckpoint: int,
+    complete: bool,
+    // 当前这一段等待的截止（stallMs 的窗口），用于区分“没有进展”与整次超时。
+    window: int,
+}
+
+const metaMagic: string = "taixu-fetch-download 1";
+const maxMetaBytes: int = 65536;
+const maxLength: int = 4611686018427387904;
+
+function checkOptions(options: FetchDownloadOptions): void | Error {
+    if (options.timeoutMs < 1 || options.timeoutMs > 604800000) { return err("fetch download: timeoutMs 须为 1..604800000"); }
+    if (options.stallMs < 0 || options.stallMs > 3600000) { return err("fetch download: stallMs 须为 0..3600000"); }
+    if (options.maxBytes < 1 || options.maxBytes > maxLength) { return err("fetch download: maxBytes 须为 1..2^62"); }
+    if (options.maxRedirects < 0 || options.maxRedirects > 20) { return err("fetch download: maxRedirects 须为 0..20"); }
+    if (options.expectedLength < -1 || options.expectedLength > options.maxBytes) { return err("fetch download: expectedLength 须为 -1 或 0..maxBytes"); }
+    if (options.checkpointBytes < 65536 || options.checkpointBytes > 1073741824) { return err("fetch download: checkpointBytes 须为 65536..1073741824"); }
+    for (h in options.headers) {
+        const lower = httpLower(h.name);
+        if (lower == "range" || lower == "if-range" || lower == "accept-encoding") { return err("fetch download: 请求头 " + h.name + " 由本模块生成"); }
+    }
+}
+
+// path 所在的目录（认 / 与 \）；没有目录部分为 "."。
+function dirOf(path: string): string {
+    let i = len(path) - 1;
+    while (i >= 0) {
+        const c = byteAt(path, i);
+        if (c == 47 || c == 92) { break; }
+        i = i - 1;
+    }
+    if (i < 0) { return "."; }
+    if (i == 0 || byteAt(path, i - 1) == 58) { return strSlice(path, 0, i + 1); }
+    return strSlice(path, 0, i);
+}
+
+// 续传用的验证符：强 ETag 优先，否则 Last-Modified；都没有为空串（不能续传）。
+function validator(job: Ref<Job>): string {
+    if (job.strong) { return job.etag; }
+    return job.lastModified;
+}
+
+function removeQuiet(path: string): void {
+    if (fsExists(path)) { fsRemove(path) catch (e) {}; }
+}
+
+function metaText(job: Ref<Job>): Bytes {
+    const body = metaMagic + "\nurl " + job.url + "\nfinal " + job.finalUrl + "\netag " + job.etag + "\nmodified " + job.lastModified
+    + "\ntotal " + toStr(job.total) + "\ncommitted " + toStr(job.committed) + "\n";
+    return bytesFromStr(body + "sum " + sha256SumHex(bytesFromStr(body)) + "\n");
+}
+
+// 写续传记录：写临时文件、刷盘、改名覆盖。
+function writeMeta(job: Ref<Job>): void | Error {
+    const tmp = job.metaPath + ".tmp";
+    const f = fileOpen(tmp, FILE_WRITE)?;
+    fileWrite(f, metaText(job)) catch (e) { fileClose(f); return e; };
+    fileSync(f) catch (e) { fileClose(f); return e; };
+    fileClose(f);
+    fsRename(tmp, job.metaPath)?;
+}
+
+function metaValue(line: string, key: string): string | Error {
+    if (strFind(line, key + " ") != 0) { return err("fetch download: 记录缺少 " + key); }
+    return strSlice(line, len(key) + 1, len(line));
+}
+
+function metaNumber(line: string, key: string): int | Error {
+    const text = metaValue(line, key)?;
+    if (text == "-1") { return -1; }
+    if (len(text) == 0 || len(text) > 19) { return err("fetch download: 记录的数字不合法"); }
+    let n = 0;
+    for (c in text) {
+        if (c < 48 || c > 57) { return err("fetch download: 记录的数字不合法"); }
+        n = n * 10 + (c - 48);
+        if (n > maxLength) { return err("fetch download: 记录的数字不合法"); }
+    }
+    return n;
+}
+
+// 读续传记录并填进 job；记录不存在、损坏或与这次调用不相符都得 Error（调用方据此从头下载）。
+function loadMeta(job: Ref<Job>): void | Error {
+    const size = statSize(job.metaPath)?;
+    if (size < 1 || size > maxMetaBytes) { return err("fetch download: 记录的大小不合法"); }
+    const f = fileOpen(job.metaPath, FILE_READ)?;
+    const raw = bytesNew(0);
+    while (bytesLen(raw) <= maxMetaBytes) {
+        const part = fileRead(f, 8192) catch (e) { fileClose(f); return e; };
+        if (bytesLen(part) == 0) { break; }
+        bytesAppend(raw, part);
+    }
+    fileClose(f);
+    const text = bytesToStr(raw)?;
+    const at = strFind(text, "\nsum ");
+    if (at < 0) { return err("fetch download: 记录没有校验行"); }
+    const body = strSlice(text, 0, at + 1);
+    if (strSlice(text, at + 1, len(text)) != "sum " + sha256SumHex(bytesFromStr(body)) + "\n") { return err("fetch download: 记录的校验不符"); }
+    const lines = strSplit(body, "\n");
+    if (listLen(lines) != 8 || listGet(lines, 0) != metaMagic) { return err("fetch download: 记录的格式不认识"); }
+    if (metaValue(listGet(lines, 1), "url")? != job.url) { return err("fetch download: 记录属于另一个 URL"); }
+    const etag = metaValue(listGet(lines, 3), "etag")?;
+    const modified = metaValue(listGet(lines, 4), "modified")?;
+    const total = metaNumber(listGet(lines, 5), "total")?;
+    const committed = metaNumber(listGet(lines, 6), "committed")?;
+    const strong = len(etag) > 0 && strFind(etag, "W/") != 0;
+    if (!strong && len(modified) == 0) { return err("fetch download: 记录没有验证符"); }
+    if (committed < 1 || (total >= 0 && committed > total)) { return err("fetch download: 记录的字节数不合法"); }
+    if (job.options.expectedLength >= 0 && total >= 0 && total != job.options.expectedLength) { return err("fetch download: 记录的总长与期望不符"); }
+    if (statSize(job.partPath)? < committed) { return err("fetch download: 临时文件比记录短"); }
+    job.etag = etag;
+    job.strong = strong;
+    job.lastModified = modified;
+    job.total = total;
+    job.committed = committed;
+    job.received = committed;
+}
+
+// 打开并锁住 .part，按记录决定从哪里续起。
+function begin(url: string, path: string, options: FetchDownloadOptions): Ref<Job> | Error {
+    checkOptions(options)?;
+    httpAddress(url)?;
+    if (len(path) == 0) { return err("fetch download: path 为空"); }
+    if (fsExists(path) && (statIsDir(path) catch false)) { return err("fetch download: path 是目录：" + path); }
+    const job = new Job { url: url, path: path, partPath: path + ".part", metaPath: path + ".part.meta", options: options, file: -1, offset: 0, received: 0,
+        committed: 0, total: -1, etag: "", strong: false, lastModified: "", finalUrl: "", status: 0, redirects: 0, resumedFrom: 0, restarted: false,
+        bodyLimit: -1, bodyGot: 0, nextCheckpoint: 0, complete: false, window: 0 };
+    const f = fileOpen(job.partPath, FILE_READ_WRITE) catch (e) { return err("fetch download: 打不开临时文件：" + job.partPath); };
+    const locked = fileTryLock(f, FILE_LOCK_EXCLUSIVE) catch (e) { fileClose(f); return e; };
+    if (!locked) {
+        fileClose(f);
+        return err("fetch download: 另一个下载正在写 " + job.partPath);
+    }
+    job.file = f;
+    if (options.resume) { loadMeta(job) catch (e) {}; }
+    if (job.committed == 0) { removeQuiet(job.metaPath); }
+    fileTruncate(f, job.committed) catch (e) { fileClose(f); job.file = -1; return e; };
+    fileSeek(f, job.committed, SEEK_START) catch (e) { fileClose(f); job.file = -1; return e; };
+    job.offset = job.committed;
+    job.nextCheckpoint = job.committed + options.checkpointBytes;
+    job.resumedFrom = job.committed;
+    job.complete = job.total >= 0 && job.committed == job.total;
+    return job;
+}
+
+// 这一次请求要带的头。
+function requestHeaders(job: Ref<Job>): List<HttpHeader> | Error {
+    const out: List<HttpHeader> = listNew();
+    for (h in job.options.headers) { listPush(out, h); }
+    if (job.offset > 0) {
+        listPush(out, httpRangeHeader(job.offset, -1)?);
+        listPush(out, httpIfRangeHeader(validator(job))?);
+    }
+    return out;
+}
+
+// 流自身的正文上限放到最大：总长上限由本模块按 maxBytes 核对（checkTotal、onChunk），报错时能说明原因。
+function streamOptions(job: Ref<Job>): FetchOptions {
+    return FetchOptions { timeoutMs: 1, maxBodyBytes: maxLength, maxRedirects: job.options.maxRedirects, roots: job.options.roots };
+}
+
+// 丢掉已有部分。
+function reset(job: Ref<Job>): void | Error {
+    fileTruncate(job.file, 0)?;
+    fileSeek(job.file, 0, SEEK_START)?;
+    removeQuiet(job.metaPath);
+    job.offset = 0;
+    job.received = 0;
+    job.committed = 0;
+    job.nextCheckpoint = job.options.checkpointBytes;
+    job.total = -1;
+    job.etag = "";
+    job.strong = false;
+    job.lastModified = "";
+    job.resumedFrom = 0;
+    job.restarted = true;
+}
+
+// 丢掉已有部分并要求重发一次不带 Range 的请求；一次调用里至多一次。
+function restart(job: Ref<Job>, why: string): bool | Error {
+    if (job.restarted) { return err("fetch download: 从头重来之后仍然" + why); }
+    reset(job)?;
+    return true;
+}
+
+function checkTotal(job: Ref<Job>): void | Error {
+    if (job.total < 0) { return; }
+    if (job.total > job.options.maxBytes) { return err("fetch download: 文件长度 " + toStr(job.total) + " 超过 maxBytes"); }
+    if (job.options.expectedLength >= 0 && job.total != job.options.expectedLength) {
+        return err("fetch download: 文件长度 " + toStr(job.total) + " 与期望的 " + toStr(job.options.expectedLength) + " 不符");
+    }
+}
+
+// 看最终响应的状态与头。返回真表示这个响应不用读正文：要么已经完成（job.complete），要么须再发一次请求。
+function onHead(job: Ref<Job>, status: int, head: Ref<HttpHead>, finalUrl: string, redirects: int): bool | Error {
+    job.status = status;
+    job.finalUrl = finalUrl;
+    job.redirects = redirects;
+    job.bodyGot = 0;
+    job.bodyLimit = -1;
+    const v = httpValidators(head);
+    if (status == 200) {
+        if (!httpIdentityCoded(head)) { return err("fetch download: 服务器不顾 Accept-Encoding: identity 回了经内容编码的正文"); }
+        if (job.offset > 0) { reset(job)?; }
+        job.total = httpContentLength(head);
+        job.etag = v.etag;
+        job.strong = v.strong;
+        job.lastModified = v.lastModified;
+        checkTotal(job)?;
+        job.bodyLimit = job.total;
+        job.options.progress(0, job.total);
+        return false;
+    }
+    if (status == 206) {
+        if (job.offset == 0) { return err("fetch download: 没有请求范围却收到 206"); }
+        if (!httpIdentityCoded(head)) { return err("fetch download: 服务器不顾 Accept-Encoding: identity 回了经内容编码的正文"); }
+        const range = httpContentRange(head) catch (e) { return err("fetch download: 206 的 Content-Range 不可用（" + e.message + "）"); };
+        if (range.unsatisfied || range.first != job.offset) {
+            return err("fetch download: Content-Range 与请求的范围不符（请求从 " + toStr(job.offset) + " 起）");
+        }
+        let changed = range.total >= 0 && job.total >= 0 && range.total != job.total;
+        if (job.strong && len(v.etag) > 0 && v.etag != job.etag) { changed = true; }
+        if (!job.strong && len(v.lastModified) > 0 && v.lastModified != job.lastModified) { changed = true; }
+        if (changed) { return restart(job, "收到与记录不符的验证符或总长"); }
+        // 总长写成 * 时，按“请求到末尾”的约定以范围的终点为末尾。
+        job.total = range.total;
+        if (job.total < 0) { job.total = range.last + 1; }
+        job.bodyLimit = range.last - range.first + 1;
+        const declared = httpContentLength(head);
+        if (declared >= 0 && declared != job.bodyLimit) { return err("fetch download: Content-Length 与 Content-Range 的范围不符"); }
+        checkTotal(job)?;
+        job.options.progress(job.received, job.total);
+        return false;
+    }
+    if (status == 416 && job.offset > 0) {
+        const range = httpContentRange(head) catch (e) { return restart(job, "收到 416"); };
+        if (range.unsatisfied && range.total == job.offset && (job.total < 0 || job.total == range.total)) {
+            job.total = range.total;
+            checkTotal(job)?;
+            job.complete = true;
+            return true;
+        }
+        return restart(job, "收到 416");
+    }
+    return err("fetch download: HTTP " + toStr(status));
+}
+
+// 刷 .part 的数据并把已有字节数写进记录；没有验证符的资源不记。记录没写成时 committed 不变（磁盘上仍是上一次的记录，照样可用）。
+function checkpoint(job: Ref<Job>): void | Error {
+    if (len(validator(job)) == 0 || job.received == job.committed) { return; }
+    fileDataSync(job.file)?;
+    const before = job.committed;
+    job.committed = job.received;
+    writeMeta(job) catch (e) {
+        job.committed = before;
+        return e;
+    };
+}
+
+function onChunk(job: Ref<Job>, data: Bytes): void | Error {
+    const n = bytesLen(data);
+    if (job.bodyLimit >= 0 && job.bodyGot + n > job.bodyLimit) { return err("fetch download: 正文超过服务器声明的长度"); }
+    if (job.received + n > job.options.maxBytes) { return err("fetch download: 文件长度超过 maxBytes"); }
+    fileWrite(job.file, data)?;
+    job.bodyGot = job.bodyGot + n;
+    job.received = job.received + n;
+    if (job.received >= job.nextCheckpoint) {
+        // 途中的记录写不成不算下载失败（只是少记一段）；数据本身写坏会在完成时的刷盘报出来。
+        job.nextCheckpoint = job.received + job.options.checkpointBytes;
+        checkpoint(job) catch (e) {};
+    }
+    job.options.progress(job.received, job.total);
+}
+
+function onBodyEnd(job: Ref<Job>): void | Error {
+    if (job.bodyLimit >= 0 && job.bodyGot != job.bodyLimit) { return err("fetch download: 正文不足服务器声明的长度"); }
+    if (job.total < 0) { job.total = job.received; }
+    if (job.received < job.total) {
+        checkpoint(job) catch (e) {};
+        return err("fetch download: 服务器只回了所请求范围的一部分，再次调用可继续");
+    }
+    job.complete = true;
+}
+
+// 出错或被取消时收尾：能续传就记下已有的字节数，否则删掉 .part。完成后调用为空操作。
+function abandon(job: Ref<Job>): void {
+    if (job.file < 0) { return; }
+    const keep = len(validator(job)) > 0 && job.received > 0;
+    if (keep) { checkpoint(job) catch (e) {}; }
+    fileClose(job.file);
+    job.file = -1;
+    if (!keep || job.committed == 0) {
+        removeQuiet(job.partPath);
+        removeQuiet(job.metaPath);
+    }
+}
+
+// 丢掉临时文件（长度或校验不符）。
+function discard(job: Ref<Job>): void {
+    if (job.file >= 0) { fileClose(job.file); job.file = -1; }
+    removeQuiet(job.partPath);
+    removeQuiet(job.metaPath);
+    removeQuiet(job.metaPath + ".tmp");
+}
+
+// 完成：核对长度、刷盘、校验、改名、刷目录。
+function finish(job: Ref<Job>): FetchDownloadResult | Error {
+    if (job.options.expectedLength >= 0 && job.received != job.options.expectedLength) {
+        discard(job);
+        return err("fetch download: 文件长度 " + toStr(job.received) + " 与期望的 " + toStr(job.options.expectedLength) + " 不符");
+    }
+    // 先记下“已完整”，改名前中断的话下次不必联网。
+    checkpoint(job) catch (e) {};
+    fileSync(job.file)?;
+    fileClose(job.file);
+    job.file = -1;
+    job.options.check(job.partPath) catch (e) {
+        discard(job);
+        return err("fetch download: 校验未通过：" + e.message);
+    };
+    fsRename(job.partPath, job.path)?;
+    // 目录刷盘失败不算下载失败：文件已经在 path 上。
+    fsSyncDir(dirOf(job.path)) catch (e) {};
+    removeQuiet(job.metaPath);
+    removeQuiet(job.metaPath + ".tmp");
+    job.options.progress(job.received, job.received);
+    return FetchDownloadResult { path: job.path, url: job.finalUrl, length: job.received, resumedFrom: job.resumedFrom, restarted: job.restarted,
+        status: job.status, redirects: job.redirects, etag: job.etag, lastModified: job.lastModified };
+}
+
+// 下一段等待的截止：整次截止与“现在＋stallMs”取早的。
+function nextWindow(job: Ref<Job>, deadline: int): int {
+    job.window = deadline;
+    if (job.options.stallMs > 0) {
+        const now = monotonicNs() catch 0;
+        const until = now + job.options.stallMs * 1000000;
+        if (now > 0 && until < deadline) { job.window = until; }
+    }
+    return job.window;
+}
+
+// 等待失败时，区分“没有进展”与别的错误。
+function waitError(job: Ref<Job>, deadline: int, e: Error): Error {
+    const now = monotonicNs() catch 0;
+    if (job.window < deadline && now >= job.window) { return err("fetch download: 超过 " + toStr(job.options.stallMs) + " ms 没有进展（" + e.message + "）"); }
+    return e;
+}
+
+/// 把 url 下载到 path（阻塞）：流式写盘、可续传，规则见模块头。cancelled 在每次等待前后检查，为真即放弃（已收到的部分留作续传）。
+export function fetchDownload(url: string, path: string, options: FetchDownloadOptions, cancelled: () => bool): FetchDownloadResult | Error {
+    checkOptions(options)?;
+    return fetchDownloadUntil(url, path, deadlineAfterMs(options.timeoutMs)?, options, cancelled);
+}
+
+/// 同 fetchDownload，截止为调用方给的绝对时刻（std/deadline），不看 options.timeoutMs。
+export function fetchDownloadUntil(url: string, path: string, deadline: int, options: FetchDownloadOptions, cancelled: () => bool): FetchDownloadResult | Error {
+    const job = begin(url, path, options)?;
+    defer { abandon(job); }
+    while (!job.complete) {
+        const headers = requestHeaders(job)?;
+        const s = fetchOpenUntil(url, nextWindow(job, deadline), streamOptions(job), headers, cancelled) catch (e) { return waitError(job, deadline, e); };
+        defer { fetchClose(s); }
+        if (onHead(job, s.status, s.head, s.url, s.redirects)?) { continue; }
+        while (true) {
+            fetchStreamDeadline(s, nextWindow(job, deadline));
+            const part = fetchRead(s, 65536) catch (e) { return waitError(job, deadline, e); };
+            if (bytesLen(part) == 0) { break; }
+            onChunk(job, part)?;
+        }
+        onBodyEnd(job)?;
+    }
+    return finish(job);
+}
+
+/// 把 url 下载到 path（async）：规则同 fetchDownload，等网络时只让出本线程的调度泵（写盘与刷盘仍是阻塞调用）。要提前结束就取消外层
+/// 任务：连接随之关闭，已收到的部分留作续传。
+export async function fetchDownloadAsync(url: string, path: string, options: FetchDownloadOptions): FetchDownloadResult | Error {
+    checkOptions(options)?;
+    const r = (await fetchDownloadAsyncUntil(url, path, deadlineAfterMs(options.timeoutMs)?, options))?;
+    return r;
+}
+
+/// 同 fetchDownloadAsync，截止为调用方给的绝对时刻（std/deadline），不看 options.timeoutMs。
+export async function fetchDownloadAsyncUntil(url: string, path: string, deadline: int, options: FetchDownloadOptions): FetchDownloadResult | Error {
+    const job = begin(url, path, options)?;
+    defer { abandon(job); }
+    while (!job.complete) {
+        const headers = requestHeaders(job)?;
+        const s = (await fetchOpenAsyncUntil(url, nextWindow(job, deadline), streamOptions(job), headers)) catch (e) { return waitError(job, deadline, e); };
+        defer { fetchCloseAsync(s); }
+        if (onHead(job, s.status, s.head, s.url, s.redirects)?) { continue; }
+        while (true) {
+            fetchStreamDeadlineAsync(s, nextWindow(job, deadline));
+            const part = (await fetchReadAsync(s, 65536)) catch (e) { return waitError(job, deadline, e); };
+            if (bytesLen(part) == 0) { break; }
+            onChunk(job, part)?;
+        }
+        onBodyEnd(job)?;
+    }
+    return finish(job);
+}

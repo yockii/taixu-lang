@@ -1,0 +1,107 @@
+// Poly1305，RFC 8439 §2.5：32 字节一次性密钥（r 与 s 各 16 字节），16 字节标签。一把密钥只能认证一条消息。
+// 累加器与 r 各拆成五个 26 位肢，放在 int 里；乘积五项之和小于 2^59，不会溢出。逐块运算只有环绕加、环绕乘、
+// 移位与掩码，末尾对 2^130−5 的约减用掩码选择：源码里没有依赖密钥或消息内容的条件、循环次数与下标，
+// 条件只随长度（公开量）变化。收尾处的普通加法与乘法带语言的溢出检查，操作数有界，检查恒不触发。
+// 这是源码层面的性质：没有对生成的机器码逐条核对，乘法指令在目标处理器上是否定时由硬件决定。
+// 标签比较请用 std/crypto/subtle 的 constantTimeEqual。
+import { wipeBytes } from "./subtle";
+
+export struct Poly1305 {
+    r0: int, r1: int, r2: int, r3: int, r4: int, h0: int, h1: int, h2: int, h3: int, h4: int,
+    s0: int, s1: int, s2: int, s3: int, buffer: Bytes, filled: int, finished: bool,
+}
+
+function word(data: Bytes, at: int): int { return bytesGetLE<u32>(data, at) catch panic("poly1305: internal bounds"); }
+
+export function poly1305New(key: Bytes): Ref<Poly1305> | Error {
+    if (bytesLen(key) != 32) { return err("poly1305: requires 32-byte one-time key"); }
+    return new Poly1305 { r0: word(key, 0) & 67108863, r1: (word(key, 3) >> 2) & 67108611, r2: (word(key, 6) >> 4) & 67092735,
+        r3: (word(key, 9) >> 6) & 66076671, r4: (word(key, 12) >> 8) & 1048575, h0: 0, h1: 0, h2: 0, h3: 0, h4: 0,
+        s0: word(key, 16), s1: word(key, 20), s2: word(key, 24), s3: word(key, 28), buffer: bytesNew(16), filled: 0, finished: false };
+}
+
+// 吸收 count 个 16 字节块；high 是每块第 129 位所在肢的增量：完整块为 2^24，已补 0x01 的末块为 0。
+function blocks(state: Ref<Poly1305>, data: Bytes, start: int, count: int, high: int): void {
+    const r0 = state.r0; const r1 = state.r1; const r2 = state.r2; const r3 = state.r3; const r4 = state.r4;
+    const t1 = imul(r1, 5); const t2 = imul(r2, 5); const t3 = imul(r3, 5); const t4 = imul(r4, 5);
+    let h0 = state.h0; let h1 = state.h1; let h2 = state.h2; let h3 = state.h3; let h4 = state.h4;
+    let at = start; let left = count;
+    while (left > 0) {
+        h0 = wrapAdd(h0, word(data, at) & 67108863);
+        h1 = wrapAdd(h1, (word(data, at + 3) >> 2) & 67108863);
+        h2 = wrapAdd(h2, (word(data, at + 6) >> 4) & 67108863);
+        h3 = wrapAdd(h3, (word(data, at + 9) >> 6) & 67108863);
+        h4 = wrapAdd(h4, (word(data, at + 12) >> 8) | high);
+        const d0 = wrapAdd(wrapAdd(wrapAdd(imul(h0, r0), imul(h1, t4)), wrapAdd(imul(h2, t3), imul(h3, t2))), imul(h4, t1));
+        let d1 = wrapAdd(wrapAdd(wrapAdd(imul(h0, r1), imul(h1, r0)), wrapAdd(imul(h2, t4), imul(h3, t3))), imul(h4, t2));
+        let d2 = wrapAdd(wrapAdd(wrapAdd(imul(h0, r2), imul(h1, r1)), wrapAdd(imul(h2, r0), imul(h3, t4))), imul(h4, t3));
+        let d3 = wrapAdd(wrapAdd(wrapAdd(imul(h0, r3), imul(h1, r2)), wrapAdd(imul(h2, r1), imul(h3, r0))), imul(h4, t4));
+        let d4 = wrapAdd(wrapAdd(wrapAdd(imul(h0, r4), imul(h1, r3)), wrapAdd(imul(h2, r2), imul(h3, r1))), imul(h4, r0));
+        d1 = wrapAdd(d1, d0 >> 26); d2 = wrapAdd(d2, d1 >> 26); d3 = wrapAdd(d3, d2 >> 26); d4 = wrapAdd(d4, d3 >> 26);
+        h0 = wrapAdd(d0 & 67108863, imul(d4 >> 26, 5));
+        h1 = wrapAdd(d1 & 67108863, h0 >> 26); h0 = h0 & 67108863;
+        h2 = d2 & 67108863; h3 = d3 & 67108863; h4 = d4 & 67108863;
+        at = at + 16; left = left - 1;
+    }
+    state.h0 = h0; state.h1 = h1; state.h2 = h2; state.h3 = h3; state.h4 = h4;
+}
+
+// 可分多次喂入任意长度；不修改 data。
+export function poly1305Update(state: Ref<Poly1305>, data: Bytes): void | Error {
+    if (state.finished) { return err("poly1305: state already finished"); }
+    const length = bytesLen(data); let offset = 0;
+    if (state.filled > 0) {
+        let n = 16 - state.filled;
+        if (n > length) { n = length; }
+        bytesCopy(state.buffer, state.filled, data, 0, n); state.filled = state.filled + n; offset = n;
+        if (state.filled < 16) { return done(); }
+        blocks(state, state.buffer, 0, 1, 16777216); state.filled = 0;
+    }
+    const whole = (length - offset) / 16;
+    blocks(state, data, offset, whole, 16777216); offset = offset + whole * 16;
+    if (offset < length) { bytesCopy(state.buffer, 0, data, offset, length - offset); state.filled = length - offset; }
+    return done();
+}
+
+// 返回 16 字节标签并清零状态；之后状态不可再用。
+export function poly1305Finish(state: Ref<Poly1305>): Bytes | Error {
+    if (state.finished) { return err("poly1305: state already finished"); }
+    if (state.filled > 0) {
+        bytesSet(state.buffer, state.filled, 1);
+        if (state.filled < 15) { bytesFill(state.buffer, state.filled + 1, 15 - state.filled, 0); }
+        blocks(state, state.buffer, 0, 1, 0);
+    }
+    let h0 = state.h0; let h1 = state.h1; let h2 = state.h2; let h3 = state.h3; let h4 = state.h4;
+    h2 = h2 + (h1 >> 26); h1 = h1 & 67108863; h3 = h3 + (h2 >> 26); h2 = h2 & 67108863;
+    h4 = h4 + (h3 >> 26); h3 = h3 & 67108863; h0 = h0 + (h4 >> 26) * 5; h4 = h4 & 67108863;
+    h1 = h1 + (h0 >> 26); h0 = h0 & 67108863;
+    // g = h + 5 − 2^130；g 不为负即 h ≥ 2^130−5，此时取 g。
+    let g0 = h0 + 5; let g1 = h1 + (g0 >> 26); g0 = g0 & 67108863;
+    let g2 = h2 + (g1 >> 26); g1 = g1 & 67108863;
+    let g3 = h3 + (g2 >> 26); g2 = g2 & 67108863;
+    const g4 = h4 + (g3 >> 26) - 67108864; g3 = g3 & 67108863;
+    const keep = g4 >> 63; const take = ~keep;
+    h0 = (h0 & keep) | (g0 & take); h1 = (h1 & keep) | (g1 & take); h2 = (h2 & keep) | (g2 & take);
+    h3 = (h3 & keep) | (g3 & take); h4 = (h4 & keep) | (g4 & take);
+    // 按进位把五个肢并成四个 32 位字（即模 2^128），再加 s。
+    let f = h0 + (h1 << 26) + state.s0; const w0 = f & 4294967295;
+    f = (f >> 32) + (h2 << 20) + state.s1; const w1 = f & 4294967295;
+    f = (f >> 32) + (h3 << 14) + state.s2; const w2 = f & 4294967295;
+    f = (f >> 32) + (h4 << 8) + state.s3; const w3 = f & 4294967295;
+    const out = bytesNew(16);
+    bytesSetLE<u32>(out, 0, w0 as u32); bytesSetLE<u32>(out, 4, w1 as u32); bytesSetLE<u32>(out, 8, w2 as u32); bytesSetLE<u32>(out, 12, w3 as u32);
+    state.r0 = 0; state.r1 = 0; state.r2 = 0; state.r3 = 0; state.r4 = 0;
+    state.h0 = 0; state.h1 = 0; state.h2 = 0; state.h3 = 0; state.h4 = 0;
+    state.s0 = 0; state.s1 = 0; state.s2 = 0; state.s3 = 0;
+    wipeBytes(state.buffer); state.filled = 0; state.finished = true;
+    return out;
+}
+
+// §2.5 的一次性消息认证码：key 是 32 字节一次性密钥。
+export function poly1305Mac(key: Bytes, message: Bytes): Bytes | Error {
+    const state = poly1305New(key)?;
+    poly1305Update(state, message)?;
+    return poly1305Finish(state);
+}
+
+function done(): void {}

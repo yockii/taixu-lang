@@ -10,10 +10,15 @@
 // 阻塞：channelSend 满时、channelRecv 空时阻塞调用线程（不让出本线程的调度泵）。截止时间为单调钟绝对纳秒
 // （std/deadline 的 deadlineAfterMs 等）。异步接收 channelRecvAsync／channelRecvAsyncUntil 是 async 函数：空时只让出本线程的调度泵，
 // 别的任务照常运行，发送方放值或关闭时经本线程的轮询器唤醒（核心仓通道设计稿第十节）；有异步任务的线程（界面线程、异步服务端）用它。
-// 发送仍是同步的：往满通道发送会阻塞整个线程。要限时就用带截止的变体，不要在外面套 timeout（被取消的等待要到下次登记或来值才回收）。关闭：任一方可关、重复关闭无害；关闭后发送得 ChannelError.Closed，接收在取空之前照常
-// 拿到剩余的值，取空后得 ChannelError.Closed。没人关闭、也没有截止时间时，阻塞的线程会一直等（main 返回后进程等它结束）。
+// 发送仍是同步的：往满通道发送会阻塞整个线程。要限时优先用带截止的变体；外面套 timeout、taskCancel 也可以，被取消时登记的等待随即
+// 撤掉（channelPendingWaits 可以查本线程挂在某个通道上的等待数）。关闭：任一方可关、重复关闭无害；关闭后发送得 ChannelError.Closed，接收在取空之前照常
+// 拿到剩余的值，取空后得 ChannelError.Closed。没人关闭、也没有截止时间时，阻塞的线程会一直等，threadJoin 它也随之一直等；
+// main 返回即结束进程，未 join 的线程随之终止。
 //
 // 方法写法（D3 §6.10-1）：ch.send(v)、ch.recv()、ch.recvUntil(d)、ch.recvAsync()、ch.recvAsyncUntil(d)、ch.tryRecv()、ch.close()。
+//
+// 同时等几个通道用选择器（文件末尾的 selectNew／selectRecv／selectWait 等），不要用 taskAwaitAny 组合几个 channelRecvAsync：
+// 输掉的那个可能已经取走了值。
 //
 //   const ch: Channel<int> = channelNew(64);
 //   const t = threadSpawn((): int => {
@@ -88,8 +93,11 @@ export async function channelRecvAsync<T>(ch: Channel<T>): T | Error {
     while (true) {
         const v = __rtChanRecv(ch.h, -1) catch (e) {
             if (e.message != "通道为空") { return chanError(e); }
-            // 取空与登记之间没有让出点：其间到达的值由登记时的自检唤醒（运行时保证）。
-            const c = (await __rtChanWait(ch.h, 0)) catch 0;
+            // 取空与登记之间没有让出点：其间到达的值由登记时的自检唤醒（运行时保证）。挂起中被取消（外层 timeout、taskCancel）时
+            // defer 撤掉这次等待，不留在通道上；已终结时撤销是空操作。
+            const w = __rtChanWait(ch.h, 0);
+            defer __rtChanUnwait(w);
+            const c = (await w) catch 0;
             if (c >= 2) { return ChannelError.Closed; }
             continue;
         };
@@ -103,7 +111,9 @@ export async function channelRecvAsyncUntil<T>(ch: Channel<T>, deadline: int): T
     while (true) {
         const v = __rtChanRecv(ch.h, -1) catch (e) {
             if (e.message != "通道为空") { return chanError(e); }
-            const c = (await __rtChanWait(ch.h, until(deadline))) catch 0;
+            const w = __rtChanWait(ch.h, until(deadline));
+            defer __rtChanUnwait(w);
+            const c = (await w) catch 0;
             if (c == 1) { return ChannelError.TimedOut; }
             if (c >= 2) { return ChannelError.Closed; }
             continue;
@@ -113,7 +123,184 @@ export async function channelRecvAsyncUntil<T>(ch: Channel<T>, deadline: int): T
     return ChannelError.Closed;
 }
 
+/// 本线程挂在 ch 上、尚未终结的异步等待数（channelRecvAsync 等在空通道上登记的等待）。本线程没有任务正在异步接收 ch 时应为 0；
+/// 排查等待堆积用。
+export function channelPendingWaits<T>(ch: Channel<T>): int {
+    return __rtChanWaits(ch.h);
+}
+
 /// 关闭通道（幂等）：唤醒全部等待的收发方。
 export function channelClose<T>(ch: Channel<T>): void {
     __rtChanClose(ch.h);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// 选择器（select）：同时等几个通道，哪个先有值就取哪个。元素类型不同的通道各自经映射函数 onValue: (T) => R 变成同一个结果类型
+// R（通常是自己定义的带载荷 enum），switch 时穷尽检查保证每一路都处理。只有接收分支。
+//
+//   enum Ev { Job(j: Job), Cmd(c: Cmd), Stop }
+//   const s = selectNew<Ev>();                                  // 建一次，循环里复用
+//   selectRecv(s, jobs, (j: Job): Ev => Ev.Job(j));
+//   const c = selectRecv(s, ctl, (x: Cmd): Ev => Ev.Cmd(x));     // 返回分支号
+//   selectOnClosed(s, c, (): Ev => Ev.Stop);                     // 控制通道关闭且取空时命中一次 Stop
+//   while (true) {
+//       const ev = (await selectWait(s)) catch (e) { break; };   // 全部分支都关闭且取空：ChannelError.Closed
+//       switch (ev) { … }
+//   }
+//
+// 语义：
+// - 每次从上次命中的下一个分支起按分支号循环试一遍，命中即止（轮转）：几个通道都一直有值时依次轮到，没有分支会饿死；同样的
+//   到达次序得同样的结果。同一通道内先进先出。
+// - 取值、映射与返回之间没有让出点：selectWait 挂起时被取消（taskCancel、外层 timeout）不会丢值，它登记的等待随即撤掉。例外：
+//   selectWait 已经取到值、调用方还没拿走它的结果时调用方被取消，这个值随结果一起丢掉（同 channelRecvAsync）。
+// - 已关闭且取空的分支：登记过 onClosed 的以它的结果命中恰一次，没登记的静默；之后该分支停用。余量照常先取完。全部分支停用后
+//   selectWait／selectWaitUntil 得 ChannelError.Closed，selectTry 得 None，selectLive 为 0。
+// - 截止为单调钟绝对纳秒（std/deadline），0 不设、负值按已到期；到期时最后再试一遍，仍没有才得 ChannelError.TimedOut。
+// - selectTry 不等、不登记等待，可以在普通同步函数里用（界面线程每帧轮询）。R 本身可空时分不清“没有就绪”与映射出 None，R 宜用 enum。
+// - 线程入口箭头里可以直接 await selectWait(s)。onValue／onClosed 是普通函数，不能 await；它们里 trap 时线程结束，已取出的那个
+//   值随之丢失，通道照常可用。
+// - 选择器装着闭包与本线程的等待，只在建它的线程里用，不要发到别的线程。同一通道登记两次也行（两个分支按轮转命中），不鼓励。
+// - 能自己定义消息类型时，多个生产者往一个 Channel<Ev> 发比选择器更简单更快；选择器用在来源通道的类型由不得自己的场合。
+
+/// 选择器：用 selectNew 建、selectRecv 登记分支，字段不要直接使用。
+export struct Select<R> {
+    arms: List<Ref<SelectArm<R>>>,
+    out: Ref<SelectOut<R>>,
+    next: int,
+    live: int,
+}
+
+// 一个接收分支：poll 不等地取一次并映射（0 空、1 得值、2 已关闭且取空），wait 登记一次只等就绪的等待。
+struct SelectArm<R> {
+    poll: () => int,
+    wait: (int) => Future<int>,
+    closed: List < () => R >,
+    live: bool,
+}
+
+// 命中结果的暂存处：poll 把映射结果放进来，取走即空。
+struct SelectOut<R> {
+    vals: List<R>,
+}
+
+/// 新建空的选择器。结果类型由类型实参或期望类型给出：selectNew<Ev>()、const s: Ref<Select<Ev>> = selectNew()。
+export function selectNew<R>(): Ref<Select<R>> {
+    return new Select<R> {
+        arms: listNew(),
+        out: new SelectOut<R> { vals: listNew() },
+        next: 0,
+        live: 0,
+    };
+}
+
+/// 登记一个接收分支：ch 来值时取出、经 onValue 映射成结果。返回分支号（按登记序从 0 起）。
+export function selectRecv<T, R>(s: Ref<Select<R>>, ch: Channel<T>, onValue: (T) => R): int {
+    const out = s.out;
+    const h = ch.h;
+    const arm = new SelectArm<R> {
+        poll: (): int => {
+            const v = __rtChanRecv(h, -1) catch (e) {
+                if (e.message == "通道为空") { return 0; }
+                return 2;
+            };
+            listPush(out.vals, onValue(v));
+            return 1;
+        },
+        wait: (dl: int): Future<int> => __rtChanWait(h, dl),
+        closed: listNew(),
+        live: true,
+    };
+    listPush(s.arms, arm);
+    s.live = s.live + 1;
+    return listLen(s.arms) - 1;
+}
+
+/// 分支 arm 的通道关闭且取空时，以 onClosed 的结果命中一次（再登记则替换）。分支号越界 panic。
+export function selectOnClosed<R>(s: Ref<Select<R>>, arm: int, onClosed: () => R): void {
+    if (arm < 0 || arm >= listLen(s.arms)) { panic("selectOnClosed: 没有分支 " + toStr(arm)); }
+    const a = listGet(s.arms, arm);
+    while (listLen(a.closed) > 0) { listPop(a.closed); }
+    listPush(a.closed, onClosed);
+}
+
+/// 还在用的分支数（关闭且取空后停用的不算）。
+export function selectLive<R>(s: Ref<Select<R>>): int {
+    return s.live;
+}
+
+/// 不等：按轮转试一遍，有就绪的分支就取一个并返回结果，没有（含全部停用）得 None。
+export function selectTry<R>(s: Ref<Select<R>>): R? {
+    if (selectRound(s)) { return listPop(s.out.vals); }
+    return None;
+}
+
+/// 等到一个分支命中。全部分支关闭且取空得 ChannelError.Closed（async 函数的失败侧是 Error，用 errAs<ChannelError> 区分）。
+export async function selectWait<R>(s: Ref<Select<R>>): R | Error {
+    const r = (await selectWaitUntil(s, 0))?;
+    return r;
+}
+
+/// 同 selectWait，至多等到 deadline（单调钟绝对纳秒，0 不设，负值按已到期）；到期仍没有就绪的分支得 ChannelError.TimedOut。
+export async function selectWaitUntil<R>(s: Ref<Select<R>>, deadline: int): R | Error {
+    const pend: List<Future<int>> = listNew();
+    // 正常返回、错误返回与挂起中被取消，都撤掉还挂着的等待（已终结的撤销是空操作）。
+    defer selectUnwait(pend);
+    while (true) {
+        if (selectRound(s)) { return listPop(s.out.vals); }
+        if (s.live == 0) { return ChannelError.Closed; }
+        if (deadline < 0) { return ChannelError.TimedOut; }
+        // 试完为空到登记完成之间到达的值由登记时的自检唤醒（运行时保证），不会丢。
+        selectUnwait(pend);
+        for (a in s.arms) {
+            if (a.live) {
+                const w = a.wait;
+                listPush(pend, w(until(deadline)));
+            }
+        }
+        const i = taskAwaitAny(pend)?;
+        const code = (await listGet(pend, i)) catch 0;
+        if (code == 1) {
+            // 截止到：最后再试一遍。
+            if (selectRound(s)) { return listPop(s.out.vals); }
+            if (s.live == 0) { return ChannelError.Closed; }
+            return ChannelError.TimedOut;
+        }
+        // 码 0 只表示可能就绪（值也可能被别的接收方先取走）：回到开头重试。
+    }
+    return ChannelError.Closed;
+}
+
+// 按轮转试一遍：命中（得值，或已关闭的分支带 onClosed）时结果放进 s.out、返回 true。
+function selectRound<R>(s: Ref<Select<R>>): bool {
+    const n = listLen(s.arms);
+    let k = 0;
+    while (k < n) {
+        const i = (s.next + k) % n;
+        k = k + 1;
+        const a = listGet(s.arms, i);
+        if (!a.live) { continue; }
+        const p = a.poll;
+        const r = p();
+        if (r == 1) {
+            s.next = (i + 1) % n;
+            return true;
+        }
+        if (r == 2) {
+            a.live = false;
+            s.live = s.live - 1;
+            if (listLen(a.closed) > 0) {
+                const f = listGet(a.closed, 0);
+                listPush(s.out.vals, f());
+                s.next = (i + 1) % n;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+function selectUnwait(pend: List<Future<int>>): void {
+    while (listLen(pend) > 0) {
+        __rtChanUnwait(listPop(pend));
+    }
 }

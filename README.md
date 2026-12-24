@@ -5,7 +5,7 @@
 
 中文 | [English](README.en.md)
 
-> **0.3.0-beta.3 是第三个公测版**，新增包管理（试验版）、异步网络与 HTTP 服务端、线程间通道与线程级故障隔离，详见 [Releases](https://github.com/yockii/taixu-lang/releases) 页的发布说明。
+> **0.3.0-beta.4 是第四个公测版**，生成代码大幅提速，修复两处编出的程序结果错误却不报错的缺陷（请升级后重新编译），新增 DEFLATE 压缩与 PNG 编码、断点续传下载、界面描述树与抗锯齿图形，详见 [Releases](https://github.com/yockii/taixu-lang/releases) 页的发布说明。
 > beta 仍可能遇到错误、崩溃或错误的结果。我们尽可能保持向后兼容：已有程序在新版本里照常编译，确需改变时给出诊断与改法，
 > 详见[兼容与弃用政策](docs/compatibility.md)。
 > 欢迎在使用中把问题反馈到 [Issues](https://github.com/yockii/taixu-lang/issues)。
@@ -14,13 +14,13 @@
 
 | 平台 | 发布包 |
 |---|---|
-| Windows x86_64 | `taixu-0.3.0-beta.3-x86_64-windows.zip` |
-| Linux x86_64 | `taixu-0.3.0-beta.3-x86_64-linux.tar.gz` |
-| macOS x86_64（13 及以上） | `taixu-0.3.0-beta.3-x86_64-macos.tar.gz` |
-| macOS arm64（Apple 芯片，13 及以上） | `taixu-0.3.0-beta.3-aarch64-macos.tar.gz` |
+| Windows x86_64 | `taixu-0.3.0-beta.4-x86_64-windows.zip` |
+| Linux x86_64 | `taixu-0.3.0-beta.4-x86_64-linux.tar.gz` |
+| macOS x86_64（13 及以上） | `taixu-0.3.0-beta.4-x86_64-macos.tar.gz` |
+| macOS arm64（Apple 芯片，13 及以上） | `taixu-0.3.0-beta.4-aarch64-macos.tar.gz` |
 
-源码候选编译器支持八个目标：Windows x86_64／arm64、Linux x86_64／arm64／LoongArch64／RISC-V 64、macOS x86_64／arm64。
-用 `--target=<三元组>` 选择，例如 `--target=aarch64-linux`。上表为 beta.3 的发布包。
+编译器支持八个目标：Windows x86_64／arm64（arm64 为预览，未在真机上完整验证）、Linux x86_64／arm64／LoongArch64／RISC-V 64、macOS x86_64／arm64。
+用 `--target=<三元组>` 选择，例如 `--target=aarch64-linux`。上表为 beta.4 的发布包。
 Windows x86_64、Linux x86_64、macOS arm64 执行完整宿主门；其余目标的交叉构建与结构检查、实际运行分别验证和记账。
 
 ## 安装
@@ -46,7 +46,7 @@ taixu-<版本>-<平台>/
 ## 快速上手
 
 ```sh
-taixu init hello-app             # 生成 hello-app/main.tx（库骨架用 taixu init library <名字>）
+taixu init hello-app             # 生成 hello-app/，含 main.tx 与 pkg.tx（库骨架用 taixu init library <名字>）
 cd hello-app
 taixu run main.tx                # 编译到临时目录并运行
 taixu build main.tx --out build                        # 生成独立可执行文件
@@ -86,7 +86,8 @@ test "greet" {
 ## 文档
 
 - [教程](docs/tutorial/README.md)：从安装到异步、模块与工具链，每章附可运行的样例。
-- [语言规范](docs/design/D3-s1-language-spec-v0.64.md)（D3 v0.64）与[语法速览](docs/design/D3-s1-syntax-tour-v0.1.tx)。
+- [标准库](stdlib/README.md)与 [GUI 库](gui/README.md)的模块说明；[更新历史](CHANGELOG.md)。
+- [语言规范](docs/design/D3-s1-language-spec-v0.65.md)（D3 v0.65）与[语法速览](docs/design/D3-s1-syntax-tour-v0.1.tx)。
 - 给 AI 的[语言指南](docs/ai/llm-guide-s1.md)与可分发的 [skill 包](skill/taixu/SKILL.md)；工具链的[兼容变更](docs/ai/toolchain-changes.md)与[兼容与弃用政策](docs/compatibility.md)。
 - 工具：[编译画像](docs/tools/compiler-profile.md)、[链接映射](docs/tools/link-map.md)、[固定快照批次验证](docs/tools/gate-batches.md)。
 - 安全：LSP／MCP 的[信任与资源边界](docs/design/v052-tool-security-boundaries-v0.3-20261023.md)、
@@ -97,11 +98,11 @@ test "greet" {
 - [GUI 库](gui/README.md)随附：`taixu init gui mytool` 创建窗口程序。Linux 需要 X 服务器，macOS 需要图形登录会话；无头重放可用于自动验证。
 - 还不能编出给 C 调用的库（`build --lib` 只检查库模块能否编成原生代码，产物不是库）。
 - Windows 产物尚无 PDB 调试符号（Linux、macOS 产物带函数符号）；`disasm` 可用 `--target` 查看各目标生成的汇编清单。
-- 生成代码的性能仍在调优；局部寄存器分配可用 `--regalloc=on|off` 控制，具体程序的收益应成对测量。
+- 生成代码的性能仍在调优；循环标量寄存器分配可用 `--regalloc=on|off` 控制，具体程序的收益应成对测量。
 
 ## 从源码构建与验证
 
-需要已发布的 `taixu` 0.3.0-beta.2 或更新版本作为种子——与 Rust、Go 用上一版编译器自举相同：
+需要已发布的 `taixu` 0.3.0-beta.3 或更新版本作为种子——与 Rust、Go 用上一版编译器自举相同：
 
 ```sh
 taixu run --toolchain scripts/build.tx --compiler /path/to/taixu --out work/bin
@@ -118,7 +119,7 @@ taixu run --toolchain scripts/gate.tx --compiler /path/to/taixu
 
 ## 安全
 
-发现安全问题请按 [SECURITY.md](SECURITY.md) 私下报告，不要提公开 issue。
+发现安全问题请按 [SECURITY.md](https://github.com/yockii/taixu-lang/blob/main/SECURITY.md) 私下报告，不要提公开 issue。
 
 ## 许可证
 

@@ -1,16 +1,65 @@
 // 可移植渲染器：读 emitmirror v3 记录流，经
 // gen_ops 的指令宏出 x86_64 或 A64 代码，每个函数一个缓冲。x86 上只供 --codegen=portable 对照验证（生产仍走 emitmirror）；
-// aarch64 目标只有这一条路。记录的形状校验与 emitmirror 共用；首版不做 run 内寄存器分配，每个定义直接写回值槽。
+// aarch64 目标只有这一条路。记录的形状校验与 emitmirror 共用。运行段内做寄存器分配（renderRunRA，算法同 emitmirror 的
+// planRun2）；--codegen-off=runalloc 关掉时每个定义直接写回值槽（renderRun）。
 import { validV2Shape } from "../emitmirror";
-import { PCtx, POp, pAt, pField, pRej, pcLbl, epiLbl, tagOff, payOff, ldPay, stPay, stPayI, stTag, releaseOld, trap, sblMat, sblRedirect } from "./emit_portable_core";
+import { PCtx, POp, pAt, pField, pRej, pcLbl, epiLbl, tagOff, payOff, ldPay, ldTag, stPay, stPayI, stTag, releaseOld, releaseHeld, notHeapBr, argsOf1, trap, sblMat, sblRedirect, defFromFrame } from "./emit_portable_core";
 import { pLop } from "./emit_portable_lop";
-import { genNew, genAppend, genSubmit, genAt, genFnBegin, genWinFromArg, genFnEpilogue, genLabel, genJmp, genMovI, genLd, genStI, genOpI, genOpO, genNegO, genDivRem, genBr, genBrI, genSet, genFop, genFBr, genFSet, genI2F, genCall, genCacheConfigure, args0, G_W, G_T0, G_T1, G_SP } from "./gen_ops";
+import { vhFillCode, vrefRecord, coldLops, coldFlush } from "./emit_portable_inline";
+import { genNew, genAppend, genSubmit, genAt, genFnBegin, genWinFromArg, genFnEpilogue, genLabel, genJmp, genMovI, genLd, genStI, genOpI, genOpO, genNegO, genDivRem, genBr, genBrI, genSet, genFop, genFBr, genFSet, genI2F, genCall, genCacheConfigure, args0, gaLea, G_W, G_T0, G_T1, G_SP } from "./gen_ops";
+import { genMov, genPoolGp, genPoolFp, genFLd, genFSt, genFMov, genFConst, genFFromG, genFToG, genFopF, genFNegF, genI2FF, genFBrF, genFSetF, G_A0, F_S0, F_S1 } from "./gen_ops";
+import { genHomeGp, genHomeFp, genHomesUse, G_H0, F_H0, genOpOI, genSetI, genOp } from "./gen_ops";
 import { asProducerInteger } from "./assemble";
 import { TB_MASK, TB_TASK_RESUME } from "./thread_block_abi";
 import { valueAbiCompatible } from "./value_abi";
+import { a64ForwardFrameLoads } from "./a64_asm";
+import { ISA_A64 } from "./target";
 
 let epDiag: string = "";
 export function epDiagOut(): string { return epDiag; }
+// 帧槽读改走寄存器（a64_asm.tx 的 a64ForwardFrameLoads，只在 aarch64 上做）；--codegen-off=fwd 关掉，供差分检查对照。
+let epForward: bool = true;
+export function epSetForward(on: bool): void { epForward = on; }
+// 运行段内寄存器分配；--codegen-off=runalloc 关掉，产物回到逐条读写值槽的形态。
+let epRunAlloc: bool = true;
+export function epSetRunAlloc(on: bool): void { epRunAlloc = on; }
+// 运行段内按定义分段（raPlanSplit）；--codegen-off=runsplit 关掉，回到每个槽整段一个位置的分配。
+let epRunSplit: bool = true;
+export function epSetRunSplit(on: bool): void { epRunSplit = on; }
+// trapcold：运算段里整数加减乘的溢出陷入例程不在主路径上（溢出转移之后不再有绕过它的跳转），记在这里，函数体末尾统一发出。
+let epTrapCold: bool = true;
+export function epSetTrapCold(on: bool): void { epTrapCold = on; }
+let epColdPc: List<int> = listNew();
+let epColdMsgI: List<int> = listNew();
+let epColdMsgL: List<int> = listNew();
+// 整数加减乘的溢出陷入：trapcold 时只记下，否则就地发（主路径跳过它）。
+function ovfTrap(c: Ref<PCtx>, o: Ref<POp>, lbl: string): void {
+    if (epTrapCold) {
+        listPush(epColdPc, o.pc); listPush(epColdMsgI, o.msgI); listPush(epColdMsgL, o.msgL);
+        return;
+    }
+    genJmp(c.g, lbl + "tend");
+    genLabel(c.g, lbl + "tof");
+    trap(c, o.pc, 4004, o.msgI, o.msgL);
+    genLabel(c.g, lbl + "tend");
+}
+// 函数体末尾：先跳收尾（体可能落空到这里），再逐个发陷入例程。
+function flushCold(c: Ref<PCtx>): void {
+    if (listLen(epColdPc) == 0 && coldLops() == 0) { return; }
+    genJmp(c.g, epiLbl(c));
+    let i = 0;
+    while (i < listLen(epColdPc)) {
+        const pc = pAt(epColdPc, i);
+        genAt(c.g, pc);
+        genLabel(c.g, pcLbl(c, pc) + "tof");
+        trap(c, pc, 4004, pAt(epColdMsgI, i), pAt(epColdMsgL, i));
+        i = i + 1;
+    }
+    epColdPc = listNew(); epColdMsgI = listNew(); epColdMsgL = listNew();
+    coldFlush(c);
+}
+// 当前运行段的出口活跃槽（记录 liveslot）。
+let raLiveSlots: List<int> = listNew();
 
 function newCtx(isa: int, a64Os: int): Ref<PCtx> {
     return new PCtx { g: genNew(isa, a64Os), isa: isa, a64Os: a64Os, fnIdx: 0, regCount: 0, framePad: 0, frameTotal: 0, hasFn: false, sawFn: false,
@@ -18,6 +67,9 @@ function newCtx(isa: int, a64Os: int): Ref<PCtx> {
         sblIdx: listNew(), sblCond: listNew(), sblExit: listNew(), sblAdd: listNew(), sblRoot: listNew(), sblBSlot: listNew(),
         sblPrepend: listNew(), sblBase: listNew(), resumePcs: listNew(), resumeLand: listNew(), pendLbls: listNew(),
         runLen: 0, runFused: 0, run: listNew(), runLbls: listNew(), pendingPayload: "", pendingLiveN: -1,
+        homeGp: 0, homeFp: 0, homeOf: listNew(), homeBound: listNew(), homeSeq: 0, useSlot: -1, useReg: 0, useFp: false, useTag: -1, use2Slot: -1, use2Reg: 0, use2Fp: false, use2Tag: -1, defSlot: -1, defReg: 0, defFp: false,
+        vhH: listNew(), vhE: listNew(), vhOff: listNew(), vhSlot: listNew(), vhW: listNew(),
+        vrH: listNew(), vrE: listNew(), vrRing: listNew(), vrCell: listNew(), vrOff: listNew(),
         rejFn: listNew(), rejPc: listNew(), rejCode: listNew(), rejDetail: listNew() };
 }
 
@@ -25,13 +77,13 @@ function newCtx(isa: int, a64Os: int): Ref<PCtx> {
 function fields(line: string): List<string> {
     let body = line;
     const n = len(line);
-    if (n > 0 && (byteAt(line, n - 1) catch 10) == 13) { body = strSlice(line, 0, n - 1); }
+    if (n > 0 && (byteTryAt(line, n - 1) catch 10) == 13) { body = strSlice(line, 0, n - 1); }
     const out: List<string> = listNew();
-    if (len(body) == 0 || (byteAt(body, 0) catch 35) == 35) { return out; }
+    if (len(body) == 0 || (byteTryAt(body, 0) catch 35) == 35) { return out; }
     const parts = strSplit(body, " ");
     let i = 0;
     while (i < listLen(parts)) {
-        const t = listGet(parts, i) catch "";
+        const t = listTryGet(parts, i) catch "";
         if (len(t) > 0) { listPush(out, t); }
         i = i + 1;
     }
@@ -48,12 +100,12 @@ export function emitPortableRecords(text: string, isa: int, a64Os: int): int {
     let first = true;
     let li = 0;
     while (li < listLen(lines)) {
-        const rec = fields(listGet(lines, li) catch "");
+        const rec = fields(listTryGet(lines, li) catch "");
         li = li + 1;
         if (listLen(rec) == 0) { continue; }
         if (first) {
             first = false;
-            if ((listGet(rec, 0) catch "") != "emitmirror_v3") { pRej(c, 0, "E011", "portable_needs_v3"); break; }
+            if ((listTryGet(rec, 0) catch "") != "emitmirror_v3") { pRej(c, 0, "E011", "portable_needs_v3"); break; }
         }
         dispatch(c, rec);
     }
@@ -64,8 +116,8 @@ export function emitPortableRecords(text: string, isa: int, a64Os: int): int {
     if (listLen(c.rejCode) > 0) {
         let j = 0;
         while (j < listLen(c.rejCode)) {
-            epDiag = epDiag + "PORTABLE-REJECT " + (listGet(c.rejCode, j) catch "") + " fn=" + toStr(pAt(c.rejFn, j)) + " pc=" + toStr(pAt(c.rejPc, j))
-            + " " + (listGet(c.rejDetail, j) catch "") + "\n";
+            epDiag = epDiag + "PORTABLE-REJECT " + (listTryGet(c.rejCode, j) catch "") + " fn=" + toStr(pAt(c.rejFn, j)) + " pc=" + toStr(pAt(c.rejPc, j))
+            + " " + (listTryGet(c.rejDetail, j) catch "") + "\n";
             j = j + 1;
         }
         return 1;
@@ -81,12 +133,12 @@ function isRunKind(k: string): bool {
 }
 
 function lastOp(c: Ref<PCtx>): Ref<POp> {
-    return listGet(c.run, listLen(c.run) - 1) catch new POp { pc: 0, kind: "", u0: 0, t0: 0, u1: 0, t1: 0, def: 0, ot: 0, nt: 0, bx: 0,
-        val: 0, fval: "", msgI: 0, msgL: 0, msg2I: 0, msg2L: 0, msgN: 0 };
+    return listTryGet(c.run, listLen(c.run) - 1) catch new POp { pc: 0, kind: "", u0: 0, t0: 0, u1: 0, t1: 0, def: 0, ot: 0, nt: 0, bx: 0,
+        val: 0, fval: "", msgI: 0, msgL: 0, msg2I: 0, msg2L: 0, msgN: 0, hasImm: 0, imm: 0, nof: 0 };
 }
 
 function dispatch(c: Ref<PCtx>, rec: List<string>): void {
-    const op = listGet(rec, 0) catch "";
+    const op = listTryGet(rec, 0) catch "";
     let accept = false;
     if (c.pendingPayload != "") {
         if (op == c.pendingPayload) {
@@ -108,7 +160,7 @@ function dispatch(c: Ref<PCtx>, rec: List<string>): void {
     if (op == "emitmirror_v3" || op == "entry") { return; }
     if (op == "emitmirror_v2") { pRej(c, 0, "E011", "portable_needs_v3"); return; }
     if (op == "target") {
-        const t = listGet(rec, 1) catch "";
+        const t = listTryGet(rec, 1) catch "";
         if (t != "win64" && t != "x64_window") { pRej(c, 0, "E011", "target_" + t); }
         return;
     }
@@ -160,26 +212,53 @@ function dispatch(c: Ref<PCtx>, rec: List<string>): void {
         c.runLen = size;
         c.runFused = fused;
         c.run = listNew();
+        // 之前还挂着别的标签（省掉的 jmp 留下的空 pc）先落位，段首 pc 的标签随段渲染。
+        if (listLen(c.pendLbls) > 1) {
+            const lastL = pAt(c.pendLbls, listLen(c.pendLbls) - 1);
+            const headL: List<int> = listNew();
+            let hl = 0;
+            while (hl < listLen(c.pendLbls) - 1) { listPush(headL, pAt(c.pendLbls, hl)); hl = hl + 1; }
+            c.pendLbls = headL;
+            flushPendLbls(c);
+            listPush(c.pendLbls, lastL);
+        }
         c.runLbls = c.pendLbls;
         c.pendLbls = listNew();
         c.pendingLiveN = -1;
         return;
     }
     if (op == "op") {
-        const kind = listGet(rec, 2) catch "";
+        const kind = listTryGet(rec, 2) catch "";
         const pc = pField(rec, 1, 0);
         if (!c.hasFn || c.runLen <= 0 || listLen(c.run) >= c.runLen) { pRej(c, pc, "E009", "op_state"); return; }
         if (!isRunKind(kind)) { pRej(c, pc, "E001", kind); return; }
         listPush(c.run, new POp { pc: pc, kind: kind, u0: pField(rec, 3, 0), t0: pField(rec, 4, 0), u1: pField(rec, 5, 0), t1: pField(rec, 6, 0),
                 def: pField(rec, 7, 0), ot: pField(rec, 8, 0), nt: pField(rec, 9, 0), bx: pField(rec, 10, 0),
-                val: 0, fval: "", msgI: 0, msgL: 0, msg2I: 0, msg2L: 0, msgN: 0 });
+                val: 0, fval: "", msgI: 0, msgL: 0, msg2I: 0, msg2L: 0, msgN: 0, hasImm: 0, imm: 0, nof: 0 });
         if (kind == "loadk_int") { c.pendingPayload = "val"; }
         if (kind == "loadk_float") { c.pendingPayload = "fval"; }
         if (kind == "add_i" || kind == "sub_i" || kind == "mul_i" || kind == "neg_i" || kind == "div_i" || kind == "mod_i") { c.pendingPayload = "msg"; }
         return;
     }
     if (op == "val") { const last = lastOp(c); last.val = pField(rec, 1, 0); return; }
-    if (op == "fval") { const last = lastOp(c); last.fval = listGet(rec, 1) catch ""; return; }
+    if (op == "imm") {
+        // 上一条的第二个读是立即数：只认整数加减与比较。
+        const last = lastOp(c);
+        const k = last.kind;
+        if (c.runLen <= 0 || listLen(c.run) == 0 || (k != "add_i" && k != "sub_i" && k != "mul_i" && k != "lt_i" && k != "le_i" && k != "eq_i")) { pRej(c, last.pc, "E009", "imm_state"); return; }
+        last.hasImm = 1;
+        last.imm = pField(rec, 1, 0);
+        return;
+    }
+    if (op == "nof") {
+        // 上一条整数加减乘不会溢出：不发溢出检查。
+        const last = lastOp(c);
+        const k = last.kind;
+        if (c.runLen <= 0 || listLen(c.run) == 0 || (k != "add_i" && k != "sub_i" && k != "mul_i")) { pRej(c, last.pc, "E009", "nof_state"); return; }
+        last.nof = 1;
+        return;
+    }
+    if (op == "fval") { const last = lastOp(c); last.fval = listTryGet(rec, 1) catch ""; return; }
     if (op == "msg") {
         const last = lastOp(c);
         if (last.msgN == 0) { last.msgI = pField(rec, 1, 0); last.msgL = pField(rec, 2, 0); last.msgN = 1; }
@@ -193,6 +272,7 @@ function dispatch(c: Ref<PCtx>, rec: List<string>): void {
             pRej(c, 0, "E009", "live_shape");
             return;
         }
+        raLiveSlots = listNew();
         if (c.pendingLiveN == 0) { renderRun(c); }
         return;
     }
@@ -200,6 +280,7 @@ function dispatch(c: Ref<PCtx>, rec: List<string>): void {
         const slot = pField(rec, 1, 0);
         if (c.pendingLiveN <= 0 || slot < 0 || slot >= c.regCount) { pRej(c, 0, "E009", "liveslot_shape"); return; }
         c.pendingLiveN = c.pendingLiveN - 1;
+        listPush(raLiveSlots, slot);
         if (c.pendingLiveN == 0) { renderRun(c); }
         return;
     }
@@ -207,14 +288,43 @@ function dispatch(c: Ref<PCtx>, rec: List<string>): void {
         if (!c.hasFn || c.runLen > 0) { pRej(c, pField(rec, 1, 0), "E009", "lop_state"); return; }
         flushPendLbls(c);
         pLop(c, rec);
+        c.useSlot = -1;
+        c.use2Slot = -1;
+        // rdef 的形态本渲染器没有直接写家：lop 已照常写帧，从帧读回家。
+        if (c.defSlot >= 0) { defFromFrame(c); c.defSlot = -1; }
         return;
     }
-    if (op == "rej") { pRej(c, pField(rec, 1, 0), listGet(rec, 2) catch "E009", listGet(rec, 3) catch "recorded"); return; }
+    if (op == "rej") { pRej(c, pField(rec, 1, 0), listTryGet(rec, 2) catch "E009", listTryGet(rec, 3) catch "recorded"); return; }
     if (op == "endf") { endFn(c); return; }
     if (op == "resume") {
         if (!c.hasFn) { pRej(c, 0, "E009", "resume_state"); return; }
         listPush(c.resumePcs, pField(rec, 1, 0));
         listPush(c.resumeLand, pField(rec, 2, -1));
+        return;
+    }
+    if (op == "rhomes" || op == "rbind" || op == "rsync" || op == "rload" || op == "ruse" || op == "rusef" || op == "rdef") { homeRecord(c, op, rec); return; }
+    if (op == "fgclr" || op == "lgetbj") {
+        if (!c.hasFn || c.runLen > 0) { pRej(c, 0, "E009", op + "_state"); return; }
+        flushPendLbls(c);
+        if (op == "fgclr") { genStI(c.g, 8, G_SP, pField(rec, 1, 0), 0); } else { genLabel(c.g, pcLbl(c, pField(rec, 1, 0)) + "lbj"); }
+        return;
+    }
+    if (op == "vhfill") {
+        // 视图外提：落空进环头的边上填视图（环头标号之前）；登记区间，供环内 listSet 慢路径之后重填。
+        if (!c.hasFn || c.runLen > 0) { pRej(c, 0, "E009", "vhfill_state"); return; }
+        flushPendLbls(c);
+        const h = pField(rec, 1, 0);
+        listPush(c.vhH, h); listPush(c.vhE, pField(rec, 2, 0)); listPush(c.vhOff, pField(rec, 3, 0));
+        listPush(c.vhSlot, pField(rec, 4, 0)); listPush(c.vhW, pField(rec, 5, 0));
+        const k = listLen(c.vhH) - 1;
+        vhFillCode(c, pAt(c.vhSlot, k), pAt(c.vhOff, k), pAt(c.vhW, k) == 1, pcLbl(c, h) + "vf" + toStr(k));
+        return;
+    }
+    if (op == "vref") {
+        // 环内引用：同在落空进环头的边上，x、y 从家或帧取。
+        if (!c.hasFn || c.runLen > 0) { pRej(c, 0, "E009", "vref_state"); return; }
+        flushPendLbls(c);
+        vrefRecord(c, rec, homeReg(c, pField(rec, 7, -1)), homeReg(c, pField(rec, 9, -1)));
         return;
     }
     pRej(c, 0, "E009", "rec_" + op);
@@ -225,6 +335,7 @@ function beginFn(c: Ref<PCtx>, rec: List<string>): void {
     c.hasFn = true;
     c.sawFn = true;
     c.fnIdx = pField(rec, 1, 0);
+    epColdPc = listNew(); epColdMsgI = listNew(); epColdMsgL = listNew();
     c.regCount = pField(rec, 2, 0);
     const padEsc = pField(rec, 4, 0);
     const padCache = pField(rec, 5, 0);
@@ -236,11 +347,16 @@ function beginFn(c: Ref<PCtx>, rec: List<string>): void {
     c.sblIdx = listNew(); c.sblCond = listNew(); c.sblExit = listNew(); c.sblAdd = listNew(); c.sblRoot = listNew(); c.sblBSlot = listNew();
     c.sblPrepend = listNew(); c.sblBase = listNew();
     c.resumePcs = listNew(); c.resumeLand = listNew();
+    c.vhH = listNew(); c.vhE = listNew(); c.vhOff = listNew(); c.vhSlot = listNew(); c.vhW = listNew();
+    c.vrH = listNew(); c.vrE = listNew(); c.vrRing = listNew(); c.vrCell = listNew(); c.vrOff = listNew();
+    c.homeGp = 0; c.homeFp = 0; c.homeOf = listNew(); c.homeBound = listNew();
+    let hs = 0;
+    while (hs < c.regCount) { listPush(c.homeOf, -1); hs = hs + 1; }
     c.runLen = 0;
     c.g = genNew(c.isa, c.a64Os);
     if (isaGuard == 1) { pRej(c, 0, "E008", "isa_guard"); }
     if (padCache > 0) { pRej(c, 0, "E005", "cache_pad"); }
-    if (padVh > 0) { pRej(c, 0, "E005", "vh_pad"); }
+    // padVh：字段区指针组的帧暂存格（emit_record 的 fieldGroupPlan），只计入帧大小。
 }
 
 function flushPendLbls(c: Ref<PCtx>): void {
@@ -266,16 +382,17 @@ function storeDef(c: Ref<PCtx>, o: Ref<POp>, tag: int): void {
 }
 
 function renderRun(c: Ref<PCtx>): void {
+    if (epRunAlloc) { renderRunRA(c); return; }
     const g = c.g;
     const n = c.runLen;
     let branchEnd = false;
     if (n > 0) {
-        const lastKind = (listGet(c.run, n - 1) catch lastOp(c)).kind;
+        const lastKind = (listTryGet(c.run, n - 1) catch lastOp(c)).kind;
         branchEnd = lastKind == "jf_b" || lastKind == "jt_b";
     }
     let pos = 0;
     while (pos < n) {
-        const o = listGet(c.run, pos) catch lastOp(c);
+        const o = listTryGet(c.run, pos) catch lastOp(c);
         const lbl = pcLbl(c, o.pc);
         genAt(g, o.pc);
         if (pos < listLen(c.runLbls) && pAt(c.runLbls, pos) == o.pc) {
@@ -283,12 +400,16 @@ function renderRun(c: Ref<PCtx>): void {
             genLabel(g, lbl);
         }
         if (c.runFused == 1 && pos == n - 2) { pos = pos + 1; continue; }
-        if (c.runFused == 1 && pos == n - 1) { fusedBranch(c, listGet(c.run, pos - 1) catch o, o); pos = pos + 1; continue; }
+        if (c.runFused == 1 && pos == n - 1) { fusedBranch(c, listTryGet(c.run, pos - 1) catch o, o); pos = pos + 1; continue; }
         if (branchEnd && pos == n - 1) {
             ldPay(c, G_T0, o.u0);
             let cc = "eq";
             if (o.kind == "jt_b") { cc = "ne"; }
-            genBrI(g, cc, G_T0, 0, pcLbl(c, o.bx));
+            // 字符串构建环的条件出口须经物化垫（同融合分支与通用 jf/jt）：直跳出口会跳过物化，根槽留着进环前的旧值。
+            let target = pcLbl(c, o.bx);
+            const redir = sblRedirect(c, o.pc, o.bx);
+            if (len(redir) > 0) { target = redir; }
+            genBrI(g, cc, G_T0, 0, target);
             pos = pos + 1;
             continue;
         }
@@ -314,13 +435,15 @@ function renderRun(c: Ref<PCtx>): void {
             if (k == "add_i") { op = "add"; }
             if (k == "sub_i") { op = "sub"; }
             ldPay(c, G_T0, o.u0);
-            ldPay(c, G_T1, o.u1);
-            genOpO(g, op, G_T0, G_T0, G_T1, lbl + "tof");
-            storeDef(c, o, 1);
-            genJmp(g, lbl + "tend");
-            genLabel(g, lbl + "tof");
-            trap(c, o.pc, 4004, o.msgI, o.msgL);
-            genLabel(g, lbl + "tend");
+            ldU1(c, o, G_T1);
+            if (o.nof == 1) {
+                genOp(g, op, G_T0, G_T0, G_T1);
+                storeDef(c, o, 1);
+            } else {
+                genOpO(g, op, G_T0, G_T0, G_T1, lbl + "tof");
+                storeDef(c, o, 1);
+                ovfTrap(c, o, lbl);
+            }
         } else if (k == "div_i" || k == "mod_i") {
             ldPay(c, G_T0, o.u0);
             ldPay(c, G_T1, o.u1);
@@ -361,7 +484,7 @@ function renderRun(c: Ref<PCtx>): void {
             storeDef(c, o, 2);
         } else if (k == "lt_i" || k == "le_i" || k == "eq_i" || k == "eq_b") {
             ldPay(c, G_T0, o.u0);
-            ldPay(c, G_T1, o.u1);
+            ldU1(c, o, G_T1);
             genSet(g, strSlice(k, 0, 2), G_T0, G_T0, G_T1);
             storeDef(c, o, 3);
         } else if (k == "lt_f" || k == "le_f" || k == "eq_f") {
@@ -389,6 +512,10 @@ function renderRun(c: Ref<PCtx>): void {
     c.runLbls = listNew();
 }
 
+// 第二个读进 r：立即数直接装入，否则从帧上读槽。
+function ldU1(c: Ref<PCtx>, o: Ref<POp>, r: int): void {
+    if (o.hasImm == 1) { genMovI(c.g, r, o.imm); } else { ldPay(c, r, o.u1); }
+}
 // 融合的比较＋分支：jt 在条件成立时转，jf 在不成立时转（浮点的“不成立”含无序）。
 function fusedBranch(c: Ref<PCtx>, cmp: Ref<POp>, br: Ref<POp>): void {
     const g = c.g;
@@ -397,7 +524,7 @@ function fusedBranch(c: Ref<PCtx>, cmp: Ref<POp>, br: Ref<POp>): void {
     if (len(redir) > 0) { target = redir; }
     const jt = br.kind == "jt_b";
     ldPay(c, G_T0, cmp.u0);
-    ldPay(c, G_T1, cmp.u1);
+    ldU1(c, cmp, G_T1);
     const k = cmp.kind;
     if (k == "lt_i") { if (jt) { genBrCC(c, "lt", target); } else { genBrCC(c, "ge", target); } return; }
     if (k == "le_i") { if (jt) { genBrCC(c, "le", target); } else { genBrCC(c, "gt", target); } return; }
@@ -412,10 +539,12 @@ function genBrCC(c: Ref<PCtx>, cc: string, target: string): void { genBr(c.g, cc
 // —— 函数装配：开头（帧、字符串构建环的标志清零、W、可挂起函数的恢复分派）＋体＋尾 ——
 function endFn(c: Ref<PCtx>): void {
     if (!c.hasFn || c.runLen > 0 || c.pendingPayload != "") { pRej(c, c.fnIdx, "E009", "endf_state"); return; }
+    flushCold(c);
     // 同 emitmirror：函数尾挂起的标号不发（记录流不会让跳转落在函数尾之后）。
     c.pendLbls = listNew();
     const f = genNew(c.isa, c.a64Os);
     genCacheConfigure(f, c.g.cache0, c.g.cache1);
+    genHomesUse(f, c.homeGp, c.homeFp);
     f.b.listFn = c.fnIdx; // 函数清单（A64）记在本函数名下；清单关闭时不起作用
     genFnBegin(f, c.fnIdx, c.frameTotal);
     let s = 0;
@@ -427,6 +556,7 @@ function endFn(c: Ref<PCtx>): void {
     const fl = ".L" + toStr(c.fnIdx) + "_";
     const hasResume = listLen(c.resumePcs) > 0;
     if (hasResume && c.g.cache0 >= 0) { pRej(c, c.fnIdx, "E009", "scalar_cache_resume"); c.hasFn = false; return; }
+    if (hasResume && c.homeGp + c.homeFp > 0) { pRej(c, c.fnIdx, "E009", "homes_resume"); c.hasFn = false; return; }
     if (hasResume) {
         genOpI(f, "and", G_T0, G_W, TB_MASK);
         genLd(f, 4, G_T0, G_T0, TB_TASK_RESUME);
@@ -456,7 +586,885 @@ function endFn(c: Ref<PCtx>): void {
     }
     genLabel(f, epiLbl(c));
     genFnEpilogue(f);
+    if (c.isa == ISA_A64 && epForward && len(f.failed) == 0) { a64ForwardFrameLoads(19); }
     const why = genSubmit(f);
     if (len(why) > 0) { pRej(c, c.fnIdx, "E009", "gen_" + why); }
     c.hasFn = false;
+}
+
+// —— 运行段内寄存器分配（算法同 emitmirror 的 planRun2：首扫末触与定义 → 出口活跃的定义持到段尾 → 逐位置装填通用池与浮点池
+// 〔同槽类别冲突或标签不是 int、float、bool、None 即整段落内存；池用尽落内存〕→ 位置末释放末触已过的寄存器）——
+// 每个槽在整段里只有一个位置（寄存器或内存）。记录层的运行段不跨基本块，段内各 pc 的标号不是转移目标（同 emitmirror）。段内即死的定义不写帧；出口活跃的定义在段尾（以分支结尾的段在分支前）写回载荷
+// 与标签。旧标签未知的定义先释放旧值，释放走慢路径（真是堆引用）时调用前写回段内定义过、之后还要用的寄存器，调用后读回
+// 全部还要用的寄存器；定义落寄存器时随即写标签（帧上不留旧的堆标签）。trap 不返回，不写回。
+let raLoc: List<int> = listNew(); // 0 未触、1 内存、2 通用池、3 浮点池
+let raIdx: List<int> = listNew();
+let raLast: List<int> = listNew(); // 末触位置（-1 未触）
+let raDefd: List<int> = listNew(); // 段内有定义
+let raLastDef: List<int> = listNew(); // 最后一次定义的位置
+let raOut: List<int> = listNew(); // 出口活跃且在寄存器里（段尾写回）
+let raTag: List<int> = listNew(); // 最后一次定义写的标签
+let raLoaded: List<int> = listNew(); // 渲染时：寄存器里已有值
+let raDirty: List<int> = listNew(); // 渲染时：寄存器里的值是段内定义的（帧上不是最新）
+let raPos: int = 0;
+
+function raAt(xs: List<int>, i: int): int { return listTryGet(xs, i) catch 0; }
+
+function raUses(k: string): int {
+    if (k == "move" || k == "i2f_f" || k == "jf_b" || k == "jt_b" || k == "neg_i" || k == "not_b" || k == "neg_f") { return 1; }
+    if (k == "add_i" || k == "sub_i" || k == "mul_i" || k == "lt_i" || k == "le_i" || k == "eq_i" || k == "eq_b" || k == "lt_f" || k == "le_f"
+        || k == "eq_f" || k == "add_f" || k == "sub_f" || k == "mul_f" || k == "div_f" || k == "div_i" || k == "mod_i") { return 2; }
+    return 0;
+}
+// 一条读几个槽：第二个读是立即数时只读一个。
+function raNUses(o: Ref<POp>): int {
+    if (o.hasImm == 1) { return 1; }
+    return raUses(o.kind);
+}
+// 定义写进值槽的标签（与 renderRun 的 storeDef 同）。
+function raStoreTag(o: Ref<POp>): int {
+    const k = o.kind;
+    if (k == "move") { return o.t0; }
+    if (k == "ldbool" || k == "not_b" || k == "lt_i" || k == "le_i" || k == "eq_i" || k == "eq_b" || k == "lt_f" || k == "le_f" || k == "eq_f") { return 3; }
+    if (k == "ldnone") { return 4; }
+    if (k == "loadk_float" || k == "neg_f" || k == "add_f" || k == "sub_f" || k == "mul_f" || k == "div_f" || k == "i2f_f") { return 2; }
+    return 1;
+}
+// 标签的寄存器类别：1 通用、2 浮点、3 只能在内存（堆引用与其他标签）。
+function raClass(tag: int): int {
+    if (tag == 2) { return 2; }
+    if (tag == 1 || tag == 3 || tag == 4) { return 1; }
+    return 3;
+}
+function raUseSlot(o: Ref<POp>, ui: int): int {
+    if (ui == 0) { return o.u0; }
+    return o.u1;
+}
+function raUseTag(o: Ref<POp>, ui: int): int {
+    if (ui == 0) { return o.t0; }
+    return o.t1;
+}
+// 融合分支对比较结果的使用：渲染时不读，不参加分配。
+function raFusedUse(c: Ref<PCtx>, p: int, sl: int): bool {
+    if (c.runFused != 1 || p != c.runLen - 1 || c.runLen < 2) { return false; }
+    const cmp = listTryGet(c.run, c.runLen - 2) catch lastOp(c);
+    return sl == cmp.def;
+}
+function raHasDef(c: Ref<PCtx>, p: int, o: Ref<POp>): bool {
+    if (o.kind == "jf_b" || o.kind == "jt_b") { return false; }
+    if (c.runFused == 1 && p == c.runLen - 2) { return false; }
+    return o.def >= 0 && o.def < c.regCount;
+}
+function raFind(owners: List<int>, slot: int): int {
+    let i = 0;
+    while (i < listLen(owners)) { if (raAt(owners, i) == slot) { return i; } i = i + 1; }
+    i = 0;
+    while (i < listLen(owners)) { if (raAt(owners, i) == -1) { return i; } i = i + 1; }
+    return -1;
+}
+function raDrop(owners: List<int>, slot: int): void {
+    let i = 0;
+    while (i < listLen(owners)) { if (raAt(owners, i) == slot) { listSet(owners, i, -1); return; } i = i + 1; }
+}
+// 槽 sl 在本位置以类别 cls 被触及：同 planRun2 的装填（类别冲突或只能在内存即整段落内存）。
+function raTouch(sl: int, cls: int, cl: List<int>, gp: List<int>, fp: List<int>): void {
+    const hl = raAt(raLoc, sl);
+    if (hl == 4 || hl == 5) {
+        // 住家的槽整段在家里；类别须与家一致（记录层按网的标签保证）。
+        if ((hl == 4 && cls != 1) || (hl == 5 && cls != 2)) { raHomeClash = true; }
+        return;
+    }
+    const old = raAt(cl, sl);
+    if (old == 3) {
+        if (raAt(raLoc, sl) == 0) { listSet(raLoc, sl, 1); }
+        return;
+    }
+    if (cls == 3 || (old != 0 && old != cls)) {
+        if ((old == 1 && cls == 2) || (old == 2 && cls == 1)) { listPush(raMixedSlots, sl); }
+        listSet(cl, sl, 3);
+        const lc = raAt(raLoc, sl);
+        if (lc == 2) { raDrop(gp, sl); }
+        if (lc == 3) { raDrop(fp, sl); }
+        listSet(raLoc, sl, 1);
+        return;
+    }
+    listSet(cl, sl, cls);
+    if (raAt(raLoc, sl) != 0) { return; }
+    let pool = gp;
+    if (cls == 2) { pool = fp; }
+    const got = raFind(pool, sl);
+    if (got < 0) { listSet(raLoc, sl, 1); return; }
+    listSet(pool, got, sl);
+    listSet(raIdx, sl, got);
+    if (cls == 2) { listSet(raLoc, sl, 3); } else { listSet(raLoc, sl, 2); }
+}
+
+// raPlan 遇到的通用、浮点混杂的槽（同一临时槽先装浮点、后装整数之类，旧分配整段落内存）；runsplit 只对它们按定义切值段。
+let raMixedSlots: List<int> = listNew();
+function raPlan(c: Ref<PCtx>): void {
+    raMixedSlots = listNew();
+    const rc = c.regCount;
+    const n = c.runLen;
+    raLoc = listNew(); raIdx = listNew(); raLast = listNew(); raDefd = listNew(); raTag = listNew(); raLoaded = listNew(); raDirty = listNew();
+    raLastDef = listNew(); raOut = listNew();
+    const cl: List<int> = listNew();
+    const live: List<int> = listNew();
+    let i = 0;
+    while (i < rc) {
+        listPush(raLoc, 0); listPush(raIdx, 0); listPush(raLast, -1); listPush(raDefd, 0); listPush(raTag, 0); listPush(raLoaded, 0);
+        listPush(raDirty, 0); listPush(cl, 0); listPush(live, 0); listPush(raLastDef, -1); listPush(raOut, 0);
+        i = i + 1;
+    }
+    for (sl in raLiveSlots) { if (sl >= 0 && sl < rc) { listSet(live, sl, 1); } }
+    // 住家的槽：位置固定为家（4 通用家、5 浮点家），不进池、段尾不写回。
+    raHomeClash = false;
+    for (sl in c.homeBound) {
+        const hr = homeReg(c, raAt(c.homeOf, sl));
+        if (sl >= 0 && sl < rc && hr >= 0) {
+            if (raAt(c.homeOf, sl) >= 16) { listSet(raLoc, sl, 5); } else { listSet(raLoc, sl, 4); }
+            listSet(raIdx, sl, hr);
+        }
+    }
+    // 首扫：末触与定义。
+    let p = 0;
+    while (p < n) {
+        const o = listTryGet(c.run, p) catch lastOp(c);
+        let ui = 0;
+        while (ui < raNUses(o)) {
+            const sl = raUseSlot(o, ui);
+            if (sl >= 0 && sl < rc && !raFusedUse(c, p, sl)) { listSet(raLast, sl, p); }
+            ui = ui + 1;
+        }
+        if (raHasDef(c, p, o)) {
+            listSet(raLast, o.def, p);
+            listSet(raDefd, o.def, 1);
+            listSet(raLastDef, o.def, p);
+            listSet(raTag, o.def, raStoreTag(o));
+        }
+        p = p + 1;
+    }
+    // 出口活跃的定义持到段尾。
+    i = 0;
+    while (i < rc) {
+        if (raAt(raDefd, i) == 1 && raAt(live, i) != 0) { listSet(raLast, i, n - 1); }
+        i = i + 1;
+    }
+    // 主扫：逐位置装填，位置末释放末触已过的寄存器。
+    const gp: List<int> = listNew();
+    const fp: List<int> = listNew();
+    i = 0;
+    while (i < genPoolGp(c.g)) { listPush(gp, -1); i = i + 1; }
+    i = 0;
+    while (i < genPoolFp(c.g)) { listPush(fp, -1); i = i + 1; }
+    p = 0;
+    while (p < n) {
+        const o = listTryGet(c.run, p) catch lastOp(c);
+        let ui = 0;
+        while (ui < raNUses(o)) {
+            const sl = raUseSlot(o, ui);
+            if (sl >= 0 && sl < rc && !raFusedUse(c, p, sl)) { raTouch(sl, raClass(raUseTag(o, ui)), cl, gp, fp); }
+            ui = ui + 1;
+        }
+        if (raHasDef(c, p, o)) { raTouch(o.def, raClass(raStoreTag(o)), cl, gp, fp); }
+        i = 0;
+        while (i < listLen(gp)) {
+            const ow = raAt(gp, i);
+            if (ow >= 0 && raAt(raLast, ow) <= p) { listSet(gp, i, -1); }
+            i = i + 1;
+        }
+        i = 0;
+        while (i < listLen(fp)) {
+            const ow = raAt(fp, i);
+            if (ow >= 0 && raAt(raLast, ow) <= p) { listSet(fp, i, -1); }
+            i = i + 1;
+        }
+        p = p + 1;
+    }
+    // 出口活跃集只留“段内定义且在寄存器里”的槽，供段尾写回。
+    raLiveSlots = listNew();
+    i = 0;
+    while (i < rc) {
+        const lc = raAt(raLoc, i);
+        if (raAt(raDefd, i) == 1 && raAt(live, i) != 0 && (lc == 2 || lc == 3)) { listPush(raLiveSlots, i); listSet(raOut, i, 1); }
+        i = i + 1;
+    }
+}
+
+// —— 按定义分段（runsplit）——
+// 同一槽在段内先后装不同类别的值（前端把临时槽先给 float 后给 int 复用），整段一个位置时类别冲突即整段落内存。分段后：
+// 段内对槽 s 的定义，若这条指令不读 s、s 不住家、s 此前已被触及，就从这里起一个新的值段（旧值此后不再被读）；各值段
+// 各自定类别、各自分配寄存器，末触按值段算。渲染时走到新值段的定义处把该槽的位置、末触等换成新值段的（raSwitch），
+// 之前的值段已过末触，raSpill／raReload 不会再碰它。出口写回只看每个槽的最后一个值段。
+let rsStart: List<int> = listNew(); // 位置 → 该处定义开始的新值段号（-1 无；槽的第一个值段不记，初始视图即是它）
+let rsSlot: List<int> = listNew();
+let rsCls: List<int> = listNew();
+let rsLoc: List<int> = listNew();
+let rsIdx: List<int> = listNew();
+let rsLast: List<int> = listNew();
+let rsDefd: List<int> = listNew();
+let rsLastDef: List<int> = listNew();
+let rsTag: List<int> = listNew();
+let rsOut: List<int> = listNew();
+
+function rsNew(slot: int): int {
+    listPush(rsSlot, slot); listPush(rsCls, 0); listPush(rsLoc, 0); listPush(rsIdx, 0); listPush(rsLast, -1);
+    listPush(rsDefd, 0); listPush(rsLastDef, -1); listPush(rsTag, 0); listPush(rsOut, 0);
+    return listLen(rsSlot) - 1;
+}
+
+// 值段 r 在本位置以类别 cls 被触及（同 raTouch，以值段为单位）。
+function rsTouch(r: int, cls: int, gp: List<int>, fp: List<int>): void {
+    const hl = raAt(rsLoc, r);
+    if (hl == 4 || hl == 5) {
+        if ((hl == 4 && cls != 1) || (hl == 5 && cls != 2)) { raHomeClash = true; }
+        return;
+    }
+    const old = raAt(rsCls, r);
+    if (old == 3) {
+        if (hl == 0) { listSet(rsLoc, r, 1); }
+        return;
+    }
+    if (cls == 3 || (old != 0 && old != cls)) {
+        listSet(rsCls, r, 3);
+        if (hl == 2) { raDrop(gp, r); }
+        if (hl == 3) { raDrop(fp, r); }
+        listSet(rsLoc, r, 1);
+        return;
+    }
+    listSet(rsCls, r, cls);
+    if (hl != 0) { return; }
+    let pool = gp;
+    if (cls == 2) { pool = fp; }
+    const got = raFind(pool, r);
+    if (got < 0) { listSet(rsLoc, r, 1); return; }
+    listSet(pool, got, r);
+    listSet(rsIdx, r, got);
+    if (cls == 2) { listSet(rsLoc, r, 3); } else { listSet(rsLoc, r, 2); }
+}
+
+// 渲染时槽 s 的位置等换成值段 r 的。
+function raView(s: int, r: int): void {
+    listSet(raLoc, s, raAt(rsLoc, r)); listSet(raIdx, s, raAt(rsIdx, r)); listSet(raLast, s, raAt(rsLast, r));
+    listSet(raDefd, s, raAt(rsDefd, r)); listSet(raLastDef, s, raAt(rsLastDef, r)); listSet(raTag, s, raAt(rsTag, r));
+    listSet(raOut, s, raAt(rsOut, r)); listSet(raLoaded, s, 0); listSet(raDirty, s, 0);
+}
+function raSwitch(c: Ref<PCtx>, pos: int, o: Ref<POp>): void {
+    if (!epRunSplit) { return; }
+    const r = listTryGet(rsStart, pos) catch -1;
+    if (r >= 0 && o.def >= 0 && o.def < c.regCount) { raView(o.def, r); }
+}
+
+function raMixed(m: int): bool { return m == 3; }
+// 先照旧分配（raPlan）；其中没有通用、浮点混杂的槽时就用它，产物与旧分配逐字节相同。有的话只对那些槽按定义切值段重新分配——
+// 类别一致的槽切开只会让长命的值先占满寄存器、短命的临时值落内存。
+function raPlanSplit(c: Ref<PCtx>): void {
+    const liveIn = raLiveSlots;
+    raPlan(c);
+    rsStart = listNew();
+    if (listLen(raMixedSlots) == 0) { return; }
+    const rc = c.regCount;
+    const n = c.runLen;
+    raLiveSlots = liveIn;
+    const clsMask: List<int> = listNew();
+    let mi = 0;
+    while (mi < rc) { listPush(clsMask, 0); mi = mi + 1; }
+    for (ms in raMixedSlots) { if (ms >= 0 && ms < rc) { listSet(clsMask, ms, 3); } }
+    raLoc = listNew(); raIdx = listNew(); raLast = listNew(); raDefd = listNew(); raTag = listNew(); raLoaded = listNew(); raDirty = listNew();
+    raLastDef = listNew(); raOut = listNew();
+    rsStart = listNew(); rsSlot = listNew(); rsCls = listNew(); rsLoc = listNew(); rsIdx = listNew(); rsLast = listNew();
+    rsDefd = listNew(); rsLastDef = listNew(); rsTag = listNew(); rsOut = listNew();
+    const live: List<int> = listNew();
+    const cur: List<int> = listNew();
+    const first: List<int> = listNew();
+    const homeLoc: List<int> = listNew();
+    const homeIdx: List<int> = listNew();
+    let i = 0;
+    while (i < rc) {
+        listPush(raLoc, 0); listPush(raIdx, 0); listPush(raLast, -1); listPush(raDefd, 0); listPush(raTag, 0); listPush(raLoaded, 0);
+        listPush(raDirty, 0); listPush(live, 0); listPush(raLastDef, -1); listPush(raOut, 0);
+        listPush(cur, -1); listPush(first, -1); listPush(homeLoc, 0); listPush(homeIdx, 0);
+        i = i + 1;
+    }
+    for (sl in raLiveSlots) { if (sl >= 0 && sl < rc) { listSet(live, sl, 1); } }
+    raHomeClash = false;
+    for (sl in c.homeBound) {
+        const hr = homeReg(c, raAt(c.homeOf, sl));
+        if (sl >= 0 && sl < rc && hr >= 0) {
+            if (raAt(c.homeOf, sl) >= 16) { listSet(homeLoc, sl, 5); } else { listSet(homeLoc, sl, 4); }
+            listSet(homeIdx, sl, hr);
+        }
+    }
+    // 首扫：划值段，记各值段的末触与定义；用到的值段号按位置记下（每位置至多两个读、一个定义）。
+    const useR0: List<int> = listNew();
+    const useR1: List<int> = listNew();
+    const defR: List<int> = listNew();
+    let p = 0;
+    while (p < n) {
+        const o = listTryGet(c.run, p) catch lastOp(c);
+        listPush(rsStart, -1);
+        let ui = 0;
+        let r0 = -1;
+        let r1 = -1;
+        while (ui < raNUses(o)) {
+            const sl = raUseSlot(o, ui);
+            if (sl >= 0 && sl < rc && !raFusedUse(c, p, sl)) {
+                if (raAt(cur, sl) < 0) {
+                    const r = rsNew(sl);
+                    listSet(cur, sl, r);
+                    listSet(first, sl, r);
+                }
+                const r = raAt(cur, sl);
+                listSet(rsLast, r, p);
+                if (ui == 0) { r0 = r; } else { r1 = r; }
+            }
+            ui = ui + 1;
+        }
+        listPush(useR0, r0);
+        listPush(useR1, r1);
+        let dr = -1;
+        if (raHasDef(c, p, o)) {
+            const s = o.def;
+            let usedHere = false;
+            ui = 0;
+            while (ui < raNUses(o)) {
+                if (raUseSlot(o, ui) == s) { usedHere = true; }
+                ui = ui + 1;
+            }
+            if (raAt(cur, s) < 0) {
+                const r = rsNew(s);
+                listSet(cur, s, r);
+                listSet(first, s, r);
+            } else if (!usedHere && raAt(homeLoc, s) == 0 && raMixed(raAt(clsMask, s))) {
+                const r = rsNew(s);
+                listSet(cur, s, r);
+                listSet(rsStart, p, r);
+            }
+            dr = raAt(cur, s);
+            listSet(rsLast, dr, p);
+            listSet(rsDefd, dr, 1);
+            listSet(rsLastDef, dr, p);
+            listSet(rsTag, dr, raStoreTag(o));
+        }
+        listPush(defR, dr);
+        p = p + 1;
+    }
+    // 住家的槽的值段位置固定为家；每个槽的最后一个值段若段内有定义且出口活跃，持到段尾。
+    let r = 0;
+    while (r < listLen(rsSlot)) {
+        const s = raAt(rsSlot, r);
+        if (raAt(homeLoc, s) != 0) { listSet(rsLoc, r, raAt(homeLoc, s)); listSet(rsIdx, r, raAt(homeIdx, s)); }
+        if (raAt(cur, s) == r && raAt(rsDefd, r) == 1 && raAt(live, s) != 0) { listSet(rsLast, r, n - 1); }
+        r = r + 1;
+    }
+    // 主扫：逐位置装填，位置末释放末触已过的值段的寄存器。
+    const gp: List<int> = listNew();
+    const fp: List<int> = listNew();
+    i = 0;
+    while (i < genPoolGp(c.g)) { listPush(gp, -1); i = i + 1; }
+    i = 0;
+    while (i < genPoolFp(c.g)) { listPush(fp, -1); i = i + 1; }
+    p = 0;
+    while (p < n) {
+        const o = listTryGet(c.run, p) catch lastOp(c);
+        const r0 = raAt(useR0, p);
+        const r1 = raAt(useR1, p);
+        if (r0 >= 0) { rsTouch(r0, raClass(raUseTag(o, 0)), gp, fp); }
+        if (r1 >= 0) { rsTouch(r1, raClass(raUseTag(o, 1)), gp, fp); }
+        const dr = raAt(defR, p);
+        if (dr >= 0) { rsTouch(dr, raClass(raStoreTag(o)), gp, fp); }
+        i = 0;
+        while (i < listLen(gp)) {
+            const ow = raAt(gp, i);
+            if (ow >= 0 && raAt(rsLast, ow) <= p) { listSet(gp, i, -1); }
+            i = i + 1;
+        }
+        i = 0;
+        while (i < listLen(fp)) {
+            const ow = raAt(fp, i);
+            if (ow >= 0 && raAt(rsLast, ow) <= p) { listSet(fp, i, -1); }
+            i = i + 1;
+        }
+        p = p + 1;
+    }
+    // 出口写回：每个槽最后一个值段，段内定义、出口活跃、在寄存器里。初始视图取各槽的第一个值段。
+    raLiveSlots = listNew();
+    i = 0;
+    while (i < rc) {
+        const lr = raAt(cur, i);
+        if (lr >= 0) {
+            const lc = raAt(rsLoc, lr);
+            if (raAt(rsDefd, lr) == 1 && raAt(live, i) != 0 && (lc == 2 || lc == 3)) { listPush(raLiveSlots, i); listSet(rsOut, lr, 1); }
+        }
+        const fr = raAt(first, i);
+        if (fr >= 0) { raView(i, fr); }
+        i = i + 1;
+    }
+}
+
+// 寄存器还没装入、本位置之后不再触及的槽：直接读进调用方给的寄存器（move 即目的寄存器），省一次搬运。
+function raOnce(slot: int): bool { return raAt(raLoaded, slot) == 0 && raAt(raLast, slot) == raPos; }
+// 槽的值进通用寄存器：在通用池里就用它（首次读时从帧上装入），否则读进 tmp。
+function useG(c: Ref<PCtx>, slot: int, tmp: int): int {
+    let lc = raAt(raLoc, slot);
+    if (lc == 4) { return raAt(raIdx, slot); }
+    if (lc == 5) { genFToG(c.g, tmp, raAt(raIdx, slot)); return tmp; }
+    if (raOnce(slot)) { lc = 1; }
+    if (lc == 2) {
+        const r = G_A0 + raAt(raIdx, slot);
+        if (raAt(raLoaded, slot) == 0) { ldPay(c, r, slot); listSet(raLoaded, slot, 1); }
+        return r;
+    }
+    if (lc == 3) {
+        const f = raAt(raIdx, slot);
+        if (raAt(raLoaded, slot) == 0) { genFLd(c.g, f, G_W, payOff(slot)); listSet(raLoaded, slot, 1); }
+        genFToG(c.g, tmp, f);
+        return tmp;
+    }
+    ldPay(c, tmp, slot);
+    return tmp;
+}
+// 槽的值进浮点寄存器：在浮点池里就用它，否则读进浮点临时 ftmp。
+function useF(c: Ref<PCtx>, slot: int, ftmp: int): int {
+    let lc = raAt(raLoc, slot);
+    if (lc == 5) { return raAt(raIdx, slot); }
+    if (lc == 4) { genFFromG(c.g, ftmp, raAt(raIdx, slot)); return ftmp; }
+    if (raOnce(slot)) { lc = 1; }
+    if (lc == 3) {
+        const f = raAt(raIdx, slot);
+        if (raAt(raLoaded, slot) == 0) { genFLd(c.g, f, G_W, payOff(slot)); listSet(raLoaded, slot, 1); }
+        return f;
+    }
+    if (lc == 2) {
+        const r = G_A0 + raAt(raIdx, slot);
+        if (raAt(raLoaded, slot) == 0) { ldPay(c, r, slot); listSet(raLoaded, slot, 1); }
+        genFFromG(c.g, ftmp, r);
+        return ftmp;
+    }
+    genFLd(c.g, ftmp, G_W, payOff(slot));
+    return ftmp;
+}
+// 第二个读进通用寄存器：立即数装进 tmp，否则同 useG。
+function useU1(c: Ref<PCtx>, o: Ref<POp>, tmp: int): int {
+    if (o.hasImm == 1) { genMovI(c.g, tmp, o.imm); return tmp; }
+    return useG(c, o.u1, tmp);
+}
+// 定义的结果算进哪个寄存器。
+function dstG(o: Ref<POp>): int {
+    if (raAt(raLoc, o.def) == 2) { return G_A0 + raAt(raIdx, o.def); }
+    if (raAt(raLoc, o.def) == 4) { return raAt(raIdx, o.def); }
+    return G_T0;
+}
+function dstF(o: Ref<POp>): int {
+    if (raAt(raLoc, o.def) == 3) { return raAt(raIdx, o.def); }
+    if (raAt(raLoc, o.def) == 5) { return raAt(raIdx, o.def); }
+    return F_S0;
+}
+function raMark(slot: int, tag: int): void {
+    listSet(raLoaded, slot, 1);
+    listSet(raDirty, slot, 1);
+    listSet(raTag, slot, tag);
+}
+// 通用寄存器 r 里的结果落到定义的位置。
+function finG(c: Ref<PCtx>, o: Ref<POp>, r: int, tag: int): void {
+    const lc = raAt(raLoc, o.def);
+    if (lc == 4) { genMov(c.g, raAt(raIdx, o.def), r); homeCheckStore(c, o.def, tag); return; }
+    if (lc == 5) { genFFromG(c.g, raAt(raIdx, o.def), r); homeCheckStore(c, o.def, tag); return; }
+    if (lc == 2) { genMov(c.g, G_A0 + raAt(raIdx, o.def), r); raMark(o.def, tag); return; }
+    if (lc == 3) { genFFromG(c.g, raAt(raIdx, o.def), r); raMark(o.def, tag); return; }
+    stPay(c, o.def, r);
+    stTag(c, o.def, tag);
+}
+function finF(c: Ref<PCtx>, o: Ref<POp>, f: int, tag: int): void {
+    const lc = raAt(raLoc, o.def);
+    if (lc == 5) { genFMov(c.g, raAt(raIdx, o.def), f); homeCheckStore(c, o.def, tag); return; }
+    if (lc == 4) { genFToG(c.g, raAt(raIdx, o.def), f); homeCheckStore(c, o.def, tag); return; }
+    if (lc == 3) { genFMov(c.g, raAt(raIdx, o.def), f); raMark(o.def, tag); return; }
+    if (lc == 2) { genFToG(c.g, G_A0 + raAt(raIdx, o.def), f); raMark(o.def, tag); return; }
+    genFSt(c.g, G_W, payOff(o.def), f);
+    stTag(c, o.def, tag);
+}
+// 寄存器里的槽值写回帧（载荷与标签）。
+function raStore(c: Ref<PCtx>, slot: int): void {
+    const lc = raAt(raLoc, slot);
+    if (lc == 2) { stPay(c, slot, G_A0 + raAt(raIdx, slot)); }
+    else if (lc == 3) { genFSt(c.g, G_W, payOff(slot), raAt(raIdx, slot)); }
+    else { return; }
+    stTag(c, slot, raAt(raTag, slot));
+}
+// 释放旧值的调用两侧：之后还要用的寄存器，段内定义过的先写回，调用后全部读回。
+function raSpill(c: Ref<PCtx>): void {
+    let s = 0;
+    while (s < listLen(raLoc)) {
+        if (raAt(raLoaded, s) == 1 && raAt(raDirty, s) == 1 && raAt(raLast, s) >= raPos) { raStore(c, s); }
+        s = s + 1;
+    }
+}
+function raReload(c: Ref<PCtx>): void {
+    let s = 0;
+    while (s < listLen(raLoc)) {
+        if (raAt(raLoaded, s) == 1 && raAt(raLast, s) >= raPos) {
+            const lc = raAt(raLoc, s);
+            if (lc == 2) { ldPay(c, G_A0 + raAt(raIdx, s), s); }
+            if (lc == 3) { genFLd(c.g, raAt(raIdx, s), G_W, payOff(s)); }
+        }
+        s = s + 1;
+    }
+}
+// 定义前：旧标签未知的目标槽先释放旧值；定义落寄存器时随即写标签（帧上不留已释放的堆标签）。槽的最后一次定义且段尾要写回时
+// 不必先写：段尾连标签一起写，其间的释放慢路径也先写回段内定义过的寄存器。
+function raDefMark(c: Ref<PCtx>, o: Ref<POp>): void {
+    if (o.ot != 0) { return; }
+    const sfx = pcLbl(c, o.pc) + "nrl";
+    ldTag(c, G_T0, o.def);
+    notHeapBr(c, G_T0, sfx);
+    raSpill(c);
+    releaseHeld(c, gaLea(G_W, tagOff(o.def)));
+    raReload(c);
+    genLabel(c.g, sfx);
+    const lc = raAt(raLoc, o.def);
+    if ((lc == 2 || lc == 3) && !(raAt(raOut, o.def) == 1 && raAt(raLastDef, o.def) == raPos)) { stTag(c, o.def, raStoreTag(o)); }
+    // 住家的槽：帧上不写载荷，标签写成新值的（帧上不留已释放的堆标签）。
+    if (lc == 4 || lc == 5) { stTag(c, o.def, raStoreTag(o)); }
+}
+// 段尾写回出口活跃的定义。
+function raExitStores(c: Ref<PCtx>): void {
+    for (s in raLiveSlots) { raStore(c, s); }
+}
+
+function renderRunRA(c: Ref<PCtx>): void {
+    const g = c.g;
+    const n = c.runLen;
+    if (epRunSplit) { raPlanSplit(c); } else { raPlan(c); }
+    let branchEnd = false;
+    if (n > 0) {
+        const lastKind = (listTryGet(c.run, n - 1) catch lastOp(c)).kind;
+        branchEnd = lastKind == "jf_b" || lastKind == "jt_b";
+    }
+    let pos = 0;
+    while (pos < n) {
+        raPos = pos;
+        const o = listTryGet(c.run, pos) catch lastOp(c);
+        const lbl = pcLbl(c, o.pc);
+        genAt(g, o.pc);
+        if (pos < listLen(c.runLbls) && pAt(c.runLbls, pos) == o.pc) {
+            sblMat(c, o.pc);
+            genLabel(g, lbl);
+        }
+        if (c.runFused == 1 && pos == n - 2) { pos = pos + 1; continue; }
+        if (c.runFused == 1 && pos == n - 1) {
+            raExitStores(c);
+            fusedBranchRA(c, listTryGet(c.run, pos - 1) catch o, o);
+            pos = pos + 1;
+            continue;
+        }
+        if (branchEnd && pos == n - 1) {
+            raExitStores(c);
+            const r = useG(c, o.u0, G_T0);
+            let cc = "eq";
+            if (o.kind == "jt_b") { cc = "ne"; }
+            let target = pcLbl(c, o.bx);
+            const redir = sblRedirect(c, o.pc, o.bx);
+            if (len(redir) > 0) { target = redir; }
+            genBrI(g, cc, r, 0, target);
+            pos = pos + 1;
+            continue;
+        }
+        const k = o.kind;
+        raSwitch(c, pos, o);
+        raDefMark(c, o);
+        if (k == "move") {
+            const lc = raAt(raLoc, o.def);
+            const lu = raAt(raLoc, o.u0);
+            if (lc == 3 || lc == 5 || (lc != 2 && lc != 4 && (lu == 3 || lu == 5))) {
+                finF(c, o, useF(c, o.u0, dstF(o)), o.t0);
+            } else {
+                finG(c, o, useG(c, o.u0, dstG(o)), o.t0);
+            }
+        } else if (k == "loadk_int") {
+            const d = dstG(o);
+            genMovI(g, d, o.val);
+            finG(c, o, d, 1);
+        } else if (k == "loadk_float") {
+            const lc = raAt(raLoc, o.def);
+            if (lc == 3 && genFConst(g, dstF(o), asProducerInteger(o.fval))) {
+                raMark(o.def, 2);
+            } else {
+                genMovI(g, G_T0, asProducerInteger(o.fval));
+                if (lc == 3) { genFFromG(g, dstF(o), G_T0); raMark(o.def, 2); } else { finG(c, o, G_T0, 2); }
+            }
+        } else if (k == "ldbool" || k == "ldnone") {
+            let v = o.bx;
+            let tag = 3;
+            if (k == "ldnone") { v = 0; tag = 4; }
+            const lc = raAt(raLoc, o.def);
+            if (lc == 2 || lc == 3) {
+                const d = dstG(o);
+                genMovI(g, d, v);
+                finG(c, o, d, tag);
+            } else {
+                stPayI(c, o.def, v);
+                stTag(c, o.def, tag);
+            }
+        } else if (k == "add_i" || k == "sub_i" || k == "mul_i") {
+            let op = "mul";
+            if (k == "add_i") { op = "add"; }
+            if (k == "sub_i") { op = "sub"; }
+            const a = useG(c, o.u0, G_T0);
+            const d = dstG(o);
+            if (o.nof == 1) {
+                // 不会溢出：直接写目标，没有陷入例程。
+                if (o.hasImm == 1 && op != "mul") {
+                    genOpI(g, op, d, a, o.imm);
+                } else {
+                    const b = useU1(c, o, G_T1);
+                    genOp(g, op, d, a, b);
+                }
+                finG(c, o, d, 1);
+            } else {
+                if (o.hasImm != 1 || !genOpOI(g, op, d, a, o.imm, lbl + "tof")) {
+                    const b = useU1(c, o, G_T1);
+                    genOpO(g, op, d, a, b, lbl + "tof");
+                }
+                finG(c, o, d, 1);
+                ovfTrap(c, o, lbl);
+            }
+        } else if (k == "div_i" || k == "mod_i") {
+            const a = useG(c, o.u0, G_T0);
+            const b = useG(c, o.u1, G_T1);
+            const d = dstG(o);
+            genBrI(g, "eq", b, 0, lbl + "tdz");
+            genBrI(g, "ne", b, -1, lbl + "tidv");
+            if (k == "div_i") {
+                genNegO(g, d, a, lbl + "tov");
+                genJmp(g, lbl + "thv");
+                genLabel(g, lbl + "tov");
+                trap(c, o.pc, 4004, o.msg2I, o.msg2L);
+            } else {
+                genMovI(g, d, 0);
+                genJmp(g, lbl + "thv");
+            }
+            genLabel(g, lbl + "tidv");
+            if (k == "div_i") { genDivRem(g, true, d, -1, a, b); } else { genDivRem(g, true, -1, d, a, b); }
+            genLabel(g, lbl + "thv");
+            finG(c, o, d, 1);
+            genJmp(g, lbl + "tend");
+            genLabel(g, lbl + "tdz");
+            trap(c, o.pc, 4001, o.msgI, o.msgL);
+            genLabel(g, lbl + "tend");
+        } else if (k == "neg_i") {
+            const a = useG(c, o.u0, G_T0);
+            const d = dstG(o);
+            genNegO(g, d, a, lbl + "ngo");
+            finG(c, o, d, 1);
+            genJmp(g, lbl + "nge");
+            genLabel(g, lbl + "ngo");
+            trap(c, o.pc, 4004, o.msgI, o.msgL);
+            genLabel(g, lbl + "nge");
+        } else if (k == "not_b") {
+            const a = useG(c, o.u0, G_T0);
+            const d = dstG(o);
+            genOpI(g, "xor", d, a, 1);
+            finG(c, o, d, 3);
+        } else if (k == "neg_f") {
+            const fa = useF(c, o.u0, F_S0);
+            const fd = dstF(o);
+            genFNegF(g, fd, fa);
+            finF(c, o, fd, 2);
+        } else if (k == "lt_i" || k == "le_i" || k == "eq_i" || k == "eq_b") {
+            const a = useG(c, o.u0, G_T0);
+            const d = dstG(o);
+            if (o.hasImm == 1) {
+                genSetI(g, strSlice(k, 0, 2), d, a, o.imm);
+            } else {
+                const b = useG(c, o.u1, G_T1);
+                genSet(g, strSlice(k, 0, 2), d, a, b);
+            }
+            finG(c, o, d, 3);
+        } else if (k == "lt_f" || k == "le_f" || k == "eq_f") {
+            const fa = useF(c, o.u0, F_S0);
+            const fb = useF(c, o.u1, F_S1);
+            const d = dstG(o);
+            genFSetF(g, strSlice(k, 0, 2), d, fa, fb);
+            finG(c, o, d, 3);
+        } else if (k == "add_f" || k == "sub_f" || k == "mul_f" || k == "div_f") {
+            // div_f：IEEE 双精度除，除零得 ±inf、0/0 得 nan，不陷入。
+            const fa = useF(c, o.u0, F_S0);
+            const fb = useF(c, o.u1, F_S1);
+            const fd = dstF(o);
+            genFopF(g, "f" + strSlice(k, 0, 3), fd, fa, fb);
+            finF(c, o, fd, 2);
+        } else if (k == "i2f_f") {
+            const a = useG(c, o.u0, G_T0);
+            const fd = dstF(o);
+            genI2FF(g, fd, a);
+            finF(c, o, fd, 2);
+        } else {
+            pRej(c, o.pc, "E001", k);
+        }
+        pos = pos + 1;
+    }
+    if (!branchEnd) { raExitStores(c); }
+    if (raHomeClash) { pRej(c, c.fnIdx, "E009", "home_class"); }
+    homeUnbind(c);
+    c.runLen = 0;
+    c.run = listNew();
+    c.runLbls = listNew();
+}
+
+// —— 家（emit_record.tx §4b）——
+// 校验构建（开发用，TXRA_CHECK=1，记录层同设）：运行段写家时同写帧槽（载荷与标签），rsync 先比较帧槽载荷与家，不等即停（__tx_task_bad_resume）。
+let raHomeClash: bool = false;
+let epHomeCheck: int = -1;
+function homeCheckOn(): bool {
+    if (epHomeCheck < 0) {
+        epHomeCheck = 0;
+        if ((getEnv("TXRA_CHECK") catch "") == "1") { epHomeCheck = 1; }
+    }
+    return epHomeCheck == 1;
+}
+// 记录的家号 → 本指令集的家寄存器；没有（或关了段内分配）为 -1，涉及它的记录一并忽略。
+function homeReg(c: Ref<PCtx>, h: int): int {
+    if (!epRunAlloc) { return -1; }
+    if (h >= 0 && h < 16 && h < c.homeGp) { return G_H0 + h; }
+    if (h >= 16 && h < 32 && h - 16 < c.homeFp) { return F_H0 + h - 16; }
+    return -1;
+}
+function homeUnbind(c: Ref<PCtx>): void {
+    if (listLen(c.homeBound) == 0) { return; }
+    for (sl in c.homeBound) { if (sl >= 0 && sl < listLen(c.homeOf)) { listSet(c.homeOf, sl, -1); } }
+    c.homeBound = listNew();
+}
+// 校验构建：家里的新值同写帧槽。
+function homeCheckStore(c: Ref<PCtx>, slot: int, tag: int): void {
+    if (!homeCheckOn()) { return; }
+    const lc = raAt(raLoc, slot);
+    if (lc == 4) { stPay(c, slot, raAt(raIdx, slot)); }
+    if (lc == 5) { genFSt(c.g, G_W, payOff(slot), raAt(raIdx, slot)); }
+    stTag(c, slot, tag);
+}
+function homeRecord(c: Ref<PCtx>, op: string, rec: List<string>): void {
+    if (!c.hasFn || c.runLen > 0) { pRej(c, 0, "E009", op + "_state"); return; }
+    if (op == "rhomes") {
+        if (listLen(c.g.b.entries) > 0) { pRej(c, 0, "E009", "rhomes_state"); return; }
+        if (!epRunAlloc) { return; }
+        let ng = pField(rec, 1, 0);
+        let nf = pField(rec, 2, 0);
+        if (ng > genHomeGp(c.g)) { ng = genHomeGp(c.g); }
+        if (nf > genHomeFp(c.g)) { nf = genHomeFp(c.g); }
+        if (ng < 0 || nf < 0) { pRej(c, 0, "E009", "rhomes_shape"); return; }
+        c.homeGp = ng;
+        c.homeFp = nf;
+        return;
+    }
+    const slot = pField(rec, 1, -1);
+    if (slot <= 0 || slot >= c.regCount) { pRej(c, 0, "E009", op + "_slot"); return; }
+    if (op == "rbind") {
+        const h = pField(rec, 2, -1);
+        if (homeReg(c, h) < 0) { return; }
+        if (slot == c.g.cache0 || slot == c.g.cache1) { pRej(c, 0, "E009", "rbind_cache"); return; }
+        if (raAt(c.homeOf, slot) < 0) { listPush(c.homeBound, slot); }
+        listSet(c.homeOf, slot, h);
+        return;
+    }
+    if (op == "rsync") {
+        const h = pField(rec, 3, -1);
+        const r = homeReg(c, h);
+        if (r < 0) { return; }
+        flushPendLbls(c);
+        if (homeCheckOn()) {
+            const ok = ".Lhck" + toStr(c.fnIdx) + "_" + toStr(c.homeSeq);
+            c.homeSeq = c.homeSeq + 1;
+            ldPay(c, G_T0, slot);
+            if (h >= 16) {
+                genFToG(c.g, G_T1, r);
+                genBr(c.g, "eq", G_T0, G_T1, ok);
+            } else {
+                genBr(c.g, "eq", G_T0, r, ok);
+            }
+            genCall(c.g, "__tx_task_bad_resume", args0());
+            genLabel(c.g, ok);
+        }
+        if (h >= 16) { genFSt(c.g, G_W, payOff(slot), r); } else { stPay(c, slot, r); }
+        stTag(c, slot, pField(rec, 2, 0));
+        return;
+    }
+    if (op == "ruse") {
+        const h = pField(rec, 2, -1);
+        const r = homeReg(c, h);
+        if (r < 0) { return; }
+        c.useSlot = slot;
+        c.useReg = r;
+        c.useFp = h >= 16;
+        c.useTag = -1;
+        return;
+    }
+    if (op == "rusef") {
+        const h = pField(rec, 3, -1);
+        const r = homeReg(c, h);
+        if (r < 0) { return; }
+        if (c.useSlot >= 0) {
+            // viewfast：一条 lop 前的第二个 rusef（listSet 的下标与值都从家取）。
+            c.use2Slot = slot;
+            c.use2Reg = r;
+            c.use2Fp = h >= 16;
+            c.use2Tag = pField(rec, 2, 0);
+            return;
+        }
+        c.useSlot = slot;
+        c.useReg = r;
+        c.useFp = h >= 16;
+        c.useTag = pField(rec, 2, 0);
+        return;
+    }
+    if (op == "rdef") {
+        const h = pField(rec, 2, -1);
+        const r = homeReg(c, h);
+        if (r < 0) { return; }
+        c.defSlot = slot;
+        c.defReg = r;
+        c.defFp = h >= 16;
+        return;
+    }
+    // rload
+    const h = pField(rec, 2, -1);
+    const r = homeReg(c, h);
+    if (r < 0) { return; }
+    if (h >= 16) { genFLd(c.g, r, G_W, payOff(slot)); } else { ldPay(c, r, slot); }
+}
+
+// 融合的比较＋分支（段内分配形）：操作数取自寄存器或帧，浮点比较直接在浮点寄存器上做。
+function fusedBranchRA(c: Ref<PCtx>, cmp: Ref<POp>, br: Ref<POp>): void {
+    const g = c.g;
+    let target = pcLbl(c, br.bx);
+    const redir = sblRedirect(c, br.pc, br.bx);
+    if (len(redir) > 0) { target = redir; }
+    const jt = br.kind == "jt_b";
+    const k = cmp.kind;
+    if (k == "lt_f" || k == "le_f" || k == "eq_f") {
+        const fa = useF(c, cmp.u0, F_S0);
+        const fb = useF(c, cmp.u1, F_S1);
+        let cc = strSlice(k, 0, 2);
+        if (!jt) {
+            if (k == "lt_f") { cc = "nlt"; }
+            if (k == "le_f") { cc = "nle"; }
+            if (k == "eq_f") { cc = "ne"; }
+        }
+        genFBrF(g, cc, fa, fb, target);
+        return;
+    }
+    const a = useG(c, cmp.u0, G_T0);
+    if (cmp.hasImm == 1) {
+        let cc = "";
+        if (k == "lt_i") { cc = "ge"; if (jt) { cc = "lt"; } }
+        if (k == "le_i") { cc = "gt"; if (jt) { cc = "le"; } }
+        if (k == "eq_i") { cc = "ne"; if (jt) { cc = "eq"; } }
+        if (len(cc) == 0) { pRej(c, br.pc, "E009", "fused_cmp_imm_" + k); return; }
+        genBrI(g, cc, a, cmp.imm, target);
+        return;
+    }
+    const b = useG(c, cmp.u1, G_T1);
+    if (k == "lt_i") { if (jt) { genBr(g, "lt", a, b, target); } else { genBr(g, "ge", a, b, target); } return; }
+    if (k == "le_i") { if (jt) { genBr(g, "le", a, b, target); } else { genBr(g, "gt", a, b, target); } return; }
+    if (k == "eq_i" || k == "eq_b") { if (jt) { genBr(g, "eq", a, b, target); } else { genBr(g, "ne", a, b, target); } return; }
+    pRej(c, br.pc, "E009", "fused_cmp_pair_" + k);
 }

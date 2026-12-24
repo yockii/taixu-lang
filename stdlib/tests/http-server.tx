@@ -8,6 +8,7 @@ import { HttpHeader, httpHeaderText } from "std/http_wire";
 import { fetchAsync, fetchDefaults } from "std/fetch";
 import { connectTcp, read, writeAll, close } from "std/net";
 import { deadlineAfterMs } from "std/deadline";
+import { monotonicNs } from "std/deadline";
 
 function routes(): Ref<HttpRouter> {
     const r = httpRouter();
@@ -55,13 +56,19 @@ async function handle(r: Ref<HttpRouter>, req: HttpRequest): void | Error {
 
 // accept 循环：每个请求 detach 一个处理任务；服务端关闭后返回处理过的请求数。
 async function serveLoop(srv: Ref<HttpServer>, r: Ref<HttpRouter>): int {
-    let n = 0;
+    return (await serveCounting(srv, r, new Taken { n: 0 })) catch -1;
+}
+
+// 已从 httpAccept 取到的请求数，供用例判断请求是否已在处理。
+struct Taken { n: int }
+
+async function serveCounting(srv: Ref<HttpServer>, r: Ref<HttpRouter>, taken: Ref<Taken>): int {
     while (true) {
-        const req = (await httpAccept(srv)) catch (e) { return n; };
-        n = n + 1;
+        const req = (await httpAccept(srv)) catch (e) { return taken.n; };
+        taken.n = taken.n + 1;
         detach handle(r, req);
     }
-    return n;
+    return taken.n;
 }
 
 // 原样发 text，读到服务端关闭（或 waitMs 到时）为止。
@@ -192,17 +199,57 @@ test "http_server：读请求超时与空闲超时" {
 test "http_server：并发请求与优雅关闭" {
     const srv = (await httpListen("127.0.0.1:0", httpServerDefaults())) catch (e) { panic(e.message); };
     const port = httpServerPort(srv);
-    const loop = serveLoop(srv, routes());
+    const taken = new Taken { n: 0 };
+    const loop = serveCounting(srv, routes(), taken);
     const base = "http://127.0.0.1:" + toStr(port);
     // 慢的先发，快的后发：快的先完成，说明处理任务互不阻塞。
     const slow = get(base + "/slow/300");
     const fast = get(base + "/slow/1");
     assert(((await fast) catch "") == "200 slow", "fast request");
-    // 慢请求还在处理时关闭：等它回应完再结束。
-    (await sleepMs(50)) catch (e) { panic(e.message); };
+    // 慢请求还在处理时关闭：等它回应完再结束。先等服务端取到两个请求——还没取到的请求，其连接在关闭时直接断开。
+    const limit = deadlineAfterMs(5000) catch 0;
+    while (taken.n < 2 && (monotonicNs() catch limit) < limit) {
+        (await sleepMs(5)) catch (e) { panic(e.message); };
+    }
+    assert(taken.n == 2, "server took both requests");
     (await httpShutdown(srv, deadlineAfterMs(5000) catch 0)) catch (e) { panic(e.message); };
-    assert(((await slow) catch "") == "200 slow", "in-flight request finished during shutdown");
+    const last = (await slow) catch "cancelled";
+    assert(last == "200 slow", "in-flight request finished during shutdown: " + last);
     assert(((await loop) catch -1) == 2, "accept loop ended");
+}
+
+// 回应 16 MiB，客户端过一会儿才开始读：关闭服务端时回应还没写完，应写完再断开。
+async function lateReader(port: int): int {
+    const c = (await connectTcp("127.0.0.1:" + toStr(port), 0)) catch (e) { return -1; };
+    (await writeAll(c, bytesFromStr("GET /big HTTP/1.1\r\nHost: x\r\n\r\n"), 0)) catch (e) { close(c); return -2; };
+    (await sleepMs(300)) catch (e) {};
+    const deadline = deadlineAfterMs(20000) catch 0;
+    let total = 0;
+    while (true) {
+        const part = (await read(c, 65536, deadline)) catch (e) { break; };
+        if (bytesLen(part) == 0) { break; }
+        total = total + bytesLen(part);
+    }
+    close(c);
+    return total;
+}
+
+async function respondBig(req: HttpRequest): string {
+    (await httpRespond(req, HttpResponse { status: 200, headers: listNew(), body: bytesNew(16777216) })) catch (e) { return e.message; };
+    return "written";
+}
+
+test "http_server：关闭时正在写的回应写完再断开" {
+    const srv = (await httpListen("127.0.0.1:0", httpServerDefaults())) catch (e) { panic(e.message); };
+    const client = lateReader(httpServerPort(srv));
+    const req = (await httpAccept(srv)) catch (e) { panic(e.message); };
+    const writing = respondBig(req);
+    (await sleepMs(50)) catch (e) { panic(e.message); };
+    (await httpShutdown(srv, deadlineAfterMs(20000) catch 0)) catch (e) { panic(e.message); };
+    const result = (await writing) catch "cancelled";
+    assert(result == "written", "response written during shutdown: " + result);
+    const got = (await client) catch -3;
+    assert(got > 16777216, "client got the whole response: " + toStr(got));
 }
 
 // 回应 32 MiB，客户端不读：套接字缓冲写满后到写超时，httpRespond 得错误并关闭连接。

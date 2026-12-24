@@ -7,7 +7,10 @@ reference-counting runtime, assembler, linker, formatter and the LSP / DAP / MCP
 self-hosted. They emit PE / ELF / Mach-O executables directly, so neither development nor builds need a C compiler, an external
 assembler or a linker.
 
-> **0.3.0-beta.3 is a public beta.** See the release notes on the [Releases](https://github.com/yockii/taixu-lang/releases) page.
+> **0.3.0-beta.4 is the fourth public beta.** Generated code is much faster, and two bugs that could silently produce wrong
+> results are fixed, so rebuild your programs after upgrading. New: DEFLATE compression and PNG encoding, resumable downloads,
+> a declarative UI tree and anti-aliased shapes. See the release notes on the
+> [Releases](https://github.com/yockii/taixu-lang/releases) page.
 > A beta may still have bugs, crashes or wrong results. We keep backward compatibility wherever we can: existing programs keep
 > compiling in new versions, and when a change is unavoidable the compiler reports it with a fix (see the
 > [compatibility policy](docs/compatibility.md), in Chinese). Please report problems in [Issues](https://github.com/yockii/taixu-lang/issues).
@@ -19,13 +22,13 @@ assembler or a linker.
 
 | Platform | Package |
 |---|---|
-| Windows x86_64 | `taixu-<version>-x86_64-windows.zip` |
-| Linux x86_64 | `taixu-<version>-x86_64-linux.tar.gz` |
-| macOS x86_64 (13 or later) | `taixu-<version>-x86_64-macos.tar.gz` |
-| macOS arm64 (Apple silicon, 13 or later) | `taixu-<version>-aarch64-macos.tar.gz` |
+| Windows x86_64 | `taixu-0.3.0-beta.4-x86_64-windows.zip` |
+| Linux x86_64 | `taixu-0.3.0-beta.4-x86_64-linux.tar.gz` |
+| macOS x86_64 (13 or later) | `taixu-0.3.0-beta.4-x86_64-macos.tar.gz` |
+| macOS arm64 (Apple silicon, 13 or later) | `taixu-0.3.0-beta.4-aarch64-macos.tar.gz` |
 
-The compiler targets eight platforms: Windows x86_64 / arm64, Linux x86_64 / arm64 / LoongArch64 / RISC-V 64 and macOS
-x86_64 / arm64. Pick one with `--target=<triple>`, for example `--target=aarch64-linux`. Windows x86_64, Linux x86_64 and
+The compiler targets eight platforms: Windows x86_64 / arm64 (arm64 is a preview, not fully verified on real
+hardware), Linux x86_64 / arm64 / LoongArch64 / RISC-V 64 and macOS x86_64 / arm64. Pick one with `--target=<triple>`, for example `--target=aarch64-linux`. Windows x86_64, Linux x86_64 and
 macOS arm64 run the full host gate; for the other targets, cross builds, structural checks and real execution are verified and
 recorded separately.
 
@@ -120,7 +123,8 @@ export function main(args: []string): int {
 
 `fetch` speaks HTTP/1.1 over plain TCP or TLS 1.3, follows redirects and decodes chunked and gzip bodies. TLS, X.509
 verification, DNS and the cryptography are implemented in Taixu. Certificates are checked against the operating system's
-trust store. `fetch` blocks the calling thread; GUI programs call it from a worker thread.
+trust store. `fetch` blocks the calling thread; in GUI and other async programs use `fetchAsync`, or call `fetch` from a worker
+thread. `fetchRequestWith` sends requests with a body, and `std/fetch_download` saves large files with resume.
 
 ## Tools for editors and agents
 
@@ -130,6 +134,16 @@ trust store. `fetch` blocks the calling thread; GUI programs call it from a work
 - `taixu capabilities --format=json` describes the toolchain for automation; `taixu doc` generates API documentation.
 - `skill/taixu/SKILL.md` is a compact language guide written for AI coding agents.
 
+## Documentation
+
+These documents are in Chinese:
+
+- [Tutorial](docs/tutorial/README.md), with runnable samples for each chapter.
+- [Language specification](docs/design/D3-s1-language-spec-v0.65.md) (D3 v0.65) and [syntax tour](docs/design/D3-s1-syntax-tour-v0.1.tx).
+- [Standard library](stdlib/README.md) and [GUI library](gui/README.md) overviews; [changelog](CHANGELOG.md).
+- [Language guide for AI](docs/ai/llm-guide-s1.md) and [toolchain changes](docs/ai/toolchain-changes.md).
+- Tools: [compile profile](docs/tools/compiler-profile.md), [link map](docs/tools/link-map.md).
+
 ## Known limitations
 
 - The [GUI library](gui/README.md) is bundled: `taixu init gui mytool` creates a windowed program. Linux needs an X server and
@@ -138,12 +152,12 @@ trust store. `fetch` blocks the calling thread; GUI programs call it from a work
   is not a library).
 - Windows executables have no PDB debug symbols yet (Linux and macOS executables carry function symbols); `disasm` shows the
   generated assembly for any target with `--target`.
-- Generated-code performance is still being tuned; local register allocation can be switched with `--regalloc=on|off`, and
+- Generated-code performance is still being tuned; register allocation for loop scalars can be switched with `--regalloc=on|off`, and
   gains for a given program should be measured in pairs.
 
 ## Building from source
 
-You need a released `taixu` (the previous release or newer) as the seed, just as Rust and Go bootstrap from their previous
+You need a released `taixu` (0.3.0-beta.3 or newer) as the seed, just as Rust and Go bootstrap from their previous
 compiler:
 
 ```sh
@@ -163,7 +177,7 @@ lives in `stdlib/` and the gate uses it automatically.
 
 ## Security
 
-Please report security issues privately as described in [SECURITY.md](SECURITY.md), not in public issues.
+Please report security issues privately as described in [SECURITY.md](https://github.com/yockii/taixu-lang/blob/main/SECURITY.md), not in public issues.
 
 ## License
 

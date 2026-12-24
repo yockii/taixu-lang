@@ -1,0 +1,643 @@
+// ============================================================================
+// gui/ui_flex —— 平铺节点表上的 flex 布局（gui/ui 的布局后端）。
+//
+// 语义与 gui/layout 的 resolve 相同（行／列、间距、内外边距、固定宽高、最小最大值、grow／shrink／basis、
+// 主轴四种对齐、交叉轴四种对齐；同样的整数策略），另加两点：
+// - 内容尺寸：节点带内容宽高（cw、ch）。宽高写“自动”的节点，主轴上的假想尺寸取内容尺寸，交叉轴上不拉伸时
+//   也取内容尺寸；内容撑开的节点在主轴上不会被压到内容尺寸以下。内容尺寸全为 0 时结果与 resolve 逐项相同
+//   （tests/ui-flex.tx 用随机树对拍）。
+// - 增量：结果留在节点上；只有标记过的容器重排，盒子尺寸没变的子树不重算（位置变了只平移）。
+//
+// 节点按先序排在一张表里，用下标互指；一次布局不分配堆对象。字段直接读写，不经按值传递的结构体。
+// ============================================================================
+
+import { DIR_ROW, JUSTIFY_FLEX_END, JUSTIFY_CENTER, JUSTIFY_SPACE_BETWEEN, ALIGN_STRETCH, ALIGN_FLEX_END, ALIGN_CENTER } from "gui/layout";
+
+/// 一个节点：树的连接、样式、内容尺寸、布局结果。end 是子树之后第一个节点的下标（子树＝[自己, end)）。
+export struct FlexItem {
+    parent: int,
+    first: int, // 第一个子节点；没有为 -1
+    next: int, // 下一个兄弟；没有为 -1
+    end: int,
+    hidden: bool, // 不参与布局（连同子树）
+    direction: int,
+    grow: int,
+    shrink: int,
+    basis: int,
+    sw: int, // 样式宽（负＝自动）
+    sh: int,
+    min_w: int,
+    min_h: int,
+    max_w: int,
+    max_h: int,
+    pt: int,
+    pr: int,
+    pb: int,
+    pl: int,
+    mt: int,
+    mr: int,
+    mb: int,
+    ml: int,
+    gap: int,
+    justify: int,
+    align_items: int,
+    align_self: int,
+    cw: int, // 内容宽
+    ch: int, // 内容高
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    stale: bool, // 子节点要重排
+    below: bool, // 子树里有要重排的容器
+    fresh: bool, // 整棵子树要重排（刚挂上或刚显示）
+    base: int, // 以下四项是所在容器重排时的暂存
+    target: int,
+    frozen: bool,
+    lo: int,
+}
+
+/// 新节点：样式取缺省值（同 gui/layout 的 styleDefault），连接为空。
+export function flexNew(): Ref<FlexItem> {
+    return new FlexItem {
+        parent: -1,
+        first: -1,
+        next: -1,
+        end: 0,
+        hidden: false,
+        direction: DIR_ROW,
+        grow: 0,
+        shrink: 1,
+        basis: -1,
+        sw: -1,
+        sh: -1,
+        min_w: 0,
+        min_h: 0,
+        max_w: 536870911,
+        max_h: 536870911,
+        pt: 0,
+        pr: 0,
+        pb: 0,
+        pl: 0,
+        mt: 0,
+        mr: 0,
+        mb: 0,
+        ml: 0,
+        gap: 0,
+        justify: 0,
+        align_items: ALIGN_STRETCH,
+        align_self: -1,
+        cw: 0,
+        ch: 0,
+        x: 0,
+        y: 0,
+        w: -1,
+        h: -1,
+        stale: true,
+        below: false,
+        fresh: true,
+        base: 0,
+        target: 0,
+        frozen: false,
+        lo: 0,
+    };
+}
+
+function divFloor(a: int, b: int): int {
+    const q: int = a / b;
+    const r: int = a % b;
+    if (r != 0 && ((r < 0) != (b < 0))) {
+        return q - 1;
+    }
+    return q;
+}
+
+/// 标记容器 i 的子节点要重排（连带把各级祖先标成“子树里有要重排的”）。
+export function flexDirty(items: List<Ref<FlexItem>>, i: int): void {
+    const it = listGet(items, i);
+    it.stale = true;
+    let p: int = it.parent;
+    while (p >= 0) {
+        const a = listGet(items, p);
+        if (a.below) {
+            return;
+        }
+        a.below = true;
+        p = a.parent;
+    }
+}
+
+/// 按可见子节点重算容器 i 的内容尺寸（子节点的假想尺寸加外边距，主轴求和加间距，交叉轴取最大，再加内边距）。
+export function flexContent(items: List<Ref<FlexItem>>, i: int): void {
+    const it = listGet(items, i);
+    const is_row: bool = it.direction == DIR_ROW;
+    let sum: int = 0;
+    let most: int = 0;
+    let n: int = 0;
+    let k: int = it.first;
+    while (k >= 0) {
+        const kid = listGet(items, k);
+        k = kid.next;
+        if (kid.hidden) {
+            continue;
+        }
+        let kw: int = kid.sw;
+        if (kw < 0) {
+            kw = kid.cw;
+        }
+        let kh: int = kid.sh;
+        if (kh < 0) {
+            kh = kid.ch;
+        }
+        if (is_row) {
+            if (kid.basis >= 0) {
+                kw = kid.basis;
+            }
+        } else if (kid.basis >= 0) {
+            kh = kid.basis;
+        }
+        if (kw > kid.max_w) {
+            kw = kid.max_w;
+        }
+        if (kw < kid.min_w) {
+            kw = kid.min_w;
+        }
+        if (kh > kid.max_h) {
+            kh = kid.max_h;
+        }
+        if (kh < kid.min_h) {
+            kh = kid.min_h;
+        }
+        kw = kw + kid.ml + kid.mr;
+        kh = kh + kid.mt + kid.mb;
+        if (is_row) {
+            sum = sum + kw;
+            if (kh > most) {
+                most = kh;
+            }
+        } else {
+            sum = sum + kh;
+            if (kw > most) {
+                most = kw;
+            }
+        }
+        n = n + 1;
+    }
+    if (n > 1) {
+        sum = sum + it.gap * (n - 1);
+    }
+    if (is_row) {
+        it.cw = sum + it.pl + it.pr;
+        it.ch = most + it.pt + it.pb;
+    } else {
+        it.cw = most + it.pl + it.pr;
+        it.ch = sum + it.pt + it.pb;
+    }
+}
+
+/// 节点 i 的内容尺寸变了（新值已写进 cw、ch；dw、dh 说明哪个方向变了）：父容器的布局用得到这个尺寸时标记它重排，
+/// 并逐级重算祖先容器的内容尺寸，直到不再变化。根的盒子恒为视口，不用算它的内容尺寸。
+export function flexContentChanged(items: List<Ref<FlexItem>>, i: int, dw: bool, dh: bool): void {
+    let c: int = i;
+    let cw_changed: bool = dw;
+    let ch_changed: bool = dh;
+    while (cw_changed || ch_changed) {
+        const it = listGet(items, c);
+        const p: int = it.parent;
+        if (p < 0 || it.hidden) {
+            return;
+        }
+        const pi = listGet(items, p);
+        const p_row: bool = pi.direction == DIR_ROW;
+        let main_changed: bool = ch_changed;
+        let cross_changed: bool = cw_changed;
+        let main_auto: bool = it.sh < 0;
+        let cross_auto: bool = it.sw < 0;
+        if (p_row) {
+            main_changed = cw_changed;
+            cross_changed = ch_changed;
+            main_auto = it.sw < 0;
+            cross_auto = it.sh < 0;
+        }
+        let used: bool = main_changed && main_auto && it.basis < 0;
+        if (cross_changed && cross_auto) {
+            let align: int = pi.align_items;
+            if (it.align_self >= 0) {
+                align = it.align_self;
+            }
+            if (align != ALIGN_STRETCH) {
+                used = true;
+            }
+        }
+        if (used) {
+            flexDirty(items, p);
+        }
+        if (pi.parent < 0) {
+            return;
+        }
+        const old_w: int = pi.cw;
+        const old_h: int = pi.ch;
+        flexContent(items, p);
+        cw_changed = pi.cw != old_w;
+        ch_changed = pi.ch != old_h;
+        c = p;
+    }
+}
+
+/// 显示或隐藏节点 i（连同子树）：父容器重排，祖先的内容尺寸跟着重算；刚显示的子树整棵重排。
+export function flexSetHidden(items: List<Ref<FlexItem>>, i: int, hidden: bool): void {
+    const it = listGet(items, i);
+    if (it.hidden == hidden) {
+        return;
+    }
+    it.hidden = hidden;
+    if (!hidden) {
+        it.fresh = true;
+    }
+    const p: int = it.parent;
+    if (p < 0) {
+        return;
+    }
+    flexDirty(items, p);
+    const pi = listGet(items, p);
+    if (pi.parent < 0) {
+        return;
+    }
+    const old_w: int = pi.cw;
+    const old_h: int = pi.ch;
+    flexContent(items, p);
+    flexContentChanged(items, p, pi.cw != old_w, pi.ch != old_h);
+}
+
+/// 挂载后调一次：自下而上算出所有容器的内容尺寸（叶子的内容尺寸由调用方先填好）。
+export function flexInit(items: List<Ref<FlexItem>>): void {
+    let i: int = listLen(items) - 1;
+    while (i >= 0) {
+        const it = listGet(items, i);
+        if (it.first >= 0) {
+            flexContent(items, i);
+        }
+        i = i - 1;
+    }
+}
+
+/// 布局：根的盒子为视口 (0, 0, vw, vh)；只重排标记过的容器与受其影响的子树。盒子（位置或尺寸）变了的节点下标
+/// 追加到 changed。
+export function flexLayout(items: List<Ref<FlexItem>>, vw: int, vh: int, changed: List<int>): void {
+    if (listLen(items) == 0) {
+        return;
+    }
+    const root = listGet(items, 0);
+    if (root.w != vw || root.h != vh || root.x != 0 || root.y != 0) {
+        root.x = 0;
+        root.y = 0;
+        root.w = vw;
+        root.h = vh;
+        root.stale = true;
+        listPush(changed, 0);
+    }
+    layoutNode(items, 0, false, changed);
+}
+
+// 子树整体平移（盒子尺寸没变、位置变了）。
+function shiftKids(items: List<Ref<FlexItem>>, i: int, end: int, dx: int, dy: int, changed: List<int>): void {
+    let k: int = i + 1;
+    while (k < end) {
+        const d = listGet(items, k);
+        if (d.hidden) {
+            k = d.end;
+            continue;
+        }
+        d.x = d.x + dx;
+        d.y = d.y + dy;
+        listPush(changed, k);
+        k = k + 1;
+    }
+}
+
+function layoutNode(items: List<Ref<FlexItem>>, i: int, force: bool, changed: List<int>): void {
+    const it = listGet(items, i);
+    const all: bool = force || it.fresh;
+    const redo: bool = all || it.stale;
+    const deeper: bool = it.below;
+    it.fresh = false;
+    it.stale = false;
+    it.below = false;
+    if (it.first < 0) {
+        return;
+    }
+    if (redo) {
+        layoutKids(items, it, changed);
+    }
+    if (!redo && !deeper) {
+        return;
+    }
+    let k: int = it.first;
+    while (k >= 0) {
+        const kid = listGet(items, k);
+        const at: int = k;
+        k = kid.next;
+        if (kid.hidden) {
+            continue;
+        }
+        if (all || kid.fresh || kid.stale || kid.below) {
+            layoutNode(items, at, all, changed);
+        }
+    }
+}
+
+// 一层 flex：按容器 c 的盒子排它的可见子节点。阶段同 gui/layout 的 layoutChildren：收集假想尺寸 → 弹性长度
+// （违例项冻结后重分配，直到稳定）→ 主轴定位 → 交叉轴 → 写盒子。
+function layoutKids(items: List<Ref<FlexItem>>, c: Ref<FlexItem>, changed: List<int>): void {
+    const is_row: bool = c.direction == DIR_ROW;
+    const gap: int = c.gap;
+    let main_content: int = c.h - c.pt - c.pb;
+    let cross_content: int = c.w - c.pl - c.pr;
+    let origin_main: int = c.y + c.pt;
+    let origin_cross: int = c.x + c.pl;
+    if (is_row) {
+        main_content = c.w - c.pl - c.pr;
+        cross_content = c.h - c.pt - c.pb;
+        origin_main = c.x + c.pl;
+        origin_cross = c.y + c.pt;
+    }
+    // —— 收集 ——
+    let n: int = 0;
+    let total_margins: int = 0;
+    let k: int = c.first;
+    while (k >= 0) {
+        const kid = listGet(items, k);
+        k = kid.next;
+        if (kid.hidden) {
+            continue;
+        }
+        let dim: int = kid.sh;
+        let content: int = kid.ch;
+        let lo: int = kid.min_h;
+        if (is_row) {
+            dim = kid.sw;
+            content = kid.cw;
+            lo = kid.min_w;
+            total_margins = total_margins + kid.ml + kid.mr;
+        } else {
+            total_margins = total_margins + kid.mt + kid.mb;
+        }
+        let base: int = kid.basis;
+        if (base < 0) {
+            base = dim;
+            if (base < 0) {
+                base = content;
+                if (content > lo) {
+                    lo = content;
+                }
+            }
+        }
+        kid.base = base;
+        kid.target = base;
+        kid.frozen = false;
+        kid.lo = lo;
+        n = n + 1;
+    }
+    if (n == 0) {
+        return;
+    }
+    const total_gap: int = gap * (n - 1);
+    // —— 弹性长度 ——
+    let looping: bool = true;
+    while (looping) {
+        let sum_frozen: int = 0;
+        let sum_bases: int = 0;
+        let total_grow: int = 0;
+        let total_shrink: int = 0;
+        k = c.first;
+        while (k >= 0) {
+            const kid = listGet(items, k);
+            k = kid.next;
+            if (kid.hidden) {
+                continue;
+            }
+            if (kid.frozen) {
+                sum_frozen = sum_frozen + kid.target;
+            } else {
+                const b: int = kid.base;
+                sum_bases = sum_bases + b;
+                total_grow = total_grow + kid.grow;
+                if (b > 0) {
+                    total_shrink = total_shrink + kid.shrink * b;
+                } else {
+                    total_shrink = total_shrink + kid.shrink;
+                }
+            }
+        }
+        const free: int = main_content - total_gap - total_margins - sum_frozen - sum_bases;
+        if (free >= 0) {
+            let distributed: int = 0;
+            if (total_grow > 0 && free > 0) {
+                k = c.first;
+                while (k >= 0) {
+                    const kid = listGet(items, k);
+                    k = kid.next;
+                    if (kid.hidden || kid.frozen) {
+                        continue;
+                    }
+                    if (kid.grow > 0) {
+                        const share: int = divFloor(free * kid.grow, total_grow);
+                        kid.target = kid.base + share;
+                        distributed = distributed + share;
+                    }
+                }
+            } else {
+                k = c.first;
+                while (k >= 0) {
+                    const kid = listGet(items, k);
+                    k = kid.next;
+                    if (!kid.hidden && !kid.frozen && kid.grow > 0 && total_grow > 0) {
+                        kid.target = kid.base;
+                    }
+                }
+            }
+            let rem: int = free - distributed;
+            k = c.first;
+            while (k >= 0 && rem > 0) {
+                const kid = listGet(items, k);
+                k = kid.next;
+                if (!kid.hidden && !kid.frozen && kid.grow > 0) {
+                    kid.target = kid.target + 1;
+                    rem = rem - 1;
+                }
+            }
+        } else {
+            const deficit: int = -free;
+            let distributed: int = 0;
+            if (total_shrink > 0) {
+                k = c.first;
+                while (k >= 0) {
+                    const kid = listGet(items, k);
+                    k = kid.next;
+                    if (kid.hidden || kid.frozen) {
+                        continue;
+                    }
+                    let wt: int = kid.shrink;
+                    if (kid.base > 0) {
+                        wt = kid.shrink * kid.base;
+                    }
+                    let share: int = 0;
+                    if (wt > 0) {
+                        share = divFloor(deficit * wt, total_shrink);
+                    }
+                    kid.target = kid.base - share;
+                    distributed = distributed + share;
+                }
+            }
+            let rem: int = deficit - distributed;
+            k = c.first;
+            while (k >= 0 && rem > 0) {
+                const kid = listGet(items, k);
+                k = kid.next;
+                if (!kid.hidden && !kid.frozen) {
+                    kid.target = kid.target - 1;
+                    rem = rem - 1;
+                }
+            }
+        }
+        looping = false;
+        k = c.first;
+        while (k >= 0) {
+            const kid = listGet(items, k);
+            k = kid.next;
+            if (kid.hidden || kid.frozen) {
+                continue;
+            }
+            let hi: int = kid.max_h;
+            if (is_row) {
+                hi = kid.max_w;
+            }
+            let v: int = kid.target;
+            if (v > hi) {
+                v = hi;
+            }
+            if (v < kid.lo) {
+                v = kid.lo;
+            }
+            if (v != kid.target) {
+                kid.target = v;
+                kid.frozen = true;
+                looping = true;
+            }
+        }
+    }
+    // —— 主轴定位 ——
+    let used: int = total_gap + total_margins;
+    k = c.first;
+    while (k >= 0) {
+        const kid = listGet(items, k);
+        k = kid.next;
+        if (!kid.hidden) {
+            used = used + kid.target;
+        }
+    }
+    const free_main: int = main_content - used;
+    let cursor: int = origin_main;
+    let between: int = 0;
+    let between_rem: int = 0;
+    if (c.justify == JUSTIFY_FLEX_END) {
+        cursor = cursor + free_main;
+    } else if (c.justify == JUSTIFY_CENTER) {
+        cursor = cursor + divFloor(free_main, 2);
+    } else if (c.justify == JUSTIFY_SPACE_BETWEEN && n > 1) {
+        between = divFloor(free_main, n - 1);
+        between_rem = free_main - between * (n - 1);
+    }
+    // —— 交叉轴与写盒子 ——
+    const align_items: int = c.align_items;
+    let seen: int = 0;
+    k = c.first;
+    while (k >= 0) {
+        const kid = listGet(items, k);
+        const at: int = k;
+        k = kid.next;
+        if (kid.hidden) {
+            continue;
+        }
+        let m_main_before: int = kid.mt;
+        let m_main_after: int = kid.mb;
+        let m_before: int = kid.ml;
+        let m_after: int = kid.mr;
+        let cross_dim: int = kid.sw;
+        let cross_fill: int = kid.cw;
+        let c_lo: int = kid.min_w;
+        let c_hi: int = kid.max_w;
+        if (is_row) {
+            m_main_before = kid.ml;
+            m_main_after = kid.mr;
+            m_before = kid.mt;
+            m_after = kid.mb;
+            cross_dim = kid.sh;
+            cross_fill = kid.ch;
+            c_lo = kid.min_h;
+            c_hi = kid.max_h;
+        }
+        cursor = cursor + m_main_before;
+        const pos: int = cursor;
+        cursor = cursor + kid.target + m_main_after;
+        seen = seen + 1;
+        if (seen < n) {
+            cursor = cursor + gap + between;
+            if (between_rem > 0) {
+                cursor = cursor + 1;
+                between_rem = between_rem - 1;
+            }
+        }
+        let align: int = align_items;
+        if (kid.align_self >= 0) {
+            align = kid.align_self;
+        }
+        let cs: int = cross_dim;
+        if (cs < 0) {
+            if (align == ALIGN_STRETCH) {
+                cs = cross_content - m_before - m_after;
+                if (cs > c_hi) {
+                    cs = c_hi;
+                }
+                if (cs < c_lo) {
+                    cs = c_lo;
+                }
+            } else {
+                cs = cross_fill;
+            }
+        }
+        let cp: int = origin_cross + m_before;
+        if (align == ALIGN_FLEX_END) {
+            cp = origin_cross + cross_content - m_after - cs;
+        } else if (align == ALIGN_CENTER) {
+            cp = origin_cross + divFloor(cross_content - m_before - m_after - cs, 2);
+        }
+        let bx: int = cp;
+        let by: int = pos;
+        let bw: int = cs;
+        let bh: int = kid.target;
+        if (is_row) {
+            bx = pos;
+            by = cp;
+            bw = kid.target;
+            bh = cs;
+        }
+        if (bw != kid.w || bh != kid.h) {
+            kid.x = bx;
+            kid.y = by;
+            kid.w = bw;
+            kid.h = bh;
+            kid.stale = true;
+            listPush(changed, at);
+        } else if (bx != kid.x || by != kid.y) {
+            const dx: int = bx - kid.x;
+            const dy: int = by - kid.y;
+            kid.x = bx;
+            kid.y = by;
+            listPush(changed, at);
+            if (!kid.fresh) {
+                shiftKids(items, at, kid.end, dx, dy, changed);
+            }
+        }
+    }
+}

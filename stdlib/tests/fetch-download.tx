@@ -1,0 +1,823 @@
+// std/fetch_download：下载到文件与断点续传。服务端是本文件里的原样套接字小服务（按 Site 的设置回应：认 Range 与 If-Range、可分块、可在
+// 正文中途断开或停住、可故意回错的范围），异步用例与客户端跑在同一个线程里，阻塞版用例把服务端放到另一个线程。只用 127.0.0.1，端口取 0。
+// 覆盖：整文件下载、断线后续传、取消后续传、服务器不支持范围、ETag 变了、总长变了、416、Content-Range 与请求不符或比请求的短、
+// Content-Length 与范围对不上、正文超过或不足声明的长度、分块编码、跳转后续传、没有进展的时限、期望长度与校验钩子、没有验证符的资源、损坏的续传记录、文件锁。
+// 运行：taixu test tests/fetch-download.tx
+import { FetchDownloadOptions, FetchDownloadResult, fetchDownload, fetchDownloadAsync, fetchDownloadDefaults } from "std/fetch_download";
+import { fetchOpen, fetchRead, fetchClose, fetchDefaults } from "std/fetch";
+import { HttpHeader, httpHeaderText } from "std/http_wire";
+import { listenTcp, accept, read, writeAll, close, tcpListenerClose, tcpListenerAddr, tcpListenerDetach, adoptListener, TcpListener, TcpConn } from "std/net";
+import { fileOpen, fileRead, fileWrite, fileClose, fileTryLock, FILE_READ, FILE_WRITE, FILE_READ_WRITE, FILE_LOCK_EXCLUSIVE } from "std/file";
+import { fsExists, fsMkdirs, fsRemove, statSize, readDir } from "std/fs";
+import { sha256SumHex } from "std/hash";
+import { parseInt } from "std/strconv";
+
+// ---- 服务端 ----
+
+struct Site {
+    data: Bytes,
+    etag: string,
+    modified: string,
+    // normal：认 Range 与 If-Range；norange：一律回 200；chunked：同 normal，但正文分块、不给长度；shifted：206 的起点比请求的多 1；
+    // ignore-if-range：不看 If-Range，有 Range 就回 206；overrun：206 不给 Content-Length，正文比 Content-Range 多 5 字节；
+    // shortrange：206 只给所请求范围的前 50000 字节；mismatch：206 的 Content-Length 比 Content-Range 的范围多 10；
+    // gzip：声明 Content-Encoding: gzip；missing：回 404。
+    mode: string,
+    // 正文发出这么多字节后关闭连接（-1 不断）。
+    cut: int,
+    // 正文发出这么多字节后停住，等客户端关闭连接（-1 不停）。
+    hold: int,
+    // 非空时每个连接依次取一项作为这个连接的 cut／hold（阻塞版用例：服务端在另一个线程里，没法中途改设置）。
+    cutPlan: List<int>,
+    holdPlan: List<int>,
+    // 每个请求记一条 "<路径> <Range> <If-Range>"，没有的头记 "-"。
+    requests: List<string>,
+}
+
+function site(data: Bytes): Ref<Site> {
+    return new Site { data: data, etag: "\"v1\"", modified: "Thu, 01 Jan 2026 00:00:00 GMT", mode: "normal", cut: -1, hold: -1, cutPlan: listNew(), holdPlan: listNew(),
+        requests: listNew() };
+}
+
+// 可核对的内容：第 i 字节由 i 与 seed 决定。
+function pattern(n: int, seed: int): Bytes {
+    const b = bytesNew(n);
+    let i = 0;
+    while (i < n) { bytesSet(b, i, (i * 7 + i / 251 + seed) % 256); i = i + 1; }
+    return b;
+}
+
+function lower(s: string): string {
+    const b = bytesFromStr(s);
+    let i = 0;
+    while (i < bytesLen(b)) {
+        const c = bytesGet(b, i) ?? 0;
+        if (c >= 65 && c <= 90) { bytesSet(b, i, c + 32); }
+        i = i + 1;
+    }
+    return bytesToStr(b) catch "";
+}
+
+// 请求头文本里某个头的取值；没有为 "-"。
+function headerOf(raw: string, name: string): string {
+    for (line in strSplit(raw, "\r\n")) {
+        const colon = strFind(line, ":");
+        if (colon > 0 && lower(strSlice(line, 0, colon)) == name) {
+            let v = strSlice(line, colon + 1, len(line));
+            while (len(v) > 0 && byteAt(v, 0) == 32) { v = strSlice(v, 1, len(v)); }
+            return v;
+        }
+    }
+    return "-";
+}
+
+function hex(n: int): string {
+    const digits = "0123456789abcdef";
+    let value = n;
+    let out = "";
+    while (value > 0) { const d = value & 15; out = strSlice(digits, d, d + 1) + out; value = value / 16; }
+    if (len(out) == 0) { return "0"; }
+    return out;
+}
+
+// 回应一个连接。
+async function answer(c: TcpConn, s: Ref<Site>): void {
+    defer { close(c); }
+    let raw = "";
+    while (strFind(raw, "\r\n\r\n") < 0) {
+        const part = (await read(c, 4096, 0)) catch (e) { return; };
+        if (bytesLen(part) == 0) { return; }
+        raw = raw + (bytesToStr(part) catch "");
+    }
+    const sp = strFind(raw, " ");
+    const rest = strSlice(raw, sp + 1, len(raw));
+    const path = strSlice(rest, 0, strFind(rest, " "));
+    const range = headerOf(raw, "range");
+    const ifRange = headerOf(raw, "if-range");
+    listPush(s.requests, path + " " + range + " " + ifRange);
+    let cut = s.cut;
+    let hold = s.hold;
+    if (listLen(s.cutPlan) > 0) { cut = listGet(s.cutPlan, 0); listRemoveAt(s.cutPlan, 0); }
+    if (listLen(s.holdPlan) > 0) { hold = listGet(s.holdPlan, 0); listRemoveAt(s.holdPlan, 0); }
+    if (path == "/moved") {
+        (await writeAll(c, bytesFromStr("HTTP/1.1 302 Found\r\nLocation: /file\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"), 0)) catch (e) {};
+        return;
+    }
+    if (s.mode == "missing" || headerOf(raw, "accept-encoding") != "identity") {
+        (await writeAll(c, bytesFromStr("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"), 0)) catch (e) {};
+        return;
+    }
+    const size = bytesLen(s.data);
+    let from = 0;
+    let partial = false;
+    if (s.mode != "norange" && strFind(range, "bytes=") == 0 && strFind(range, "-") == len(range) - 1) {
+        for (ch in strSlice(range, 6, len(range) - 1)) { from = from * 10 + (ch - '0'); }
+        partial = ifRange == "-" || ifRange == s.etag || ifRange == s.modified || s.mode == "ignore-if-range";
+        if (!partial) { from = 0; }
+    }
+    if (partial && from >= size) {
+        (await writeAll(c, bytesFromStr("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */" + toStr(size) + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"), 0)) catch (e) {};
+        return;
+    }
+    let head = "HTTP/1.1 200 OK\r\n";
+    let last = size - 1;
+    if (partial) {
+        let first = from;
+        if (s.mode == "shifted") { first = from + 1; }
+        if (s.mode == "shortrange" && from + 50000 < size) { last = from + 49999; }
+        head = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes " + toStr(first) + "-" + toStr(last) + "/" + toStr(size) + "\r\n";
+    }
+    if (len(s.etag) > 0) { head = head + "ETag: " + s.etag + "\r\n"; }
+    if (len(s.modified) > 0) { head = head + "Last-Modified: " + s.modified + "\r\n"; }
+    if (s.mode != "norange") { head = head + "Accept-Ranges: bytes\r\n"; }
+    if (s.mode == "gzip") { head = head + "Content-Encoding: gzip\r\n"; }
+    const body = bytesSlice(s.data, from, last + 1 - from);
+    if (s.mode == "overrun") { bytesAppend(body, bytesFromStr("EXTRA")); }
+    const chunked = s.mode == "chunked";
+    if (chunked) { head = head + "Transfer-Encoding: chunked\r\n"; }
+    else if (s.mode == "mismatch") { head = head + "Content-Length: " + toStr(bytesLen(body) + 10) + "\r\n"; }
+    else if (s.mode != "overrun") { head = head + "Content-Length: " + toStr(bytesLen(body)) + "\r\n"; }
+    (await writeAll(c, bytesFromStr(head + "Connection: close\r\n\r\n"), 0)) catch (e) { return; };
+    let sent = 0;
+    while (sent < bytesLen(body)) {
+        if (cut >= 0 && sent >= cut) { return; }
+        if (hold >= 0 && sent >= hold) {
+            const waited = (await read(c, 1, 0)) catch bytesNew(0);
+            return;
+        }
+        let n = bytesLen(body) - sent;
+        if (n > 4096) { n = 4096; }
+        if (cut >= 0 && n > cut - sent) { n = cut - sent; }
+        if (hold >= 0 && n > hold - sent) { n = hold - sent; }
+        const piece = bytesSlice(body, sent, n);
+        if (chunked) {
+            const framed = bytesFromStr(hex(n) + "\r\n");
+            bytesAppend(framed, piece);
+            bytesAppend(framed, bytesFromStr("\r\n"));
+            (await writeAll(c, framed, 0)) catch (e) { return; };
+        } else {
+            (await writeAll(c, piece, 0)) catch (e) { return; };
+        }
+        sent = sent + n;
+    }
+    if (cut >= 0 && sent >= cut) { return; }
+    if (chunked) { (await writeAll(c, bytesFromStr("0\r\n\r\n"), 0)) catch (e) {}; }
+}
+
+// 一直接受连接，直到任务被取消；count ≥ 0 时服务这么多个连接后结束。
+async function serve(l: TcpListener, s: Ref<Site>, count: int): int {
+    let n = 0;
+    while (count < 0 || n < count) {
+        const c = (await accept(l, 0)) catch (e) { return n; };
+        n = n + 1;
+        (await answer(c, s)) catch (e) {};
+    }
+    return n;
+}
+
+// ---- 文件与目录 ----
+
+function freshDir(dir: string): void {
+    cleanDir(dir);
+    fsMkdirs(dir) catch panic("建临时目录失败：" + dir);
+}
+
+function cleanDir(dir: string): void {
+    if (!fsExists(dir)) { return; }
+    const names = readDir(dir) catch panic("列目录失败：" + dir);
+    for (n in names) { fsRemove(dir + "/" + n) catch panic("删除失败：" + n); }
+    fsRemove(dir) catch panic("删除临时目录失败：" + dir);
+}
+
+function slurp(path: string): Bytes {
+    const f = fileOpen(path, FILE_READ) catch panic("打不开：" + path);
+    const out = bytesNew(0);
+    while (true) {
+        const b = fileRead(f, 65536) catch panic("读失败：" + path);
+        if (bytesLen(b) == 0) { break; }
+        bytesAppend(out, b);
+    }
+    fileClose(f);
+    return out;
+}
+
+function put(path: string, data: Bytes): void {
+    const f = fileOpen(path, FILE_WRITE) catch panic("打不开：" + path);
+    fileWrite(f, data) catch panic("写失败：" + path);
+    fileClose(f);
+}
+
+function same(a: Bytes, b: Bytes): bool {
+    if (bytesLen(a) != bytesLen(b)) { return false; }
+    let i = 0;
+    while (i < bytesLen(a)) {
+        if ((bytesGet(a, i) ?? -1) != (bytesGet(b, i) ?? -2)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+function sizeOf(path: string): int {
+    if (!fsExists(path)) { return -1; }
+    return statSize(path) catch -1;
+}
+
+// 续传记录里的一项（"committed"、"total"、"etag" 等）；没有记录为 "<none>"。
+function metaField(path: string, key: string): string {
+    if (!fsExists(path + ".part.meta")) { return "<none>"; }
+    const text = bytesToStr(slurp(path + ".part.meta")) catch "";
+    for (line in strSplit(text, "\n")) {
+        if (strFind(line, key + " ") == 0) { return strSlice(line, len(key) + 1, len(line)); }
+    }
+    return "<missing>";
+}
+
+// path 旁没有留下任何临时文件。
+function clean(path: string): bool {
+    return !fsExists(path + ".part") && !fsExists(path + ".part.meta") && !fsExists(path + ".part.meta.tmp");
+}
+
+// ---- 客户端 ----
+
+struct Seen { received: int, total: int, calls: int, first: int }
+
+function options(seen: Ref<Seen>): FetchDownloadOptions {
+    let o = fetchDownloadDefaults();
+    o.timeoutMs = 30000;
+    o.stallMs = 10000;
+    o.checkpointBytes = 65536;
+    o.progress = (received: int, total: int): void => {
+        if (seen.calls == 0) { seen.first = received; }
+        seen.received = received;
+        seen.total = total;
+        seen.calls = seen.calls + 1;
+    };
+    return o;
+}
+
+function watcher(): Ref<Seen> { return new Seen { received: -1, total: -2, calls: 0, first: -1 }; }
+
+// 下载并把结果写成一行："ok <状态码> from=<续起处> restarted=<真假> len=<长度> redirects=<次数>" 或 "error: <信息>"。
+async function get(url: string, path: string, o: FetchDownloadOptions): string {
+    const r = (await fetchDownloadAsync(url, path, o)) catch (e) { return "error: " + e.message; };
+    return "ok " + toStr(r.status) + " from=" + toStr(r.resumedFrom) + " restarted=" + toStr(r.restarted) + " len=" + toStr(r.length) + " redirects=" + toStr(r.redirects);
+}
+
+function getSync(url: string, path: string, o: FetchDownloadOptions, cancelled: () => bool): string {
+    const r = fetchDownload(url, path, o, cancelled) catch (e) { return "error: " + e.message; };
+    return "ok " + toStr(r.status) + " from=" + toStr(r.resumedFrom) + " restarted=" + toStr(r.restarted) + " len=" + toStr(r.length) + " redirects=" + toStr(r.redirects);
+}
+
+function failed(line: string, needle: string): bool {
+    return strFind(line, "error: ") == 0 && strFind(line, needle) >= 0;
+}
+
+test "下载：整个文件，覆盖已有文件，不留临时文件" {
+    const dir = "taixu-dl-whole.tmp";
+    freshDir(dir);
+    const data = pattern(300000, 1);
+    const s = site(data);
+    const l = (await listenTcp("127.0.0.1:0", 8)) catch (e) { panic(e.message); };
+    const server = serve(l, s, -1);
+    const url = "http://127.0.0.1:" + toStr(tcpListenerAddr(l).port) + "/file";
+    const path = dir + "/a.bin";
+    put(path, bytesFromStr("旧内容"));
+    const seen = watcher();
+    const line = (await get(url, path, options(seen))) catch "?";
+    assert(line == "ok 200 from=0 restarted=false len=300000 redirects=0", "结果：" + line);
+    assert(same(slurp(path), data), "内容一致");
+    assert(clean(path), "没有留下临时文件");
+    assert(seen.first == 0 && seen.received == 300000 && seen.total == 300000 && seen.calls > 2, "进度从 0 到总长");
+    assert(listLen(s.requests) == 1 && listGet(s.requests, 0) == "/file - -", "第一次请求不带 Range");
+    // 空文件。
+    s.data = bytesNew(0);
+    const empty = (await get(url, dir + "/empty.bin", options(watcher()))) catch "?";
+    assert(empty == "ok 200 from=0 restarted=false len=0 redirects=0" && sizeOf(dir + "/empty.bin") == 0, "空文件：" + empty);
+    taskCancel(server);
+    tcpListenerClose(l);
+    cleanDir(dir);
+}
+
+test "下载：断线后续传，用 Range 与 If-Range 接着写" {
+    const dir = "taixu-dl-resume.tmp";
+    freshDir(dir);
+    const data = pattern(300000, 2);
+    const s = site(data);
+    const l = (await listenTcp("127.0.0.1:0", 8)) catch (e) { panic(e.message); };
+    const server = serve(l, s, -1);
+    const url = "http://127.0.0.1:" + toStr(tcpListenerAddr(l).port) + "/file";
+    const path = dir + "/a.bin";
+    s.cut = 100000;
+    const first = (await get(url, path, options(watcher()))) catch "?";
+    assert(failed(first, ""), "中途断开是错误：" + first);
+    assert(!fsExists(path), "目标文件没有出现");
+    assert(sizeOf(path + ".part") == 100000 && metaField(path, "committed") == "100000", "已收到的部分与记录留下");
+    assert(metaField(path, "total") == "300000" && metaField(path, "etag") == "\"v1\"", "记录了总长与 ETag");
+    // 再断一次：续起处累加。
+    s.cut = 50000;
+    const second = (await get(url, path, options(watcher()))) catch "?";
+    assert(failed(second, "") && metaField(path, "committed") == "150000", "第二次断开后记录到 150000：" + second);
+    s.cut = -1;
+    const seen = watcher();
+    const third = (await get(url, path, options(seen))) catch "?";
+    assert(third == "ok 206 from=150000 restarted=false len=300000 redirects=0", "续传完成：" + third);
+    assert(same(slurp(path), data) && clean(path), "内容一致，临时文件已清");
+    assert(seen.first == 150000 && seen.received == 300000 && seen.total == 300000, "进度从续起处开始");
+    assert(listGet(s.requests, 1) == "/file bytes=100000- \"v1\"" && listGet(s.requests, 2) == "/file bytes=150000- \"v1\"", "续传请求带 Range 与 If-Range");
+    taskCancel(server);
+    tcpListenerClose(l);
+    cleanDir(dir);
+}
+
+test "下载：只有 Last-Modified 时用它续传；没有验证符的资源不续传" {
+    const dir = "taixu-dl-validators.tmp";
+    freshDir(dir);
+    const data = pattern(200000, 3);
+    const s = site(data);
+    const l = (await listenTcp("127.0.0.1:0", 8)) catch (e) { panic(e.message); };
+    const server = serve(l, s, -1);
+    const url = "http://127.0.0.1:" + toStr(tcpListenerAddr(l).port) + "/file";
+    const path = dir + "/a.bin";
+    s.etag = "W/\"weak\"";
+    s.cut = 70000;
+    assert(failed((await get(url, path, options(watcher()))) catch "?", ""), "断开");
+    s.cut = -1;
+    const line = (await get(url, path, options(watcher()))) catch "?";
+    assert(line == "ok 206 from=70000 restarted=false len=200000 redirects=0", "按 Last-Modified 续传：" + line);
+    assert(listGet(s.requests, 1) == "/file bytes=70000- Thu, 01 Jan 2026 00:00:00 GMT", "If-Range 是日期");
+    assert(same(slurp(path), data), "内容一致");
+    // 没有验证符：断开后不留临时文件，下次从头。
+    const other = dir + "/b.bin";
+    s.etag = "";
+    s.modified = "";
+    s.cut = 70000;
+    assert(failed((await get(url, other, options(watcher()))) catch "?", ""), "断开");
+    assert(clean(other) && !fsExists(other), "不能续传的资源不留临时文件");
+    s.cut = -1;
+    const again = (await get(url, other, options(watcher()))) catch "?";
+    assert(again == "ok 200 from=0 restarted=false len=200000 redirects=0" && same(slurp(other), data), "从头下载：" + again);
+    assert(listGet(s.requests, listLen(s.requests) - 1) == "/file - -", "没有带 Range");
+    taskCancel(server);
+    tcpListenerClose(l);
+    cleanDir(dir);
+}
+
+test "下载：服务器不支持范围、ETag 变了、总长变了，都从头重来" {
+    const dir = "taixu-dl-restart.tmp";
+    freshDir(dir);
+    const old = pattern(300000, 4);
+    const fresh = pattern(260000, 5);
+    const s = site(old);
+    const l = (await listenTcp("127.0.0.1:0", 8)) catch (e) { panic(e.message); };
+    const server = serve(l, s, -1);
+    const url = "http://127.0.0.1:" + toStr(tcpListenerAddr(l).port) + "/file";
+    // 一、服务器不支持范围：续传请求得到 200，就用这次的正文从头写。
+    const a = dir + "/a.bin";
+    s.mode = "norange";
+    s.cut = 100000;
+    assert(failed((await get(url, a, options(watcher()))) catch "?", "") && metaField(a, "committed") == "100000", "断开并留下记录");
+    s.cut = -1;
+    const seenA = watcher();
+    const lineA = (await get(url, a, options(seenA))) catch "?";
+    assert(lineA == "ok 200 from=0 restarted=true len=300000 redirects=0", "不支持范围：" + lineA);
+    assert(same(slurp(a), old) && clean(a) && seenA.first == 0, "内容一致，进度从 0 开始");
+    assert(listLen(s.requests) == 2 && listGet(s.requests, 1) == "/file bytes=100000- \"v1\"", "只多发了一次请求");
+    // 二、ETag 变了（服务器按 If-Range 回 200）。
+    const b = dir + "/b.bin";
+    s.mode = "normal";
+    s.cut = 100000;
+    assert(failed((await get(url, b, options(watcher()))) catch "?", ""), "断开");
+    s.cut = -1;
+    s.data = fresh;
+    s.etag = "\"v2\"";
+    const lineB = (await get(url, b, options(watcher()))) catch "?";
+    assert(lineB == "ok 200 from=0 restarted=true len=260000 redirects=0" && same(slurp(b), fresh) && clean(b), "ETag 变了：" + lineB);
+    // 三、ETag 变了而服务器不看 If-Range、照回 206：从回应里的 ETag 发现，丢掉已有部分，再发一次不带 Range 的请求。
+    const c = dir + "/c.bin";
+    s.data = old;
+    s.etag = "\"v1\"";
+    s.cut = 100000;
+    assert(failed((await get(url, c, options(watcher()))) catch "?", ""), "断开");
+    s.cut = -1;
+    s.mode = "ignore-if-range";
+    s.data = pattern(300000, 6);
+    s.etag = "\"v3\"";
+    const before = listLen(s.requests);
+    const lineC = (await get(url, c, options(watcher()))) catch "?";
+    assert(lineC == "ok 200 from=0 restarted=true len=300000 redirects=0" && same(slurp(c), pattern(300000, 6)) && clean(c), "206 里的 ETag 变了：" + lineC);
+    assert(listLen(s.requests) == before + 2 && listGet(s.requests, before + 1) == "/file - -", "重发的请求不带 Range");
+    // 四、总长变了而 ETag 没变：从 Content-Range 的总长发现。
+    const d = dir + "/d.bin";
+    s.mode = "normal";
+    s.data = old;
+    s.etag = "\"v1\"";
+    s.cut = 100000;
+    assert(failed((await get(url, d, options(watcher()))) catch "?", ""), "断开");
+    s.cut = -1;
+    s.data = pattern(310000, 7);
+    const lineD = (await get(url, d, options(watcher()))) catch "?";
+    assert(lineD == "ok 200 from=0 restarted=true len=310000 redirects=0" && same(slurp(d), pattern(310000, 7)) && clean(d), "总长变了：" + lineD);
+    taskCancel(server);
+    tcpListenerClose(l);
+    cleanDir(dir);
+}
+
+test "下载：416——已有部分就是整个文件则完成，否则从头重来" {
+    const dir = "taixu-dl-416.tmp";
+    freshDir(dir);
+    const data = pattern(200000, 8);
+    const s = site(data);
+    const l = (await listenTcp("127.0.0.1:0", 8)) catch (e) { panic(e.message); };
+    const server = serve(l, s, -1);
+    const url = "http://127.0.0.1:" + toStr(tcpListenerAddr(l).port) + "/file";
+    // 一、分块正文收全了、结束标记没到就断开：总长未知，记录里是全部字节；续传请求得到 416 `bytes */200000`，直接完成。
+    const a = dir + "/a.bin";
+    s.mode = "chunked";
+    s.cut = 200000;
+    assert(failed((await get(url, a, options(watcher()))) catch "?", ""), "结束标记前断开");
+    assert(metaField(a, "committed") == "200000" && metaField(a, "total") == "-1", "收全了但不知道总长");
+    s.mode = "normal";
+    s.cut = -1;
+    const lineA = (await get(url, a, options(watcher()))) catch "?";
+    assert(lineA == "ok 416 from=200000 restarted=false len=200000 redirects=0" && same(slurp(a), data) && clean(a), "416 且总长等于已有字节数：" + lineA);
+    // 二、文件变短了而 ETag 没变：416 的总长与已有字节数不同，从头重来。
+    const b = dir + "/b.bin";
+    s.cut = 150000;
+    assert(failed((await get(url, b, options(watcher()))) catch "?", ""), "断开");
+    s.cut = -1;
+    s.data = pattern(120000, 9);
+    const before = listLen(s.requests);
+    const lineB = (await get(url, b, options(watcher()))) catch "?";
+    assert(lineB == "ok 200 from=0 restarted=true len=120000 redirects=0" && same(slurp(b), pattern(120000, 9)) && clean(b), "416 后从头重来：" + lineB);
+    assert(listLen(s.requests) == before + 2, "416 之后再发一次");
+    taskCancel(server);
+    tcpListenerClose(l);
+    cleanDir(dir);
+}
+
+test "下载：Content-Range 与请求不符、正文超过声明的长度、内容编码，报错且已有部分保留" {
+    const dir = "taixu-dl-bad.tmp";
+    freshDir(dir);
+    const data = pattern(200000, 10);
+    const s = site(data);
+    const l = (await listenTcp("127.0.0.1:0", 8)) catch (e) { panic(e.message); };
+    const server = serve(l, s, -1);
+    const url = "http://127.0.0.1:" + toStr(tcpListenerAddr(l).port) + "/file";
+    const path = dir + "/a.bin";
+    s.cut = 80000;
+    assert(failed((await get(url, path, options(watcher()))) catch "?", ""), "断开");
+    s.cut = -1;
+    // 起点不符。
+    s.mode = "shifted";
+    const shifted = (await get(url, path, options(watcher()))) catch "?";
+    assert(failed(shifted, "Content-Range"), "起点不符是错误：" + shifted);
+    assert(sizeOf(path + ".part") == 80000 && metaField(path, "committed") == "80000" && !fsExists(path), "已有部分原样保留");
+    // 声明了内容编码。
+    s.mode = "gzip";
+    const coded = (await get(url, path, options(watcher()))) catch "?";
+    assert(failed(coded, "内容编码") && metaField(path, "committed") == "80000", "内容编码是错误：" + coded);
+    // Content-Length 与 Content-Range 的范围对不上。
+    s.mode = "mismatch";
+    const mismatch = (await get(url, path, options(watcher()))) catch "?";
+    assert(failed(mismatch, "Content-Length 与 Content-Range") && metaField(path, "committed") == "80000", "两个长度对不上是错误：" + mismatch);
+    // 只给了所请求范围的前一段：收下这一段并报错，再调一次接着要。
+    s.mode = "shortrange";
+    const short = (await get(url, path, options(watcher()))) catch "?";
+    assert(failed(short, "一部分") && metaField(path, "committed") == "130000" && !fsExists(path), "范围比请求的短：" + short);
+    // 正文比声明的多。
+    s.mode = "overrun";
+    const overrun = (await get(url, path, options(watcher()))) catch "?";
+    assert(failed(overrun, "超过服务器声明的长度"), "正文超长是错误：" + overrun);
+    assert(!fsExists(path) && fsExists(path + ".part"), "没有产生目标文件");
+    const kept = parseInt(metaField(path, "committed")) catch -1;
+    assert(kept >= 130000 && kept <= 200000 && sizeOf(path + ".part") == kept, "记录不超过声明的范围：" + toStr(kept));
+    assert(same(slurp(path + ".part"), bytesSlice(data, 0, kept)), "保留下来的都是声明范围内的字节");
+    // 服务器恢复正常后照常续完。
+    s.mode = "normal";
+    const line = (await get(url, path, options(watcher()))) catch "?";
+    if (kept < 200000) {
+        assert(line == "ok 206 from=" + toStr(kept) + " restarted=false len=200000 redirects=0", "续完：" + line);
+    } else {
+        assert(line == "ok 0 from=200000 restarted=false len=200000 redirects=0", "记录已完整，不联网：" + line);
+    }
+    assert(same(slurp(path), data) && clean(path), "内容一致");
+    // 404：不留任何东西。
+    s.mode = "missing";
+    const missing = (await get(url, dir + "/none.bin", options(watcher()))) catch "?";
+    assert(failed(missing, "HTTP 404") && !fsExists(dir + "/none.bin") && clean(dir + "/none.bin"), "404：" + missing);
+    taskCancel(server);
+    tcpListenerClose(l);
+    cleanDir(dir);
+}
+
+test "下载：分块编码，总长未知；断线后照样续传" {
+    const dir = "taixu-dl-chunked.tmp";
+    freshDir(dir);
+    const data = pattern(250000, 11);
+    const s = site(data);
+    s.mode = "chunked";
+    const l = (await listenTcp("127.0.0.1:0", 8)) catch (e) { panic(e.message); };
+    const server = serve(l, s, -1);
+    const url = "http://127.0.0.1:" + toStr(tcpListenerAddr(l).port) + "/file";
+    const path = dir + "/a.bin";
+    const seen = watcher();
+    const whole = (await get(url, path, options(seen))) catch "?";
+    assert(whole == "ok 200 from=0 restarted=false len=250000 redirects=0" && same(slurp(path), data) && clean(path), "分块整文件：" + whole);
+    assert(seen.total == 250000 && seen.received == 250000, "完成时给出总长");
+    const other = dir + "/b.bin";
+    s.cut = 90000;
+    const mid = watcher();
+    assert(failed((await get(url, other, options(mid))) catch "?", ""), "分块中途断开");
+    assert(mid.total == -1 && mid.received == 90000 && metaField(other, "committed") == "90000" && metaField(other, "total") == "-1", "总长未知时进度给 -1");
+    s.cut = -1;
+    const line = (await get(url, other, options(watcher()))) catch "?";
+    assert(line == "ok 206 from=90000 restarted=false len=250000 redirects=0" && same(slurp(other), data) && clean(other), "分块续传：" + line);
+    taskCancel(server);
+    tcpListenerClose(l);
+    cleanDir(dir);
+}
+
+test "下载：取消后续传，途中按 checkpointBytes 记录；没有进展的时限" {
+    const dir = "taixu-dl-cancel.tmp";
+    freshDir(dir);
+    const data = pattern(400000, 12);
+    const s = site(data);
+    const l = (await listenTcp("127.0.0.1:0", 8)) catch (e) { panic(e.message); };
+    const server = serve(l, s, -1);
+    const url = "http://127.0.0.1:" + toStr(tcpListenerAddr(l).port) + "/file";
+    const path = dir + "/a.bin";
+    s.hold = 250000;
+    const seen = watcher();
+    const job = get(url, path, options(seen));
+    let waited = 0;
+    while (seen.received < 250000 && waited < 5000) {
+        await sleepMs(2) catch (e) { panic(e.message); };
+        waited = waited + 1;
+    }
+    assert(seen.received == 250000, "服务端停住前收到 250000 字节");
+    const mid = parseInt(metaField(path, "committed")) catch -1;
+    assert(mid >= 65536 && mid <= 250000, "下载途中已有记录：" + toStr(mid));
+    taskCancel(job);
+    const cancelled = (await job) catch "cancelled";
+    assert(cancelled == "cancelled", "任务被取消");
+    assert(!fsExists(path) && sizeOf(path + ".part") == 250000 && metaField(path, "committed") == "250000", "取消时记下全部已收字节");
+    // 这次服务端再发 100000 字节后停住：stallMs 到期报“没有进展”，已收的仍可续。
+    s.hold = 100000;
+    let o = options(watcher());
+    o.stallMs = 300;
+    const stalled = (await get(url, path, o)) catch "?";
+    assert(failed(stalled, "没有进展"), "停住超过 stallMs：" + stalled);
+    assert(metaField(path, "committed") == "350000", "停住前收到的也记下了");
+    s.hold = -1;
+    const line = (await get(url, path, options(watcher()))) catch "?";
+    assert(line == "ok 206 from=350000 restarted=false len=400000 redirects=0" && same(slurp(path), data) && clean(path), "续完：" + line);
+    taskCancel(server);
+    tcpListenerClose(l);
+    cleanDir(dir);
+}
+
+test "下载：跟随跳转，续传时仍从原 URL 出发" {
+    const dir = "taixu-dl-redirect.tmp";
+    freshDir(dir);
+    const data = pattern(200000, 13);
+    const s = site(data);
+    const l = (await listenTcp("127.0.0.1:0", 8)) catch (e) { panic(e.message); };
+    const server = serve(l, s, -1);
+    const base = "http://127.0.0.1:" + toStr(tcpListenerAddr(l).port);
+    const path = dir + "/a.bin";
+    s.cut = 60000;
+    assert(failed((await get(base + "/moved", path, options(watcher()))) catch "?", ""), "断开");
+    assert(metaField(path, "url") == base + "/moved" && metaField(path, "final") == base + "/file", "记录里有请求的 URL 与最终 URL");
+    s.cut = -1;
+    const line = (await get(base + "/moved", path, options(watcher()))) catch "?";
+    assert(line == "ok 206 from=60000 restarted=false len=200000 redirects=1", "跳转后续传：" + line);
+    assert(same(slurp(path), data) && clean(path), "内容一致");
+    assert(listGet(s.requests, 2) == "/moved bytes=60000- \"v1\"" && listGet(s.requests, 3) == "/file bytes=60000- \"v1\"", "Range 与 If-Range 带到跳转后的地址");
+    // 跳转目标换了内容：最终的服务器按它当前的 ETag 回 200，从头重来。
+    const other = dir + "/b.bin";
+    s.cut = 60000;
+    assert(failed((await get(base + "/moved", other, options(watcher()))) catch "?", ""), "断开");
+    s.cut = -1;
+    s.data = pattern(180000, 14);
+    s.etag = "\"v9\"";
+    const changed = (await get(base + "/moved", other, options(watcher()))) catch "?";
+    assert(changed == "ok 200 from=0 restarted=true len=180000 redirects=1" && same(slurp(other), pattern(180000, 14)), "目标换了：" + changed);
+    // 同一个 path 换了 URL：记录不匹配，从头下载。
+    const third = dir + "/c.bin";
+    s.cut = 60000;
+    assert(failed((await get(base + "/moved", third, options(watcher()))) catch "?", ""), "断开");
+    s.cut = -1;
+    const before = listLen(s.requests);
+    const direct = (await get(base + "/file", third, options(watcher()))) catch "?";
+    assert(direct == "ok 200 from=0 restarted=false len=180000 redirects=0" && listGet(s.requests, before) == "/file - -", "换了 URL 不续传：" + direct);
+    taskCancel(server);
+    tcpListenerClose(l);
+    cleanDir(dir);
+}
+
+test "下载：期望长度、校验钩子、resume 为假、损坏的记录、记录已完整、文件锁与参数检查" {
+    const dir = "taixu-dl-checks.tmp";
+    freshDir(dir);
+    const data = pattern(150000, 15);
+    const s = site(data);
+    const l = (await listenTcp("127.0.0.1:0", 8)) catch (e) { panic(e.message); };
+    const server = serve(l, s, -1);
+    const url = "http://127.0.0.1:" + toStr(tcpListenerAddr(l).port) + "/file";
+    const path = dir + "/a.bin";
+    // 期望长度不符：拿到响应头就报错，不下载。
+    let o = options(watcher());
+    o.expectedLength = 150001;
+    const wrong = (await get(url, path, o)) catch "?";
+    assert(failed(wrong, "与期望的 150001 不符") && !fsExists(path) && clean(path), "期望长度不符：" + wrong);
+    // 分块（总长事先不知道）时下完才发现：删掉临时文件。
+    s.mode = "chunked";
+    const late = (await get(url, path, o)) catch "?";
+    assert(failed(late, "与期望的 150001 不符") && !fsExists(path) && clean(path), "下完才发现长度不符：" + late);
+    s.mode = "normal";
+    // 校验钩子：拒绝则删掉临时文件；通过时看到的是完整、已关闭的 .part。
+    o = options(watcher());
+    o.check = (part: string): void | Error => { return err("哈希不符"); };
+    const rejected = (await get(url, path, o)) catch "?";
+    assert(failed(rejected, "校验未通过：哈希不符") && !fsExists(path) && clean(path), "校验拒绝：" + rejected);
+    const sum = sha256SumHex(data);
+    o.expectedLength = 150000;
+    o.check = (part: string): void | Error => {
+        if (sha256SumHex(slurp(part)) != sum) { return err("哈希不符"); }
+    };
+    const accepted = (await get(url, path, o)) catch "?";
+    assert(accepted == "ok 200 from=0 restarted=false len=150000 redirects=0" && same(slurp(path), data) && clean(path), "校验通过：" + accepted);
+    // resume 为假：不看已有的临时文件。
+    const b = dir + "/b.bin";
+    s.cut = 50000;
+    assert(failed((await get(url, b, options(watcher()))) catch "?", ""), "断开");
+    s.cut = -1;
+    o = options(watcher());
+    o.resume = false;
+    let before = listLen(s.requests);
+    const scratch = (await get(url, b, o)) catch "?";
+    assert(scratch == "ok 200 from=0 restarted=false len=150000 redirects=0" && listGet(s.requests, before) == "/file - -", "resume 为假从头下载：" + scratch);
+    // 记录被改动（校验行不符）：当作没有记录。
+    const c = dir + "/c.bin";
+    s.cut = 50000;
+    assert(failed((await get(url, c, options(watcher()))) catch "?", ""), "断开");
+    s.cut = -1;
+    const meta = bytesToStr(slurp(c + ".part.meta")) catch "";
+    const at = strFind(meta, "committed 50000");
+    put(c + ".part.meta", bytesFromStr(strSlice(meta, 0, at) + "committed 40000" + strSlice(meta, at + 15, len(meta))));
+    before = listLen(s.requests);
+    const tampered = (await get(url, c, options(watcher()))) catch "?";
+    assert(tampered == "ok 200 from=0 restarted=false len=150000 redirects=0" && listGet(s.requests, before) == "/file - -" && same(slurp(c), data), "记录损坏从头下载：" + tampered);
+    // .part 比记录短（被别的程序截断过）：当作没有记录。
+    const d = dir + "/d.bin";
+    s.cut = 50000;
+    assert(failed((await get(url, d, options(watcher()))) catch "?", ""), "断开");
+    s.cut = -1;
+    put(d + ".part", bytesSlice(data, 0, 1000));
+    const shorter = (await get(url, d, options(watcher()))) catch "?";
+    assert(shorter == "ok 200 from=0 restarted=false len=150000 redirects=0" && same(slurp(d), data), "临时文件比记录短：" + shorter);
+    // .part 比记录长（写了没记下的部分）：截到记录处续起。
+    const e2 = dir + "/e.bin";
+    s.cut = 50000;
+    assert(failed((await get(url, e2, options(watcher()))) catch "?", ""), "断开");
+    s.cut = -1;
+    const longer = slurp(e2 + ".part");
+    bytesAppend(longer, bytesFromStr("没有记下的尾巴"));
+    put(e2 + ".part", longer);
+    const trimmed = (await get(url, e2, options(watcher()))) catch "?";
+    assert(trimmed == "ok 206 from=50000 restarted=false len=150000 redirects=0" && same(slurp(e2), data), "多出的尾巴被截掉：" + trimmed);
+    // 记录已完整（上次在改名前中断）：不联网直接完成。
+    const f = dir + "/f.bin";
+    put(f + ".part", data);
+    const body = "taixu-fetch-download 1\nurl http://127.0.0.1:9/gone\nfinal http://127.0.0.1:9/gone\netag \"v1\"\nmodified \ntotal 150000\ncommitted 150000\n";
+    put(f + ".part.meta", bytesFromStr(body + "sum " + sha256SumHex(bytesFromStr(body)) + "\n"));
+    const offline = (await get("http://127.0.0.1:9/gone", f, options(watcher()))) catch "?";
+    assert(offline == "ok 0 from=150000 restarted=false len=150000 redirects=0" && same(slurp(f), data) && clean(f), "记录已完整：" + offline);
+    // 文件锁：.part 被别的句柄锁住时报错，不动它。
+    const g = dir + "/g.bin";
+    const held = fileOpen(g + ".part", FILE_READ_WRITE) catch panic("打不开");
+    assert(fileTryLock(held, FILE_LOCK_EXCLUSIVE) catch false, "先占住锁");
+    const busy = (await get(url, g, options(watcher()))) catch "?";
+    assert(failed(busy, "另一个下载正在写"), "锁被占：" + busy);
+    fileClose(held);
+    // 参数检查。
+    o = options(watcher());
+    listPush(o.headers, HttpHeader { name: "Range", value: bytesFromStr("bytes=5-") });
+    assert(failed((await get(url, dir + "/h.bin", o)) catch "?", "由本模块生成"), "不许自己给 Range");
+    o = options(watcher());
+    o.checkpointBytes = 100;
+    assert(failed((await get(url, dir + "/h.bin", o)) catch "?", "checkpointBytes"), "checkpointBytes 越界");
+    assert(failed((await get(url, dir, options(watcher()))) catch "?", "是目录"), "path 是目录");
+    assert(failed((await get("ftp://127.0.0.1/x", dir + "/h.bin", options(watcher()))) catch "?", ""), "不支持的协议");
+    o = options(watcher());
+    o.maxBytes = 100000;
+    const big = (await get(url, dir + "/h.bin", o)) catch "?";
+    assert(failed(big, "超过 maxBytes") && clean(dir + "/h.bin") && !fsExists(dir + "/h.bin"), "超过 maxBytes：" + big);
+    taskCancel(server);
+    tcpListenerClose(l);
+    cleanDir(dir);
+}
+
+// ---- 阻塞版：服务端在另一个线程 ----
+
+struct Listener { token: int, port: int }
+
+async function listenLocal(): Listener {
+    const l = (await listenTcp("127.0.0.1:0", 8)) catch (e) { return Listener { token: -1, port: -1 }; };
+    const port = tcpListenerAddr(l).port;
+    return Listener { token: tcpListenerDetach(l), port: port };
+}
+
+// 在线程里服务 count 个连接：内容为 pattern(size, seed)，各连接的 cut／hold 依次取自两个表。
+async function serveThread(token: int, size: int, seed: int, cuts: List<int>, holds: List<int>, count: int): int {
+    const l = adoptListener(token) catch (e) { return -1; };
+    const s = site(pattern(size, seed));
+    s.cutPlan = cuts;
+    s.holdPlan = holds;
+    const n = (await serve(l, s, count)) catch -1;
+    tcpListenerClose(l);
+    return n;
+}
+
+test "阻塞版下载：整个文件、断线后续传、取消后续传" {
+    const dir = "taixu-dl-sync.tmp";
+    freshDir(dir);
+    const data = pattern(300000, 21);
+    const ls = (await listenLocal()) catch Listener { token: -1, port: -1 };
+    assert(ls.token >= 0, "建好监听");
+    const token = ls.token;
+    // 五个连接：完整；发 100000 后断开；续完；发 120000 后停住（客户端取消）；续完。
+    const cuts: List<int> = [-1, 100000, -1, -1, -1];
+    const holds: List<int> = [-1, -1, -1, 120000, -1];
+    const server = threadSpawn((): int => {
+            return await serveThread(token, 300000, 21, cuts, holds, 5) catch -1;
+        });
+    const url = "http://127.0.0.1:" + toStr(ls.port) + "/file";
+    const never = (): bool => false;
+    const a = dir + "/a.bin";
+    const seen = watcher();
+    const whole = getSync(url, a, options(seen), never);
+    assert(whole == "ok 200 from=0 restarted=false len=300000 redirects=0" && same(slurp(a), data) && clean(a), "整文件：" + whole);
+    assert(seen.first == 0 && seen.received == 300000 && seen.total == 300000, "进度");
+    const b = dir + "/b.bin";
+    assert(failed(getSync(url, b, options(watcher()), never), ""), "断开");
+    assert(!fsExists(b) && metaField(b, "committed") == "100000", "留下记录");
+    const resumed = getSync(url, b, options(watcher()), never);
+    assert(resumed == "ok 206 from=100000 restarted=false len=300000 redirects=0" && same(slurp(b), data) && clean(b), "续传：" + resumed);
+    const c = dir + "/c.bin";
+    const mark = watcher();
+    const stopped = getSync(url, c, options(mark), (): bool => mark.received >= 120000);
+    assert(failed(stopped, "cancelled"), "取消：" + stopped);
+    assert(!fsExists(c) && sizeOf(c + ".part") == 120000 && metaField(c, "committed") == "120000", "取消时记下已收字节");
+    const finished = getSync(url, c, options(watcher()), never);
+    assert(finished == "ok 206 from=120000 restarted=false len=300000 redirects=0" && same(slurp(c), data) && clean(c), "取消后续传：" + finished);
+    assert((threadJoin(server) catch -1) == 5, "服务端收到 5 个连接");
+    cleanDir(dir);
+}
+
+function openRefused(url: string, headers: List<HttpHeader>): bool {
+    const s = fetchOpen(url, fetchDefaults(), headers, (): bool => false) catch (e) { return true; };
+    fetchClose(s);
+    return false;
+}
+
+test "阻塞版流式取：fetchOpen／fetchRead／fetchClose" {
+    const ls = (await listenLocal()) catch Listener { token: -1, port: -1 };
+    assert(ls.token >= 0, "建好监听");
+    const token = ls.token;
+    const cuts: List<int> = [-1, -1, 30000];
+    const holds: List<int> = [-1, -1, -1];
+    const server = threadSpawn((): int => {
+            return await serveThread(token, 100000, 22, cuts, holds, 3) catch -1;
+        });
+    const base = "http://127.0.0.1:" + toStr(ls.port);
+    const never = (): bool => false;
+    const data = pattern(100000, 22);
+    // 经跳转取整个正文。
+    const s = fetchOpen(base + "/moved", fetchDefaults(), listNew(), never) catch (e) { panic(e.message); };
+    assert(s.status == 200 && s.redirects == 1 && s.url == base + "/file", "跟随跳转后拿到响应头");
+    const all = bytesNew(0);
+    while (true) {
+        const part = fetchRead(s, 7000) catch (e) { panic(e.message); };
+        if (bytesLen(part) == 0) { break; }
+        assert(bytesLen(part) <= 7000, "不超过要的字节数");
+        bytesAppend(all, part);
+    }
+    assert(same(all, data), "整个正文");
+    assert(bytesLen(fetchRead(s, 10) catch bytesFromStr("x")) == 0, "结束后仍是结束");
+    fetchClose(s);
+    // 正文中途断开：已读到的部分之后是错误。
+    const t = fetchOpen(base + "/file", fetchDefaults(), listNew(), never) catch (e) { panic(e.message); };
+    let got = 0;
+    let broke = false;
+    while (true) {
+        const part = fetchRead(t, 65536) catch (e) { broke = true; break; };
+        if (bytesLen(part) == 0) { break; }
+        got = got + bytesLen(part);
+    }
+    assert(broke && got == 30000, "断开前读到 30000 字节：" + toStr(got));
+    fetchClose(t);
+    const ae: List<HttpHeader> = listNew();
+    listPush(ae, HttpHeader { name: "Accept-Encoding", value: bytesFromStr("gzip") });
+    assert(openRefused(base + "/file", ae), "不许自己给 Accept-Encoding");
+    assert((threadJoin(server) catch -1) == 3, "服务端收到 3 个连接");
+}

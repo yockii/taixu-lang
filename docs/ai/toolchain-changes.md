@@ -1,6 +1,6 @@
 # 太虚工具链兼容变更
 
-工具链版本：0.3.0-beta.3。自动修复尚未实现。
+工具链版本：0.3.0-beta.4。自动修复尚未实现。
 
 ## lang.literal-left-fixed-width
 
@@ -20,7 +20,7 @@ const s: u8 = 1; print(toStr(300 < s as int));
 
 将右侧定宽值显式转换为 int，以保留旧比较类型。自动应用等级：unavailable。
 
-规范：[D3](../../docs/design/D3-s1-language-spec-v0.64.md#621-定宽数值)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
+规范：[D3](../../docs/design/D3-s1-language-spec-v0.65.md#621-定宽数值)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
 
 ## lang.literal-left-f32
 
@@ -40,7 +40,7 @@ const f: f32 = 0.1; print(toStr(0.1 < f as float));
 
 将右侧 f32 值显式转换为 float，以保留旧比较精度。自动应用等级：unavailable。
 
-规范：[D3](../../docs/design/D3-s1-language-spec-v0.64.md#621-定宽数值)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
+规范：[D3](../../docs/design/D3-s1-language-spec-v0.65.md#621-定宽数值)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
 
 ## tool.local-service-trust
 
@@ -82,7 +82,7 @@ function more(): void { listPush(pending, 1); } // fill(buf, more) 返回后再 
 
 外部函数借用 Bytes（含 List<u8> 别名）期间只做原地读写；要增减长度就先记在独立的列表里，等外部调用返回后再改。v0.33 按容量判定，不超出容量的追加与任何缩短照常进行；v0.34 起一律 trap 4024。自动应用等级：unavailable。
 
-规范：[D3](../../docs/design/D3-s1-language-spec-v0.64.md#68-外部函数与原生-ffi)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
+规范：[D3](../../docs/design/D3-s1-language-spec-v0.65.md#68-外部函数与原生-ffi)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
 
 ## lang.import-case
 
@@ -102,7 +102,7 @@ import { parse } from "./parser";
 
 按诊断给出的磁盘写法改导入说明符（目录名与文件名都须与磁盘逐字节一致）；在大小写不敏感的 Windows、macOS 上原先能编，到 Linux 本就编不过。自动应用等级：unavailable。
 
-规范：[D3](../../docs/design/D3-s1-language-spec-v0.64.md#61-模块与导入导入说明符三级规则)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
+规范：[D3](../../docs/design/D3-s1-language-spec-v0.65.md#61-模块与导入导入说明符三级规则)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
 
 ## lang.target-file-unix
 
@@ -122,7 +122,7 @@ import { parse } from "./parser";
 
 已有 x_unix.tx、x_macos.tx 或 x_<系统>_<架构>.tx 这样命名的普通模块时改名；它们现在是按目标选择的文件，导入 ./x 时在对应目标上代替 x.tx（导出面不一致时报 3033）。自动应用等级：unavailable。
 
-规范：[D3](../../docs/design/D3-s1-language-spec-v0.64.md#61-模块与导入导入说明符三级规则)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
+规范：[D3](../../docs/design/D3-s1-language-spec-v0.65.md#61-模块与导入导入说明符三级规则)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
 
 ## lang.ffi-cstr-string
 
@@ -142,7 +142,7 @@ declare function strlen(s: string): usize from "libc.so.6";
 
 外部函数签名里的 cstr 改写成 string：签名顶层的 string 即 UTF-8、NUL 结尾的 C 串，封送与原 cstr 相同（含 NUL 字节 trap 4019，返回空指针得空串）；wstr 不变。自动应用等级：unavailable。
 
-规范：[D3](../../docs/design/D3-s1-language-spec-v0.64.md#68-外部函数与原生-ffi)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
+规范：[D3](../../docs/design/D3-s1-language-spec-v0.65.md#68-外部函数与原生-ffi)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
 
 ## lang.ffi-known-variadic
 
@@ -162,7 +162,7 @@ declare function fcntl(fd: i32, cmd: i32, ...arg: int): i32 from "libc.so.6";
 
 系统 C 库里的常见 C 变参函数（open、openat、fcntl、ioctl、snprintf 等）按 C 原型声明：定参个数同原型，变参位置写成变参参数 ...名: 类型。此前写成全定参在 x86 上碰巧能用，在 Apple arm64 上被调方从栈上读到垃圾。自动应用等级：unavailable。
 
-规范：[D3](../../docs/design/D3-s1-language-spec-v0.64.md#68-外部函数与原生-ffi)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
+规范：[D3](../../docs/design/D3-s1-language-spec-v0.65.md#68-外部函数与原生-ffi)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
 
 ## lang.float-nan-text
 
@@ -182,7 +182,7 @@ const z = 0.0; print(toStr(floatToBits(z / z) < 0)); // 打印 nan 不再带符�
 
 toStr 对任何 NaN 都打印 nan、不带符号（此前 x86 上无效运算的 NaN 打印 -nan）。无效运算产生的 NaN 的符号由架构决定，程序不应依赖；确需符号位时用 floatToBits 读最高位。自动应用等级：unavailable。
 
-规范：[D3](../../docs/design/D3-s1-language-spec-v0.64.md#621-定宽数值)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
+规范：[D3](../../docs/design/D3-s1-language-spec-v0.65.md#621-定宽数值)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
 
 ## lang.future-await-repeat
 
@@ -202,7 +202,7 @@ const f = work(); const a = await f catch 0; const b = await f catch 0; // 现�
 
 同一 Future 可以多次 await，每次得同一结果（结果与 future 共享，同 JS/TS、C#、Kotlin、Swift、Dart）；此前结果移给第一个 await，第二次起得到不合类型的 None，一用即 trap bad_type。已取消的 future 每次 await 都得 err("task cancelled")。自动应用等级：unavailable。
 
-规范：[D3](../../docs/design/D3-s1-language-spec-v0.64.md#612-异步与任务运行时)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
+规范：[D3](../../docs/design/D3-s1-language-spec-v0.65.md#612-异步与任务运行时)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
 
 ## tool.child-env-current
 
@@ -222,7 +222,7 @@ setenv("MODE", "ci") catch panic(""); runProcess("/bin/sh", ["-c", "echo $MODE"]
 
 工具链 runProcess、procSpawn、procSpawnLimited 的子进程继承本进程当前的环境（类 Unix 目标为进程级环境表，含 std/os 的 setenv；Windows 为进程环境块），同 Go、Python、Rust、Node；此前 Linux、macOS 传启动时的 envp，setenv 之后起的子进程看不到改动。要给子进程启动时的值，先把变量改回再起子进程。自动应用等级：unavailable。
 
-规范：[D3](../../docs/design/D3-s1-language-spec-v0.64.md#7-内建函数与程序入口)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
+规范：[D3](../../docs/design/D3-s1-language-spec-v0.65.md#7-内建函数与程序入口)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
 
 ## tool.child-handles-std-only
 
@@ -242,7 +242,7 @@ const s = tcpListen(8080) catch -1; runProcess("cmd.exe", ["/c", "start /b serve
 
 工具链 runProcess、procSpawn、procSpawnLimited 的子进程只得到标准输入、输出、错误（procSpawn 另加调试控制通道），本进程其余的文件、套接字、管道一律不继承，不论是否设了 CLOEXEC 或可继承标志（同 Python 的 close_fds、Go 的句柄白名单）；此前 Windows 继承全部可继承句柄，Linux、macOS 只靠 CLOEXEC。要交给子进程的数据经标准输入输出、文件或命令行参数传递。自动应用等级：unavailable。
 
-规范：[D3](../../docs/design/D3-s1-language-spec-v0.64.md#7-内建函数与程序入口)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
+规范：[D3](../../docs/design/D3-s1-language-spec-v0.65.md#7-内建函数与程序入口)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
 
 ## tool.fmt-generic-angles
 
@@ -282,7 +282,7 @@ taixu fmt 的规范形里泛型尖括号紧贴：List<int>、Map<string, List<in
 
 命令行参数不是合法 UTF-8（Windows 为不成对的 UTF-16 代理）时进程在入口拒绝启动：stderr 含 argv acquisition failed: InvalidUnicode，退出码 64（同 Rust 的 env::args()；Windows 自 2026-10-07 起即如此）。此前 Linux、macOS 把参数字节原样做成 string，破坏 string 恒为合法 UTF-8 的不变量。调用方须以合法 UTF-8 传参；std/os 的 args() 与 main(args) 逐项相同（保留空参数）。自动应用等级：unavailable。
 
-规范：[D3](../../docs/design/D3-s1-language-spec-v0.64.md#7-内建函数与程序入口)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
+规范：[D3](../../docs/design/D3-s1-language-spec-v0.65.md#7-内建函数与程序入口)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
 
 ## lang.syscall-number-x86_64
 
@@ -302,7 +302,7 @@ declare function socket(d: i32, t: i32, p: i32): i32 from syscall "socket";  // 
 
 from syscall 的数字写明是 x86_64 的系统调用号：编给 aarch64、loongarch64、riscv64 时，写在普通文件（含 x_linux.tx）里的数字声明在第一次调用时报 3033（同一个号在别的架构是别的调用，如 41 在 aarch64 是 pivot_root）。改写成名字 from syscall "socket"（按目标架构查内核号表），或把声明放进 x_linux_<架构>.tx 写该架构的号。只影响新目标，x86_64 上不变。自动应用等级：unavailable。
 
-规范：[D3](../../docs/design/D3-s1-language-spec-v0.64.md#68-外部函数与原生-ffi)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
+规范：[D3](../../docs/design/D3-s1-language-spec-v0.65.md#68-外部函数与原生-ffi)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
 
 ## lang.catch-exit-not-stmt-exit
 
@@ -322,7 +322,7 @@ function g(x: int): int { const n: int = f(x) catch (e) { return 0; }; print(toS
 
 补上漏写的 return。catch (e) 块离开（return、panic 等）只是失败路径离开，成功路径照常往下走；此前检查把它当成整条语句离开，函数漏写 return 时漏报 3012，运行时取到空值（bad_type）。自动应用等级：unavailable。
 
-规范：[D3](../../docs/design/D3-s1-language-spec-v0.64.md#63-失败可选错误传播与处理)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
+规范：[D3](../../docs/design/D3-s1-language-spec-v0.65.md#63-失败可选错误传播与处理)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
 
 ## lang.generic-body-outside-loop
 
@@ -342,7 +342,7 @@ function first<T>(xs: List<T>, d: T): T { return listTryGet(xs, 0) ?? d; }
 
 去掉泛型函数体顶层（不在任何循环里）的 break／continue。泛型函数在循环里首次实例化时，检查曾带着外层的循环层数，这样的 break 被放过、生成的跳转没有目标。自动应用等级：unavailable。
 
-规范：[D3](../../docs/design/D3-s1-language-spec-v0.64.md#64-控制流)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
+规范：[D3](../../docs/design/D3-s1-language-spec-v0.65.md#64-控制流)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
 
 ## lang.no-increment-decrement
 
@@ -362,7 +362,7 @@ const y = -(-x); const z = a - -b;
 
 太虚没有 ++／--（D3 v0.49 §8）：零空白相邻的两个 + 或两个 - 一律给定向诊断。要自增自减写 i += 1／i -= 1；确实要两次取负写 -(-x) 或 - -x。taixu fmt 对含零空白相邻 ++／-- 的文件同样拒绝格式化。自动应用等级：unavailable。
 
-规范：[D3](../../docs/design/D3-s1-language-spec-v0.64.md#5-语法ebnf)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
+规范：[D3](../../docs/design/D3-s1-language-spec-v0.65.md#5-语法ebnf)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
 
 ## lang.optional-chain
 
@@ -382,7 +382,7 @@ function first(xs: List<P>): string? { const n = (listGet(xs, 0)?).name; print("
 
 x?.f 现在是可选链（D3 v0.50 §6.3-9）：x 为 None 时整个表达式得 None、继续往下执行，结果类型为 F?；原先的含义是“传播后取字段”（x 为 None 时当前函数立即返回 None），要保留原义写 (x?).f。结果类型从 F 变为 F? 的位置大多会编译报错（如赋给 F 的绑定）；只在结果本来就能放进 F? 的位置（返回 F? 的函数、F? 形参、?? 的左侧）语义静默改变。编译器、标准库、GUI 与全部用例里 x?.f 为 0 处。自动应用等级：unavailable。
 
-规范：[D3](../../docs/design/D3-s1-language-spec-v0.64.md#63-失败可选错误传播与处理)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
+规范：[D3](../../docs/design/D3-s1-language-spec-v0.65.md#63-失败可选错误传播与处理)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
 
 ## lang.none-narrowing
 
@@ -402,7 +402,7 @@ if (x != None) { const y = x; print(toStr(y)); } // 或 const y: int? = x;
 
 const 局部与参数在判过 None 的区域里收窄为 T（D3 v0.50 §6.3-8）。对该变量本身照写 catch、??、后缀 ?、== None 仍按 T? 取，旧写法照常可编；但在区域里由它推断的绑定（const y = x;）现在是 T，之后再对 y 写 y ?? d、y == None 等会报 3002。去掉多余的 ?? 与判空，或给绑定写明类型 const y: T? = x。自动应用等级：unavailable。
 
-规范：[D3](../../docs/design/D3-s1-language-spec-v0.64.md#63-失败可选错误传播与处理)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
+规范：[D3](../../docs/design/D3-s1-language-spec-v0.65.md#63-失败可选错误传播与处理)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
 
 ## lang.catch-binding-scope
 
@@ -422,7 +422,7 @@ let n: int = 0; if (c) { const r = f() catch (e) { return 0; }; n = r; } return 
 
 块形 catch (e) 的作用域原先少弹一层（D3 v0.50 §6.3-3 修正）：catch 表达式之后在同一块里声明的名字逃出所在块，块外仍可见、外层同名声明误报 3003。现在块结束即不可见；块外用到块内名字的写法报 3001，把声明挪到块外。自动应用等级：unavailable。
 
-规范：[D3](../../docs/design/D3-s1-language-spec-v0.64.md#63-失败可选错误传播与处理)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
+规范：[D3](../../docs/design/D3-s1-language-spec-v0.65.md#63-失败可选错误传播与处理)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
 
 ## runtime.windows-pe-hardening
 
@@ -520,9 +520,9 @@ const c = byteAt(src, pos) ?? 0; const first: int? = listGet(xs, 0);
 const c = byteTryAt(src, pos) ?? 0; const first: int? = listTryGet(xs, 0);
 ~~~
 
-listGet、listPop、byteAt 越界（空表）即 trap 4002、返回 T（D3 v0.51 §6.9-2；越界是编程错误）。对结果写 ?? 默认值、catch 默认值或后缀 ? 的旧写法编译报错并给改写：可能越界改用 listTryGet／listTryPop／byteTryAt（越界或空表得 None，与原先完全相同；机械替换即保持行为），下标确定在界内就去掉默认值。结果原本直接放进 T? 的位置（T? 绑定、返回 T? 的函数、T? 形参）照常编译，越界时由得 None 变为 trap——这类位置要可能越界的语义请同样改用 Try 版。--toolchain 构建（编译器与构建脚本，由种子 0.3.0-beta.1 编译）在种子换代前沿用原先的语义。自动应用等级：unavailable。
+listGet、listPop、byteAt 越界（空表）即 trap 4002、返回 T（D3 v0.51 §6.9-2；越界是编程错误）。对结果写 ?? 默认值、catch 默认值或后缀 ? 的旧写法编译报错并给改写：可能越界改用 listTryGet／listTryPop／byteTryAt（越界或空表得 None，与原先完全相同；机械替换即保持行为），下标确定在界内就去掉默认值。结果原本直接放进 T? 的位置（T? 绑定、返回 T? 的函数、T? 形参）照常编译，越界时由得 None 变为 trap——这类位置要可能越界的语义请同样改用 Try 版。--toolchain 构建（构建脚本与工具链脚本）在 0.3.0-beta.2、beta.3 沿用原先的语义，0.3.0-beta.4 起与普通构建相同。自动应用等级：unavailable。
 
-规范：[D3](../../docs/design/D3-s1-language-spec-v0.64.md#69-list-容器)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
+规范：[D3](../../docs/design/D3-s1-language-spec-v0.65.md#69-list-容器)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
 
 ## lang.dead-copy-write
 
@@ -542,7 +542,7 @@ let t = listGet(todos, i); t.done = true; listSet(todos, i, t);
 
 struct 类型的 let 局部是一份拷贝：对它的字段写入之后若该变量再未被读取、传出、返回或被闭包捕获，这次写入不可能有作用，现在报 3036（D3 v0.51 §6.4-5）。多是想改 List 或 Map 里的元素：改完用 listSet／mapSet 写回，或把元素改存 Ref<T>；确实多余的写入删掉。编译器、标准库与 GUI 的全部源码核对过没有这种写法。自动应用等级：unavailable。
 
-规范：[D3](../../docs/design/D3-s1-language-spec-v0.64.md#64-控制流)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
+规范：[D3](../../docs/design/D3-s1-language-spec-v0.65.md#64-控制流)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
 
 ## lang.str-builtins-byte-names
 
@@ -562,7 +562,7 @@ const head = slice(s, 0, 4); const at = strFind(s, ":"); // import { slice } fro
 
 字符串的整数位置与长度一律按字节（D3 v0.52 §7）：strSub、strIndexOf（按码点）与 strByteSub、strByteIndexOf（v0.44 的字节面）移除，普通构建里调用报 3001 并给改写，逐字等价。按字节：strByteSub(s, a, n) 改 strSlice(s, a, a + n)（第三实参由字节数改为终点），strByteIndexOf 改 strFind；按码点：strSub(s, a, n) 改 std/utf8 的 slice(s, a, a + n)，strIndexOf 改 std/utf8 的 find。--toolchain 构建（编译器与构建脚本，由种子 0.3.0-beta.1 编译）在种子换代前照收、语义不变。自动应用等级：unavailable。
 
-规范：[D3](../../docs/design/D3-s1-language-spec-v0.64.md#7-内建函数与程序入口)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
+规范：[D3](../../docs/design/D3-s1-language-spec-v0.65.md#7-内建函数与程序入口)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
 
 ## lang.str-for-in-codepoint
 
@@ -582,7 +582,7 @@ let i = 0; while (i < len(s)) { sum = sum + byteAt(s, i); i = i + 1; }
 
 for (c in s) 改为逐字符产出码点（D3 v0.52 §6.10-2），此前逐字节：ASCII 串结果不变，含非 ASCII 字符的串迭代次数与取值都变，没有诊断。要逐字节改写为 while 加 byteAt；要字符的位置用 for (i, c in s)，i 为该字符首字节的字节偏移，可直接交给 strSlice。编译器、标准库与 GUI 的全部源码按三个目标核对过，没有依赖逐字节迭代的写法。自动应用等级：unavailable。
 
-规范：[D3](../../docs/design/D3-s1-language-spec-v0.64.md#610-语法糖三件)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
+规范：[D3](../../docs/design/D3-s1-language-spec-v0.65.md#610-语法糖三件)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
 
 ## lang.compare-eval-order
 
@@ -602,7 +602,7 @@ const lim = limit(); if (next() > lim) { … } // 要先调 limit() 就显式写
 
 a > b、a >= b 改为先求值 a、再求值 b（D3 §6.5-1 表达式自左向右求值）；此前编译器把它们当作 b < a、b <= a 发码，连求值顺序一起对调，先求值右侧。只有两侧都有副作用且依赖先后时结果不同；要右侧先算就先把它存进局部。自动应用等级：unavailable。
 
-规范：[D3](../../docs/design/D3-s1-language-spec-v0.64.md#65-求值顺序与相等)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
+规范：[D3](../../docs/design/D3-s1-language-spec-v0.65.md#65-求值顺序与相等)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
 
 ## lang.main-entry
 
@@ -622,7 +622,7 @@ function main(args: []string): int { const v = await load() catch 1; return v; }
 
 main 是纯入口（D3 v0.53 §7）：任一模块顶层的 main 不能调用（含递归）、取值或导入，报 3010／3008；async function main 报 3010，main 体内可直接 await。原先这些写法都能编译（async main 运行到未决 await 即 trap）；现有代码里调用、导入 main 的为 0 处。自动应用等级：unavailable。
 
-规范：[D3](../../docs/design/D3-s1-language-spec-v0.64.md#7-内建函数与程序入口)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
+规范：[D3](../../docs/design/D3-s1-language-spec-v0.65.md#7-内建函数与程序入口)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
 
 ## lang.entry-await
 
@@ -642,7 +642,7 @@ function main(args: []string): int { const f = report(); const r = await f; retu
 
 main、test 块与 threadSpawn 实参位置的箭头是同步入口，体内可直接 await（D3 v0.53 §6.12-4）；入口返回即取消未完成的任务（挂起中的先执行已登记的 defer），不再像 v0.52 那样在 main 返回后由调度泵跑完全部剩余任务，退出 pending 守护与 trap 文案后的未决任务数一并删去。依赖“main 返回后任务照常跑完”的程序没有诊断，任务的输出与副作用会消失：在 main 里 await 要它完成的 Future。自动应用等级：unavailable。
 
-规范：[D3](../../docs/design/D3-s1-language-spec-v0.64.md#612-异步与任务运行时)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
+规范：[D3](../../docs/design/D3-s1-language-spec-v0.65.md#612-异步与任务运行时)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
 
 ## lang.future-discard
 
@@ -662,7 +662,7 @@ detach job(); // 或 const r = await job();
 
 把 Future 当表达式语句丢掉是编译错误（D3 v0.53 §6.12-11）：直接的 async 调用、返回 Future 的普通函数、sleepMs、for 更新段都算。要发后即忘写 detach 语句（上下文关键字，只在语句开头且后随标识符时识别）；要结果就 await。自动应用等级：unavailable。
 
-规范：[D3](../../docs/design/D3-s1-language-spec-v0.64.md#612-异步与任务运行时)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
+规范：[D3](../../docs/design/D3-s1-language-spec-v0.65.md#612-异步与任务运行时)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
 
 ## lang.await-arrow-scope
 
@@ -682,7 +682,7 @@ async function f(): int { const g = async (): int => { return await h() catch 0;
 
 await 的资格按函数／箭头各自判定，嵌套的普通箭头不继承外层（D3 v0.53 §6.12-2）：此前嵌套在 async 函数里的非 async 箭头能写 await、能过检查，运行到未决的 await 才 trap「await 执行于无任务上下文」。把箭头声明成 async 并 await 它的结果，或把 await 移到外层函数体里。自动应用等级：unavailable。
 
-规范：[D3](../../docs/design/D3-s1-language-spec-v0.64.md#612-异步与任务运行时)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
+规范：[D3](../../docs/design/D3-s1-language-spec-v0.65.md#612-异步与任务运行时)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
 
 ## lang.threads-end-with-main
 
@@ -702,7 +702,7 @@ function main(args: []string): int { const t = threadSpawn(work); threadJoin(t) 
 
 main 返回即结束进程，未 join 的线程随之终止、不执行它们的 defer（D3 v0.53 §6.22-1，同 C、Rust、Go）；此前进程等全部线程结束再退出。没有诊断：要线程跑完就 threadJoin 它。线程函数返回时也改为取消本线程未完成的任务（§6.22-6）。自动应用等级：unavailable。
 
-规范：[D3](../../docs/design/D3-s1-language-spec-v0.64.md#622-线程发送与共享)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
+规范：[D3](../../docs/design/D3-s1-language-spec-v0.65.md#622-线程发送与共享)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
 
 ## std.task-generic
 
@@ -722,7 +722,7 @@ const tg = taskGroupNew<int>(); taskGroupAdd(tg, job());
 
 std/task、std/pool 对结果类型泛型（D3 v0.53 §6.12-9）：TaskGroup<T>、Pool<T>、timeout<T>(f: Future<T>, ms): T | Error；无参的 taskGroupNew、poolNew、poolDefault 推不出类型，报 3002，须写 taskGroupNew<int>() 或由期望类型推出；写在签名里的 Ref<TaskGroup>、Ref<Pool> 改为 Ref<TaskGroup<int>>、Ref<Pool<int>>。自动应用等级：unavailable。
 
-规范：[D3](../../docs/design/D3-s1-language-spec-v0.64.md#612-异步与任务运行时)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
+规范：[D3](../../docs/design/D3-s1-language-spec-v0.65.md#612-异步与任务运行时)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
 
 ## std.map-set-retire
 
@@ -742,7 +742,7 @@ import { objToMap, Json } from "std/json"; const m: Map<string, Ref<Json>> = map
 
 std/map_set 的非泛型 Map（值恒为 Ref<Json>）退役（D3 v0.53 §6.19-8）：导入它报 3008 并提示改用 prelude 的 Map<K, V>、Set<T>（不必导入）；objToMap／mapToObj 移入 std/json，改用 Map<string, Ref<Json>>（objToMap 返回 Map<string, Ref<Json>>?）。mapSetInt／mapGetInt 之类的 int 键版本用 Map<int, V>。自动应用等级：unavailable。
 
-规范：[D3](../../docs/design/D3-s1-language-spec-v0.64.md#619-编译器自带-preludemap-与-set)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
+规范：[D3](../../docs/design/D3-s1-language-spec-v0.65.md#619-编译器自带-preludemap-与-set)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
 
 ## tool.capabilities-no-version-gate
 
@@ -762,7 +762,7 @@ taixu capabilities --format=json // 按 capabilities.toolchain_version 判断版
 
 taixu capabilities 不再输出内部关口号：JSON 去掉 capabilities.version_gate，文本去掉 version_gate= 一项。它从来不是产品版本；比较版本用 toolchain_version、diagnostic_version 与 schemas。自动应用等级：unavailable。
 
-规范：[D3](../../docs/design/D3-s1-language-spec-v0.64.md#7-内建函数与程序入口)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
+规范：[D3](../../docs/design/D3-s1-language-spec-v0.65.md#7-内建函数与程序入口)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
 
 ## tool.capabilities-retired-list
 
@@ -782,7 +782,7 @@ taixu capabilities --format=json // capabilities.retired 为 bytecode,vm,gui-hos
 
 taixu capabilities 的退场列表不再列早期的引导前端：JSON 的 capabilities.retired 为 bytecode,vm,gui-host，文本末行只说旧 aot 命令与公开 VM 已退场。该前端从未随公开发行版提供。自动应用等级：unavailable。
 
-规范：[D3](../../docs/design/D3-s1-language-spec-v0.64.md#7-内建函数与程序入口)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
+规范：[D3](../../docs/design/D3-s1-language-spec-v0.65.md#7-内建函数与程序入口)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
 
 ## lang.catch-default-expected-type
 
@@ -802,7 +802,7 @@ const d: f32 = 0.1; const v: float = bytesGetLE<f32>(b, 0) catch d; // 保留旧
 
 catch／?? 所在位置期望 float、成功侧为 f32、默认值是浮点字面量时，字面量现在按 float 取值，不再先舍入到 f32；要保留旧值就把默认值写成 f32 的绑定再使用。自动应用等级：unavailable。
 
-规范：[D3](../../docs/design/D3-s1-language-spec-v0.64.md#63-失败可选错误传播与处理)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
+规范：[D3](../../docs/design/D3-s1-language-spec-v0.65.md#63-失败可选错误传播与处理)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
 
 ## lang.import-package-path
 
@@ -823,7 +823,7 @@ import { shout } from "example.org/util/strs";
 
 第一段含点的导入说明符（如 github.com/名字/库/模块）现在是包路径：在项目根写 pkg.tx（taixu pkg init），依赖写进 deps、本地目录写进主项目的 replace，即可导入；没有 pkg.tx 时照旧报 3008。自动应用等级：unavailable。
 
-规范：[D3](../../docs/design/D3-s1-language-spec-v0.64.md#61-模块与导入导入说明符三级规则)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
+规范：[D3](../../docs/design/D3-s1-language-spec-v0.65.md#61-模块与导入导入说明符三级规则)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
 
 ## std.http-request-bytes
 
@@ -843,7 +843,7 @@ import { httpRequestBytes } from "std/http_client"; const req = httpRequestBytes
 
 std/http_client 的 httpClientRequest 改名为 httpRequestBytes（它返回 GET 请求报文的字节，不发送也不收响应）；要直接取页改用 std/fetch 的 fetch。自动应用等级：unavailable。
 
-规范：[D3](../../docs/design/D3-s1-language-spec-v0.64.md#61-模块与导入导入说明符三级规则)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
+规范：[D3](../../docs/design/D3-s1-language-spec-v0.65.md#61-模块与导入导入说明符三级规则)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
 
 ## lang.pkg-version-tag
 
@@ -863,7 +863,7 @@ deps: [{ path: "github.com/acme/lib", version: "v1.1.0" }] // 先运行 taixu pk
 
 pkg.tx 的 deps 现在可写语义化版本标签（如 v1.2.3）：taixu pkg get 联网取包进本地缓存并写锁，编译按锁里的版本从缓存解析；写 local 的依赖仍由主项目的 replace 给出本地目录。自动应用等级：unavailable。
 
-规范：[D3](../../docs/design/D3-s1-language-spec-v0.64.md#61-模块与导入导入说明符三级规则)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
+规范：[D3](../../docs/design/D3-s1-language-spec-v0.65.md#61-模块与导入导入说明符三级规则)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
 
 ## lang.pkg-capabilities
 
@@ -883,7 +883,7 @@ const pkg = { name: "example.org/util", caps: ["fs.read"] };
 
 依赖包被程序引用到的函数用到敏感能力（读写文件、联网、环境变量、起进程、外部函数、外部内存区）时，该包的 pkg.tx 须在 caps 里声明，否则构建报 3039 并给出调用链；由包作者补声明（使用方可先用 replace 指向加了声明的本地副本）。自动应用等级：unavailable。
 
-规范：[D3](../../docs/design/D3-s1-language-spec-v0.64.md#61-模块与导入导入说明符三级规则)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
+规范：[D3](../../docs/design/D3-s1-language-spec-v0.65.md#61-模块与导入导入说明符三级规则)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
 
 ## lang.syshandle
 
@@ -903,7 +903,7 @@ struct Conn { s: SysHandle } // 由标准库创建；最后一个引用释放即
 
 新增预声明类型名 SysHandle：标准库持有系统句柄的对象，最后一个引用释放即关闭，不可发送、不可比较、不可 toStr；只由标准库创建。已有同名的用户类型照旧优先，无需改动。自动应用等级：unavailable。
 
-规范：[D3](../../docs/design/D3-s1-language-spec-v0.64.md#622-线程发送与共享)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
+规范：[D3](../../docs/design/D3-s1-language-spec-v0.65.md#622-线程发送与共享)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
 
 ## std.net-async
 
@@ -921,9 +921,9 @@ const l = tcpListen(8080)?; const c = tcpAccept(l)?; const text = tcpRecv(c, 409
 const l = await listenTcp(":8080", 64) catch (e) { return e; }; const c = await accept(l, 0) catch (e) { return e; }; const data = await read(c, 4096, 0) catch (e) { return e; }; const text = bytesToStr(data)?; await writeAll(c, bytesFromStr("ok"), 0) catch (e) { return e; }; close(c);
 ~~~
 
-std/net 改为异步接口、阻塞接口删除：调用处加 await（main、test 块里直接 await），int 句柄改为 TcpConn／TcpListener（里面是最后一个引用消失即关闭的 SysHandle），tcpSend／tcpRecv 改为 writeAll／read 收发 Bytes（文本经 bytesFromStr／bytesToStr），端口取 0 时用 tcpListenerAddr 取回，跨线程交接改用 detachConn／adoptConn；parseUrl 改用 std/uri，buildHttpRequest／parseHttpResponse 改用 std/http_wire，httpGet／httpPost 改用 std/fetch。自动应用等级：unavailable。
+std/net 改为异步接口、阻塞接口删除：调用处加 await（main、test 块里直接 await），int 句柄改为 TcpConn／TcpListener（里面是最后一个引用消失即关闭的 SysHandle），tcpSend／tcpRecv 改为 writeAll／read 收发 Bytes（文本经 bytesFromStr／bytesToStr），端口取 0 时用 tcpListenerAddr 取回，跨线程交接改用 detachConn／adoptConn；parseUrl 改用 std/url，buildHttpRequest／parseHttpResponse 改用 std/http_wire，httpGet／httpPost 改用 std/fetch。自动应用等级：unavailable。
 
-规范：[D3](../../docs/design/D3-s1-language-spec-v0.64.md#612-异步与任务运行时)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
+规范：[D3](../../docs/design/D3-s1-language-spec-v0.65.md#612-异步与任务运行时)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
 
 ## lang.cancel-cascade
 
@@ -943,7 +943,7 @@ async function outer(): int { return await inner() catch -1; } // taskCancel(out
 
 取消一个任务时，它正在 await 的任务、它帧里局部变量或列表里的 Future，若因此再没人持有，所属任务一并取消（逐层）；还被别处持有的与 detach 的不受影响。原先这些内层任务会继续运行到结束。要让内层任务在外层被取消后继续跑完，就让别处持有它的 Future（如放进外层之外的列表），或用 detach 发出。自动应用等级：unavailable。
 
-规范：[D3](../../docs/design/D3-s1-language-spec-v0.64.md#612-异步与任务运行时)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
+规范：[D3](../../docs/design/D3-s1-language-spec-v0.65.md#612-异步与任务运行时)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
 
 ## lang.thread-trap-isolated
 
@@ -963,4 +963,144 @@ const t = threadSpawn(work); const r = threadJoin(t) catch (e) { print(e.message
 
 子线程里的运行期 trap（越界、溢出、panic、assert 失败等）只结束该线程：threadJoin 得到 Error（消息为 trap 诊断），该线程的套接字等系统句柄随即关闭、共享区引用随即放掉，进程与其他线程照常运行；主线程 trap 与外部回调里的 trap 仍终止进程。原先任一线程 trap 即终止整个进程。要恢复原行为，给产物设环境变量 TAIXU_TRAP=process（taixu run --trap=process；taixu test 缺省如此）。线程结束（正常或 trap）时它仍持有的 SysHandle 一律关闭（D3 v0.62）。自动应用等级：unavailable。
 
-规范：[D3](../../docs/design/D3-s1-language-spec-v0.64.md#622-线程发送与共享)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
+规范：[D3](../../docs/design/D3-s1-language-spec-v0.65.md#622-线程发送与共享)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
+
+## std.fs-rename-replace
+
+分类：4；层：std；首次开发线：0.3.0-beta.4；实际实现：标准库存储件（0.3.0-beta.4）。
+
+原写法：
+
+~~~tx
+fsRename(tmp, path) catch (e) { return e; }; // Windows 上 path 已存在时曾失败
+~~~
+
+保留旧行为的迁移：
+
+~~~tx
+if (fsExists(path)) { return err("exists"); } fsRename(tmp, path) catch (e) { return e; }; // 要保留“已存在即失败”时先判断；不判断则三个平台都覆盖
+~~~
+
+std/fs 的 fsRename 在三个平台上都覆盖已存在的目标文件（Linux、macOS 的 rename 本来如此；Windows 由 MoveFileW 改为 MoveFileExW 带 MOVEFILE_REPLACE_EXISTING 与 MOVEFILE_WRITE_THROUGH，NTFS 上替换是原子的）。此前 Windows 上目标已存在时返回 Error。依赖“目标已存在即失败”的代码改名前先用 fsExists 判断；目标是目录、或被别的程序打开且未共享删除时仍为 Error。自动应用等级：unavailable。
+
+规范：[D3](../../docs/design/D3-s1-language-spec-v0.65.md#7-内建函数与程序入口)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
+
+## lang.const-literal-compile-time
+
+分类：1；层：lang；首次开发线：0.3.0-beta.4；实际实现：D3 v0.65。
+
+原写法：
+
+~~~tx
+function early(): int { return LIMIT + 1; } const A: int = early(); const LIMIT: int = 41; // 曾在 early 里报运行期错误
+~~~
+
+保留旧行为的迁移：
+
+~~~tx
+function early(): int { return LIMIT + 1; } const A: int = early(); const LIMIT: int = 41; // A 为 42
+~~~
+
+初值为字面量的模块级 const（与声明同类的整数、浮点、布尔字面量，int／float 的负字面量，字符串字面量）是编译期常量：任何时刻读到的都是它的值，不受模块初始化顺序影响，跨模块导入时相同。此前在本模块初始化执行到它的声明之前读到的是空值，使用处报运行期错误。初值为数值、布尔字面量的模块级 let 在模块初始化开始时即有初值。其余模块级绑定仍按声明顺序赋值：数值与布尔类型的在赋值之前被读到时，读取处报“模块全局 X 在初始化之前被读取”。已有程序无须改写。自动应用等级：unavailable。
+
+规范：[D3](../../docs/design/D3-s1-language-spec-v0.65.md#61-模块与导入导入说明符三级规则)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
+
+## lang.value-copy-elision
+
+分类：1；层：lang；首次开发线：0.3.0-beta.4；实际实现：原生代码生成（0.3.0-beta.4）。
+
+原写法：
+
+~~~tx
+enum E { Leaf, Wrap(e: E) } function build(n: int): E { if (n == 0) { return E.Leaf; } return E.Wrap(build(n - 1)); } // build(1500) 曾在构造途中报 4007
+~~~
+
+保留旧行为的迁移：
+
+~~~tx
+enum E { Leaf, Wrap(e: E) } function build(n: int): E { if (n == 0) { return E.Leaf; } return E.Wrap(build(n - 1)); } // build(1500) 构造成功；之后拷贝或比较这个值时报 4007
+~~~
+
+值类型（struct、enum、定长数组）的值语义不变，只是省掉看不出差别的拷贝：字面量、变体构造、按值返回的具名函数调用与 listGet 的结果直接进入目的位置；实参是局部变量、被调函数只读它的字段时不另拷一份。嵌套超过 1024 层的值在被拷贝或比较时才报 4007，所以原先在构造途中（例如递归函数逐层包一层再返回）就报 4007 的程序，现在可能构造成功、到第一次真正拷贝或比较时才报，或者不再报。已有程序无须改写；需要很深的嵌套时仍应改经 Ref 间接。自动应用等级：unavailable。
+
+规范：[D3](../../docs/design/D3-s1-language-spec-v0.65.md#附录-a-实现限制)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
+
+## std.compress-bytes
+
+分类：2；层：std；首次开发线：0.3.0-beta.4；实际实现：标准库（0.3.0-beta.4）。
+
+原写法：
+
+~~~tx
+const out = zlibDecompress(xs)?; // xs、out 为 List<int>
+~~~
+
+保留旧行为的迁移：
+
+~~~tx
+const out = bytesToInts(zlibDecompress(bytesFromInts(xs)?)?); // bytesFromInts、bytesToInts 来自 std/bytes；直接用 Bytes 时省去两次转换
+~~~
+
+std/compress 的全部导出（inflate、inflatePart、zlibDecompress、gzipDecompress、deflateStore、zlibCompressStore、gzipCompressStore、adler32、crc32，连同新增的 deflate、zlibCompress、gzipCompress 与带级别的版本）收发 Bytes，InflatePart.data 为 Bytes；std/image 的 decodePng 收 Bytes，PngImage.pixels 为 Bytes。此前都是元素 0..255 的 List<int>。手里是列表时先经 bytesFromInts（元素不在 0..255 时得 Error），仍要列表时用 bytesToInts；逐字节读写改用 bytesGet／bytesSet／bytesLen。读文件得到的 Bytes 可直接传入。自动应用等级：unavailable。
+
+规范：[D3](../../docs/design/D3-s1-language-spec-v0.65.md#7-内建函数与程序入口)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
+
+## std.hash-sha256-bytes
+
+分类：2；层：std；首次开发线：0.3.0-beta.4；实际实现：标准库（0.3.0-beta.4）。
+
+原写法：
+
+~~~tx
+const d: List<int> = sha256Bytes("abc");
+~~~
+
+保留旧行为的迁移：
+
+~~~tx
+const d: List<int> = bytesToInts(sha256Bytes("abc"));
+~~~
+
+std/hash 的 sha256Bytes 返回 32 字节的 Bytes（此前为 List<int>）；仍要列表时用 std/bytes 的 bytesToInts，取单个字节用 bytesGet。自动应用等级：unavailable。
+
+规范：[D3](../../docs/design/D3-s1-language-spec-v0.65.md#7-内建函数与程序入口)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
+
+## gui.text-key-events
+
+分类：4；层：gui；首次开发线：0.3.0-beta.4；实际实现：GUI 库（0.3.0-beta.4）。
+
+原写法：
+
+~~~tx
+onEvent(app, ID, (r: EventRecord): void => { if (r.kind == EV_KEY_DOWN) { insert(r.x); } }); // EV_KEY_DOWN、EV_TEXT 来自 gui/components
+~~~
+
+保留旧行为的迁移：
+
+~~~tx
+textInput(app, ID); onEvent(app, ID, (r: EventRecord): void => { if (r.kind == EV_TEXT) { insert(r.x); } }); // EV_KEY_DOWN、EV_TEXT 来自 gui/components
+~~~
+
+GUI 的三个后端对产生字符的键（字母、数字、空格、标点，不带 Ctrl／Alt）先发 EV_KEY_DOWN（x 为 VK 码），再发 EV_TEXT（x 为码位）；此前只发字符。用 inputOnKeys、taOnKeys 装配的输入控件无须改动；自己用 onEvent 写的文字输入控件只从 EV_TEXT 取字，并调用一次 textInput(app, id) 声明，否则同一次按键处理两次。没有焦点时键事件不再路由给任何控件，应用级的可打印键改用 onHotkey。重放脚本里在输入框打字的可打印键按下行改写为字符行。自动应用等级：unavailable。
+
+规范：[D3](../../docs/design/D3-s1-language-spec-v0.65.md#7-内建函数与程序入口)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。
+
+## gui.image-pixels-bytes
+
+分类：2；层：gui；首次开发线：0.3.0-beta.4；实际实现：GUI 库（0.3.0-beta.4）。
+
+原写法：
+
+~~~tx
+const img = tryImageFromPixels(px, w, h, 0, 0)?; // px 为 List<int>
+~~~
+
+保留旧行为的迁移：
+
+~~~tx
+const img = tryImageFromPixels(bytesFromInts(px)?, w, h, 0, 0)?;
+~~~
+
+gui/image 的 tryImageFromPixels 收 Bytes（此前为 List<int>），与 std/image 的 PngImage.pixels 一致：传 img.pixels 的写法照旧可用，自己拼的 List<int> 先经 std/bytes 的 bytesFromInts。自动应用等级：unavailable。
+
+规范：[D3](../../docs/design/D3-s1-language-spec-v0.65.md#7-内建函数与程序入口)；[AI 指南](../../docs/ai/llm-guide-s1.md#工具链兼容变更)。

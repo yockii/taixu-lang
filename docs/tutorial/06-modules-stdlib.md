@@ -17,6 +17,12 @@ import { shout } from "example.org/util/strs";    // 包路径：第一段含点
 （大小写也算）——在 Windows、macOS 上能打开、到 Linux 上就打不开的写法，
 三个平台一律报 3008。
 
+模块顶层的 `let`／`const` 在程序进入 `main` 之前初始化：被导入的模块先于导入它的
+模块，模块内按声明顺序自上而下。初值是字面量的 `const`（`const LIMIT: int = 100;`、
+`const NAME: string = "太虚";`）是编译期常量，声明在文件哪里都读得到；别的顶层绑定
+若被前面的初值表达式经函数提前读到，是程序错误——数值、布尔类型的在读取处报
+“模块全局 X 在初始化之前被读取”。把被依赖的绑定声明在前面即可。
+
 ## Map 与 Set：编译器自带
 
 `Map<K, V>` 与 `Set<T>` 由编译器自带的预置库提供，**不用 import**：
@@ -45,7 +51,10 @@ mapClear` 与 `setNew/setAdd/setHas/setRemove/setLen/setToList/setClear`，
 | `std/path` | pathJoin/pathBase/pathDir/pathExt/pathNormalize | 纯函数（同入参恒同出参） |
 | `std/string`、`std/strconv`、`std/fmt` | 字符串工具、数字与字符串互转、格式化 | 纯函数 |
 | `std/json` | `jsonParse`（`Ref<Json> \| Error`）／`jsonStringify` | 纯函数；对象键序＝插入序 |
-| `std/fs`、`std/file` | 整文件读写、按行读、目录操作；流式文件读写 | 依赖宿主文件系统 |
+| `std/fs`、`std/file` | 整文件读写、按行读、目录操作；流式文件读写、刷盘、截断与文件锁 | 依赖宿主文件系统 |
+| `std/compress`、`std/image` | DEFLATE／zlib／gzip 压缩与解压；PNG、BMP 编解码（都收发 `Bytes`） | 纯函数 |
+| `std/fetch`、`std/fetch_download` | HTTP(S) 请求（GET、POST 等）与流式读取；下载到文件、断点续传 | 依赖网络 |
+| `std/net`、`std/http_server`、`std/channel` | 异步 TCP／UDP、HTTP 服务端、线程间通道（08 章） | 依赖网络与线程调度 |
 | `std/random` | 种子化伪随机（同种子同序列） | 种子面可断言 |
 | `std/time`、`std/datetime` | 当前时间；日期时间格式化 | 格式化可断言，墙钟不可 |
 | `std/task`、`std/pool` | TaskGroup 并发上限、超时、分道执行池（08 章） | 调度序确定 |

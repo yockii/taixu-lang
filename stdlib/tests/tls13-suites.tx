@@ -1,0 +1,202 @@
+import { tls13Client, tls13Start, tls13Receive, tls13Write, tls13Close } from "std/tls13_client";
+import { Tls13Client } from "std/tls13_state";
+import { Tls13RecordKeys, tls13TrafficKeys, tls13SuiteTrafficKeys, tls13Seal, tls13Open } from "std/tls13_record";
+import { tls13DefaultSuites, tls13ClientHello, tls13ClientHelloSuites, tls13ParseServerHello, tls13ParseServerHelloSuites, tls13Cursor, tls13Take, tls13Read, tls13Vector, tls13Wrap, tls13Extension, tls13Message, tls13PlainRecord } from "std/tls13_wire";
+import { tls13ExpandLabel } from "std/tls13_kdf";
+import { chacha20Poly1305Seal } from "std/crypto/chacha20_poly1305";
+import { aes128GcmSeal } from "std/crypto/gcm";
+import { x25519PublicKey } from "std/crypto/ecdh";
+import { p256Hex } from "std/crypto/p256_field";
+import { constantTimeEqual } from "std/crypto/subtle";
+
+function vector(name: string): Bytes {
+    const text = readFile("tests/vectors/tls13-suites.txt") catch panic("suite fixture");
+    for (line in strSplit(text, "\n")) {
+        if (len(line) == 0 || byteAt(line, 0) == 35) { continue; } const p = strSplit(line, " ");
+        if (listGet(p, 0) == name) { return p256Hex(listGet(p, 1)); }
+    } panic("missing vector " + name);
+}
+
+// 用固定的随机数、会话号与 X25519 私钥建客户端，使 ClientHello 与其后的全部记录确定。
+// 夹具的 ClientHello 按 4865、4867 的顺序提供两个套件，这里显式设同样的顺序（缺省顺序另有断言）。
+function client(prefix: string): Ref<Tls13Client> {
+    const roots: List<Bytes> = listNew(); listPush(roots, vector("root"));
+    const state = tls13Client("example.test", 1794456000, roots) catch panic("client"); state.suites = [4865, 4867];
+    state.random = vector(prefix + "-random"); state.session = vector(prefix + "-session"); state.privateKey = vector(prefix + "-private");
+    state.publicKey = x25519PublicKey(state.privateKey) catch panic("public key"); return state;
+}
+
+struct Seen { outbound: Bytes, application: Bytes, ready: bool, peerClosed: bool }
+
+function feed(state: Ref<Tls13Client>, data: Bytes, piece: int, eof: bool): Seen {
+    const outbound = bytesNew(0); const application = bytesNew(0); let offset = 0; let ready = false; let closed = false;
+    while (offset < bytesLen(data)) {
+        let n = bytesLen(data) - offset; if (n > piece) { n = piece; }
+        const progress = tls13Receive(state, bytesSlice(data, offset, n), eof && offset + n == bytesLen(data)) catch (e) { panic(e.message); };
+        for (packet in progress.outbound) { bytesAppend(outbound, packet); } for (part in progress.application) { bytesAppend(application, part); }
+        ready = progress.ready; closed = progress.peerClosed; offset = offset + n;
+    }
+    return Seen { outbound: outbound, application: application, ready: ready, peerClosed: closed };
+}
+function joined(records: List<Bytes>): Bytes { const out = bytesNew(0); for (record in records) { bytesAppend(out, record); } return out; }
+function receiveError(state: Ref<Tls13Client>, data: Bytes): string { tls13Receive(state, data, false) catch (e) { return e.message; }; return ""; }
+
+function exchange(prefix: string, suite: int, keySize: int, piece: int): void {
+    const state = client(prefix);
+    assert(bytesEqual(tls13Start(state) catch panic("start"), vector(prefix + "-client-hello")), prefix + " ClientHello offers both suites in order");
+    const flight = feed(state, vector(prefix + "-server-flight"), piece, false);
+    assert(flight.ready && state.phase == 6 && state.suite == suite, prefix + " handshake completes with the selected suite");
+    assert(bytesEqual(flight.outbound, vector(prefix + "-client-finished")), prefix + " client Finished record");
+    const read = state.readKeys; const write = state.writeKeys;
+    if (read == None || write == None) { panic("application keys"); }
+    assert(read.suite == suite && write.suite == suite && bytesLen(read.key) == keySize && bytesLen(write.key) == keySize
+        && bytesLen(read.iv) == 12 && bytesLen(write.iv) == 12 && read.sequence == 0 && write.sequence == 0, prefix + " key, IV and sequence");
+    assert(bytesEqual(joined(tls13Write(state, bytesFromStr("ping")) catch panic("write")), vector(prefix + "-client-app")), prefix + " first application record");
+    const app = feed(state, vector(prefix + "-server-app"), piece, false);
+    assert(bytesLen(app.application) == 4 + 16384 && bytesEqual(bytesSlice(app.application, 0, 4), bytesFromStr("pong")) && read.sequence == 3, prefix + " ticket, padded and full-size records");
+    let i = 0;
+    while (i < 16384) { assert((bytesGet(app.application, 4 + i) catch -1) == i % 256, prefix + " full-size record content"); i = i + 257; }
+    const update = feed(state, vector(prefix + "-server-update"), piece, false);
+    assert(bytesEqual(update.outbound, vector(prefix + "-client-update")), prefix + " key update reply under the old key");
+    const nextRead = state.readKeys; const nextWrite = state.writeKeys;
+    if (nextRead == None || nextWrite == None) { panic("updated keys"); }
+    assert(read.failed && write.failed && nextRead.suite == suite && nextWrite.suite == suite && bytesLen(nextRead.key) == keySize && nextRead.sequence == 0, prefix + " updated keys keep the suite");
+    const later = feed(state, vector(prefix + "-server-app2"), piece, false);
+    assert(bytesEqual(later.application, bytesFromStr("after update")), prefix + " data under the updated key");
+    assert(bytesEqual(joined(tls13Write(state, bytesFromStr("ping again")) catch panic("write")), vector(prefix + "-client-app2")), prefix + " write under the updated key");
+    assert(bytesEqual(joined(tls13Close(state) catch panic("close")), vector(prefix + "-client-close")), prefix + " close_notify");
+    const end = feed(state, vector(prefix + "-server-close"), piece, true);
+    assert(end.peerClosed && !state.failed, prefix + " authenticated closure");
+}
+
+test "TLS 套件：TLS_CHACHA20_POLY1305_SHA256 的完整握手、应用记录、密钥更新与关闭" {
+    exchange("chacha", 4867, 32, 1048576);
+    exchange("chacha", 4867, 32, 7);
+}
+
+test "TLS 套件：TLS_AES_128_GCM_SHA256 的完整握手与同一组步骤" {
+    exchange("aes", 4865, 16, 1048576);
+}
+
+test "TLS 套件：握手记录被篡改、换套件或未提供的套件均失败" {
+    const flight = vector("chacha-server-flight");
+    // 第一条加密记录在 ServerHello（5+122 字节）与 CCS（6 字节）之后。
+    for (at in [138, 200, bytesLen(flight) - 1]) {
+        const state = client("chacha"); tls13Start(state) catch panic("start");
+        const changed = bytesSlice(flight, 0, bytesLen(flight)); bytesSet(changed, at, (bytesGet(changed, at) catch 0) ^ 1);
+        assert(receiveError(state, changed) == "tls13: bad_record_mac" && state.failed, "tampered handshake record " + toStr(at));
+    }
+    // 服务器把套件改成另一个：密钥长度与 AEAD 都不符，首条加密记录即认证失败。
+    const swapped = bytesSlice(flight, 0, bytesLen(flight)); bytesSet(swapped, 5 + 4 + 2 + 32 + 33 + 1, 1);
+    const confused = client("chacha"); tls13Start(confused) catch panic("start");
+    assert(receiveError(confused, swapped) == "tls13: bad_record_mac", "suite swapped in ServerHello");
+    // 只提供 AES-128-GCM 的客户端拒绝选了 ChaCha20-Poly1305 的 ServerHello，反之亦然。
+    const onlyAes = client("chacha"); onlyAes.suites = [4865]; tls13Start(onlyAes) catch panic("start");
+    assert(receiveError(onlyAes, flight) == "tls13: ServerHello changed session, suite or compression", "unoffered ChaCha20-Poly1305");
+    const onlyChacha = client("aes"); onlyChacha.suites = [4867]; tls13Start(onlyChacha) catch panic("start");
+    assert(receiveError(onlyChacha, vector("aes-server-flight")) == "tls13: ServerHello changed session, suite or compression", "unoffered AES-128-GCM");
+}
+
+function suitesOf(hello: Bytes): Bytes {
+    const cursor = tls13Cursor(hello); tls13Take(cursor, 4 + 2 + 32) catch panic("hello header"); tls13Vector(cursor, 1) catch panic("session");
+    return tls13Vector(cursor, 2) catch panic("suites");
+}
+function helloError(suites: List<int>): bool {
+    tls13ClientHelloSuites("example.test", bytesNew(32), bytesNew(32), 29, bytesNew(32), bytesNew(0), suites) catch (e) { return true; }; return false;
+}
+function startError(state: Ref<Tls13Client>): bool { tls13Start(state) catch (e) { return true; }; return false; }
+function serverHello(session: Bytes, suite: int, retry: bool): Bytes {
+    let body = p256Hex("03030102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20");
+    if (retry) { body = p256Hex("0303cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c"); }
+    bytesAppend(body, tls13Wrap(session, 1)); bytesAppend(body, p256Hex(suite == 4867 ? "130300" : (suite == 4865 ? "130100" : "130200")));
+    const extensions = tls13Extension(43, p256Hex("0304"));
+    if (retry) { bytesAppend(extensions, tls13Extension(44, tls13Wrap(bytesFromStr("demo"), 2))); }
+    else { const share = p256Hex("001d"); bytesAppend(share, tls13Wrap(p256Hex("0900000000000000000000000000000000000000000000000000000000000000"), 2)); bytesAppend(extensions, tls13Extension(51, share)); }
+    bytesAppend(body, tls13Wrap(extensions, 2)); return body;
+}
+function parsedSuite(body: Bytes, session: Bytes, suites: List<int>): int { return (tls13ParseServerHelloSuites(body, session, 29, suites) catch (e) { return -1; }).suite; }
+function parsedDefault(body: Bytes, session: Bytes): int { return (tls13ParseServerHello(body, session, 29) catch (e) { return -1; }).suite; }
+
+test "TLS 套件：ClientHello 的套件列表、缺省顺序与 ServerHello 的选择" {
+    const defaults = tls13DefaultSuites();
+    assert(listLen(defaults) == 2 && listGet(defaults, 0) == 4867 && listGet(defaults, 1) == 4865, "default preference order");
+    const hello = tls13ClientHello("example.test", bytesNew(32), bytesNew(32), 29, bytesNew(32), bytesNew(0)) catch panic("hello");
+    assert(bytesEqual(suitesOf(hello), p256Hex("13031301")), "default ClientHello offers ChaCha20-Poly1305 then AES-128-GCM");
+    const state = tls13Client("example.test", 1794456000, listNew()) catch panic("client");
+    assert(listLen(state.suites) == 2 && listGet(state.suites, 0) == 4867 && listGet(state.suites, 1) == 4865 && state.suite == 0, "client state defaults");
+    state.suites = [4867]; const record = tls13Start(state) catch panic("start");
+    assert(bytesEqual(suitesOf(bytesSlice(record, 5, bytesLen(record) - 5)), p256Hex("1303")), "restricted offer");
+    const reversed = tls13ClientHelloSuites("example.test", bytesNew(32), bytesNew(32), 29, bytesNew(32), bytesNew(0), [4865, 4867]) catch panic("reversed");
+    assert(bytesEqual(suitesOf(reversed), p256Hex("13011303")), "caller order is kept");
+    assert(helloError(listNew()) && helloError([4866]) && helloError([4865, 4865]) && helloError([4867, 4867]) && helloError([4865, 4867, 4865]) && helloError([0]), "invalid suite lists");
+    const bad = tls13Client("example.test", 1794456000, listNew()) catch panic("client"); bad.suites = listNew();
+    assert(startError(bad) && bad.failed, "empty offer cannot start");
+    const session = bytesNew(32);
+    assert(parsedSuite(serverHello(session, 4867, false), session, [4865, 4867]) == 4867 && parsedSuite(serverHello(session, 4865, false), session, [4865, 4867]) == 4865, "either offered suite");
+    assert(parsedSuite(serverHello(session, 4866, false), session, [4865, 4867]) == -1 && parsedSuite(serverHello(session, 4867, false), session, [4865]) == -1
+        && parsedSuite(serverHello(session, 4865, false), session, [4867]) == -1, "unoffered suite");
+    assert(parsedDefault(serverHello(session, 4865, false), session) == 4865 && parsedDefault(serverHello(session, 4867, false), session) == -1, "three-argument form accepts AES-128-GCM only");
+}
+
+test "TLS 套件：重试后的 ServerHello 须沿用 HelloRetryRequest 选的套件" {
+    for (second in [4865, 4867]) {
+        const state = tls13Client("example.test", 1794456000, listNew()) catch panic("client"); tls13Start(state) catch panic("start");
+        const retry = tls13PlainRecord(22, tls13Message(2, serverHello(state.session, 4867, true)), 771);
+        const progress = tls13Receive(state, retry, false) catch (e) { panic(e.message); };
+        assert(state.retried && state.suite == 4867 && state.phase == 1 && listLen(progress.outbound) == 2, "retry records the suite");
+        const second_hello = listGet(progress.outbound, 1);
+        assert(bytesEqual(suitesOf(bytesSlice(second_hello, 5, bytesLen(second_hello) - 5)), p256Hex("13031301")), "second ClientHello repeats the offer");
+        const message = receiveError(state, tls13PlainRecord(22, tls13Message(2, serverHello(state.session, second, false)), 771));
+        if (second == 4865) { assert(message == "tls13: ServerHello changed the retry cipher suite" && state.failed, "suite changed after retry"); }
+        else {
+            const keys = state.readKeys; if (keys == None) { panic("handshake keys after retry: " + message); }
+            assert(message == "" && state.phase == 2 && keys.suite == 4867 && bytesLen(keys.key) == 32, "same suite after retry");
+        }
+    }
+}
+
+function openFails(state: Ref<Tls13RecordKeys>, record: Bytes): bool { tls13Open(state, record) catch (e) { return true; }; return false; }
+function sealFails(state: Ref<Tls13RecordKeys>, kind: int, data: Bytes): bool { tls13Seal(state, kind, data, 0) catch (e) { return true; }; return false; }
+function keysFail(suite: int): bool { tls13SuiteTrafficKeys(suite, bytesNew(32)) catch (e) { return true; }; return false; }
+function keys(suite: int): Ref<Tls13RecordKeys> { return tls13SuiteTrafficKeys(suite, bytesNew(32)) catch panic("traffic keys"); }
+
+test "TLS 记录：ChaCha20-Poly1305 的密钥长度、nonce 构造、篡改与套件隔离" {
+    const secret = bytesNew(32); const writer = keys(4867); const reader = keys(4867);
+    assert(writer.suite == 4867 && bytesLen(writer.key) == 32 && bytesLen(writer.iv) == 12, "32-byte key and 12-byte IV");
+    assert(constantTimeEqual(writer.key, tls13ExpandLabel(secret, "key", bytesNew(0), 32) catch panic("key")) && constantTimeEqual(writer.iv, tls13ExpandLabel(secret, "iv", bytesNew(0), 12) catch panic("iv")), "key and IV labels");
+    const legacy = tls13TrafficKeys(secret) catch panic("legacy"); const aes = keys(4865);
+    assert(legacy.suite == 4865 && bytesLen(legacy.key) == 16 && constantTimeEqual(legacy.key, aes.key) && constantTimeEqual(legacy.iv, aes.iv), "one-argument form stays AES-128-GCM");
+    assert(keysFail(4866) && keysFail(0) && keysFail(-1), "unsupported suites");
+    // 序号 0x010203：nonce 是 IV 与 64 位大端序号右对齐异或（RFC 8446 §5.3），与直接调用 AEAD 的结果逐字节相同。
+    for (suite in [4867, 4865]) {
+        const w = keys(suite); const r = keys(suite); w.sequence = 66051; r.sequence = 66051;
+        const content = bytesFromStr("sequence bound"); const record = tls13Seal(w, 23, content, 2) catch panic("seal");
+        const nonce = bytesSlice(w.iv, 0, 12); const sequence = p256Hex("000000000000000000010203"); let i = 0;
+        while (i < 12) { bytesSet(nonce, i, (bytesGet(nonce, i) catch 0) ^ (bytesGet(sequence, i) catch 0)); i = i + 1; }
+        const inner = bytesSlice(content, 0, bytesLen(content)); bytesAppend(inner, p256Hex("170000"));
+        const expected = p256Hex("1703030021");
+        if (suite == 4867) { bytesAppend(expected, chacha20Poly1305Seal(w.key, nonce, p256Hex("1703030021"), inner) catch panic("AEAD")); }
+        else { bytesAppend(expected, aes128GcmSeal(w.key, nonce, p256Hex("1703030021"), inner) catch panic("AEAD")); }
+        assert(bytesEqual(record, expected) && w.sequence == 66052, "nonce construction for suite " + toStr(suite));
+        const opened = tls13Open(r, record) catch panic("open");
+        assert(opened.contentType == 23 && bytesEqual(opened.content, content) && r.sequence == 66052, "round trip for suite " + toStr(suite));
+    }
+    const a = tls13Seal(writer, 23, bytesFromStr("first"), 0) catch panic("first"); const b = tls13Seal(writer, 23, bytesFromStr("second"), 3) catch panic("second");
+    assert(bytesEqual((tls13Open(reader, a) catch panic("open first")).content, bytesFromStr("first")), "first");
+    assert(openFails(reader, a) && reader.failed && openFails(reader, b), "replay destroys read state");
+    assert(openFails(keys(4867), b), "reordering rejected");
+    let i = 0;
+    while (i < bytesLen(a)) {
+        const broken = bytesSlice(a, 0, bytesLen(a)); bytesSet(broken, i, (bytesGet(broken, i) catch 0) ^ 1);
+        const r = keys(4867); assert(openFails(r, broken) && r.failed && openFails(r, a), "tamper " + toStr(i));
+        const truncated = keys(4867); assert(openFails(truncated, bytesSlice(a, 0, i)) && truncated.failed, "truncate " + toStr(i)); i = i + 1;
+    }
+    assert(openFails(keys(4865), a) && openFails(keys(4867), tls13Seal(keys(4865), 23, bytesFromStr("first"), 0) catch panic("aes record")), "records do not open under the other suite");
+    const full = keys(4867); const fullReader = keys(4867);
+    const largest = tls13Seal(full, 23, bytesNew(16384), 0) catch panic("max content");
+    assert(bytesLen(largest) == 5 + 16384 + 1 + 16 && bytesLen((tls13Open(fullReader, largest) catch panic("max open")).content) == 16384, "full-size record");
+    const mismatched = keys(4867); mismatched.key = bytesNew(16);
+    assert(sealFails(mismatched, 23, bytesNew(1)), "key length must match the suite");
+    const capped = keys(4867); capped.sequence = 16777216;
+    assert(sealFails(capped, 23, bytesNew(1)), "per-key record limit");
+}

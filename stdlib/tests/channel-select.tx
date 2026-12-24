@@ -1,0 +1,365 @@
+// std/channel 的选择器：元素类型不同的通道映射到同一个 enum；不等的 selectTry；轮转（确定的命中序列）；同一通道内保序；关闭与
+// onClosed；截止；跨线程唤醒；两线程各用选择器来回十万次（唤醒不丢）；多发多收；外层 timeout 反复取消；等待不堆积；公平。
+// 跨线程的断言只取与调度无关的结果（条数、和、比例）；会等的地方都带截止，挂住即失败而不是卡死。
+import { Channel, ChannelError, Select, channelNew, channelSend, channelClose, channelTryRecv, channelPendingWaits, selectNew, selectRecv, selectOnClosed, selectTry, selectWait, selectWaitUntil, selectLive } from "std/channel";
+import { deadlineAfterMs } from "std/deadline";
+import { timeout } from "std/task";
+
+enum Ev { Num(n: int), Word(w: string), Tick(t: int), End(k: int) }
+
+function show(ev: Ev): string {
+    return switch (ev) {
+        case Num(n) => "n" + toStr(n),
+        case Word(w) => "w" + w,
+        case Tick(t) => "t" + toStr(t),
+        case End(k) => "end" + toStr(k),
+    };
+}
+
+function showOpt(ev: Ev?): string {
+    if (ev == None) { return "none"; }
+    return show(ev ?? Ev.End(-1));
+}
+
+function kind(e: Error): string {
+    if (errAs<ChannelError>(e) == None) { return "other: " + e.message; }
+    return e.message;
+}
+
+function sendInt(ch: Channel<int>, v: int): void {
+    channelSend(ch, v) catch (e) { panic("send failed: " + e.message); };
+}
+
+function sendStr(ch: Channel<string>, v: string): void {
+    channelSend(ch, v) catch (e) { panic("send failed: " + e.message); };
+}
+
+function tries(s: Ref<Select<Ev>>, n: int): string {
+    let out = "";
+    for (i in range(0, n)) {
+        if (i > 0) { out = out + " "; }
+        out = out + showOpt(selectTry(s));
+    }
+    return out;
+}
+
+test "不同元素类型的通道映射到同一个 enum" {
+    const a: Channel<int> = channelNew(4);
+    const b: Channel<string> = channelNew(4);
+    const s = selectNew<Ev>();
+    assert(selectRecv(s, a, (v: int): Ev => Ev.Num(v)) == 0, "first arm");
+    assert(selectRecv(s, b, (w: string): Ev => Ev.Word(w)) == 1, "second arm");
+    assert(selectLive(s) == 2, "two live arms");
+    sendInt(a, 1);
+    sendStr(b, "x");
+    assert(show((await selectWait(s)) catch Ev.End(-1)) == "n1", "int arm");
+    assert(show((await selectWait(s)) catch Ev.End(-1)) == "wx", "string arm");
+}
+
+test "selectTry 全空得 None，不登记等待" {
+    const a: Channel<int> = channelNew(1);
+    const b: Channel<string> = channelNew(1);
+    const s = selectNew<Ev>();
+    selectRecv(s, a, (v: int): Ev => Ev.Num(v));
+    selectRecv(s, b, (w: string): Ev => Ev.Word(w));
+    assert(tries(s, 2) == "none none", "nothing ready");
+    assert(channelPendingWaits(a) == 0 && channelPendingWaits(b) == 0, "no wait registered");
+}
+
+test "轮转：都有值时依次命中，一直有值的分支不会饿死别的分支" {
+    const a: Channel<int> = channelNew(8);
+    const b: Channel<string> = channelNew(8);
+    const s = selectNew<Ev>();
+    selectRecv(s, a, (v: int): Ev => Ev.Num(v));
+    selectRecv(s, b, (w: string): Ev => Ev.Word(w));
+    for (i in range(0, 5)) { sendInt(a, i); }
+    for (w in ["p", "q", "r", "s", "t"]) { sendStr(b, w); }
+    assert(tries(s, 11) == "n0 wp n1 wq n2 wr n3 ws n4 wt none", "strict alternation");
+    // 三个通道，c 每次被取走后立刻补上：a、b 照样按轮次命中。
+    const c: Channel<int> = channelNew(1);
+    const s3 = selectNew<Ev>();
+    selectRecv(s3, a, (v: int): Ev => Ev.Num(v));
+    selectRecv(s3, b, (w: string): Ev => Ev.Word(w));
+    selectRecv(s3, c, (t: int): Ev => Ev.Tick(t));
+    for (i in range(0, 3)) { sendInt(a, i); }
+    for (w in ["x", "y", "z"]) { sendStr(b, w); }
+    sendInt(c, 0);
+    let got = "";
+    for (i in range(0, 11)) {
+        const ev = selectTry(s3) ?? Ev.End(-1);
+        const text = show(ev);
+        if (strFind(text, "t") == 0) { sendInt(c, i + 1); }
+        if (i > 0) { got = got + " "; }
+        got = got + text;
+    }
+    assert(got == "n0 wx t0 n1 wy t3 n2 wz t6 t9 t10", "rotation with a always-ready arm: " + got);
+}
+
+test "同一通道内先进先出" {
+    const a: Channel<int> = channelNew(128);
+    const b: Channel<string> = channelNew(64);
+    const s = selectNew<Ev>();
+    selectRecv(s, a, (v: int): Ev => Ev.Num(v));
+    selectRecv(s, b, (w: string): Ev => Ev.Word(w));
+    for (i in range(1, 101)) { sendInt(a, i); }
+    for (i in range(0, 50)) { sendStr(b, toStr(i)); }
+    let lastN = 0;
+    let lastW = -1;
+    let count = 0;
+    let ordered = true;
+    while (true) {
+        const ev = selectTry(s) ?? Ev.End(-1);
+        if (show(ev) == "end-1") { break; }
+        const n = switch (ev) {
+            case Num(v) => v,
+            else => -1,
+        };
+        const nextWord = switch (ev) {
+            case Word(w) => w == toStr(lastW + 1),
+            else => false,
+        };
+        if (n >= 0) {
+            ordered = ordered && n == lastN + 1;
+            lastN = n;
+        } else {
+            ordered = ordered && nextWord;
+            lastW = lastW + 1;
+        }
+        count = count + 1;
+    }
+    assert(ordered, "each channel keeps its order");
+    assert(count == 150 && lastN == 100 && lastW == 49, "all values received");
+}
+
+test "关闭：先取完余量，onClosed 命中一次，没登记的静默停用，全部停用后得 Closed" {
+    const a: Channel<int> = channelNew(4);
+    const b: Channel<string> = channelNew(1);
+    const c: Channel<int> = channelNew(1);
+    const s = selectNew<Ev>();
+    const ka = selectRecv(s, a, (v: int): Ev => Ev.Num(v));
+    selectRecv(s, b, (w: string): Ev => Ev.Word(w));
+    const kc = selectRecv(s, c, (t: int): Ev => Ev.Tick(t));
+    selectOnClosed(s, ka, (): Ev => Ev.End(ka));
+    selectOnClosed(s, kc, (): Ev => Ev.End(kc));
+    for (i in range(1, 4)) { sendInt(a, i); }
+    channelClose(a);
+    channelClose(b);
+    assert(tries(s, 5) == "n1 n2 n3 end0 none", "remaining values, then onClosed once");
+    assert(selectLive(s) == 1, "only c is still live");
+    sendInt(c, 7);
+    channelClose(c);
+    assert(show((await selectWait(s)) catch Ev.End(-1)) == "t7", "value before close");
+    assert(show((await selectWait(s)) catch Ev.End(-1)) == "end2", "onClosed of c");
+    assert(selectLive(s) == 0, "no live arm");
+    assert(((await waitKind(s, 0)) catch "err") == "channel: closed", "all arms closed");
+    assert(showOpt(selectTry(s)) == "none", "selectTry after all closed");
+    assert(((await waitKind(s, deadlineAfterMs(1000) catch 0)) catch "err") == "channel: closed", "until after all closed");
+}
+
+async function waitKind(s: Ref<Select<Ev>>, deadline: int): string {
+    const ev = (await selectWaitUntil(s, deadline)) catch (e) { return kind(e); };
+    return show(ev);
+}
+
+test "截止：到期得 TimedOut，负值截止有值仍取到，全空立即 TimedOut" {
+    const a: Channel<int> = channelNew(1);
+    const b: Channel<string> = channelNew(1);
+    const s = selectNew<Ev>();
+    selectRecv(s, a, (v: int): Ev => Ev.Num(v));
+    selectRecv(s, b, (w: string): Ev => Ev.Word(w));
+    assert(((await waitKind(s, deadlineAfterMs(20) catch 0)) catch "err") == "channel: timed out", "deadline passed");
+    assert(channelPendingWaits(a) == 0 && channelPendingWaits(b) == 0, "waits withdrawn after the deadline");
+    assert(((await waitKind(s, -1)) catch "err") == "channel: timed out", "negative deadline, nothing ready");
+    sendStr(b, "now");
+    assert(((await waitKind(s, -1)) catch "err") == "wnow", "negative deadline still takes a ready value");
+}
+
+test "跨线程唤醒：先进入等待，另一线程稍后发值" {
+    const a: Channel<int> = channelNew(1);
+    const b: Channel<string> = channelNew(1);
+    const s = selectNew<Ev>();
+    selectRecv(s, a, (v: int): Ev => Ev.Num(v));
+    selectRecv(s, b, (w: string): Ev => Ev.Word(w));
+    const p = threadSpawn((): int => {
+            await sleepMs(10) catch (e) { return -1; };
+            channelSend(b, "late") catch (e) { return -2; };
+            return 0;
+        });
+    assert(((await waitKind(s, deadlineAfterMs(20000) catch 0)) catch "err") == "wlate", "woken by another thread");
+    assert((threadJoin(p) catch -1) == 0, "producer");
+    assert(channelPendingWaits(a) == 0, "the losing wait is withdrawn");
+}
+
+test "唤醒不丢：两个线程经两个容量 1 的通道各用选择器来回十万次" {
+    const ping: Channel<int> = channelNew(1);
+    const pong: Channel<int> = channelNew(1);
+    const quietA: Channel<string> = channelNew(1);
+    const quietB: Channel<string> = channelNew(1);
+    const t = threadSpawn((): int => {
+            const s = selectNew<int>();
+            selectRecv(s, quietA, (w: string): int => -1);
+            selectRecv(s, ping, (v: int): int => v);
+            const dl = deadlineAfterMs(120000) catch 0;
+            let n = 0;
+            while (n < 100000) {
+                const v = (await selectWaitUntil(s, dl)) catch (e) { return -1; };
+                if (v != n) { return -2; }
+                channelSend(pong, v) catch (e) { return -3; };
+                n = n + 1;
+            }
+            return n;
+        });
+    const s = selectNew<int>();
+    selectRecv(s, pong, (v: int): int => v);
+    selectRecv(s, quietB, (w: string): int => -1);
+    const dl = deadlineAfterMs(120000) catch 0;
+    let n = 0;
+    let ok = true;
+    while (n < 100000 && ok) {
+        channelSend(ping, n) catch (e) { ok = false; };
+        const v = (await selectWaitUntil(s, dl)) catch -1;
+        ok = ok && v == n;
+        n = n + 1;
+    }
+    assert(ok && n == 100000, "every round trip completed");
+    assert((threadJoin(t) catch -9) == 100000, "the other side completed");
+}
+
+test "多发多收：两个消费者各自用选择器收两个通道，条数与和正确" {
+    const xs: Channel<int> = channelNew(16);
+    const ws: Channel<string> = channelNew(16);
+    const seen = sharedNew(atomicNew(0));
+    const consumers: List<Thread<int>> = listNew();
+    for (c in range(0, 2)) {
+        listPush(consumers, threadSpawn((): int => {
+                    const s = selectNew<int>();
+                    selectRecv(s, xs, (v: int): int => v);
+                    selectRecv(s, ws, (w: string): int => 1000000 * len(w));
+                    let sum = 0;
+                    while (true) {
+                        const v = (await selectWait(s)) catch (e) { break; };
+                        sum = sum + v;
+                        atomicAdd(sharedGet(seen), 1);
+                    }
+                    return sum;
+                }));
+    }
+    const producers: List<Thread<int>> = listNew();
+    for (p in range(0, 2)) {
+        listPush(producers, threadSpawn((): int => {
+                    for (i in range(1, 3001)) {
+                        channelSend(xs, p * 3000 + i) catch (e) { return -1; };
+                    }
+                    return 0;
+                }));
+    }
+    listPush(producers, threadSpawn((): int => {
+                for (i in range(0, 3000)) {
+                    let w = "a";
+                    if (i % 2 == 1) { w = "bb"; }
+                    channelSend(ws, w) catch (e) { return -1; };
+                }
+                return 0;
+            }));
+    for (t in producers) { assert((threadJoin(t) catch -9) == 0, "producer"); }
+    channelClose(xs);
+    channelClose(ws);
+    let total = 0;
+    for (t in consumers) { total = total + (threadJoin(t) catch 0); }
+    // 1..6000 的和 18003000；1500 个 "a" 与 1500 个 "bb"：4500 个百万。
+    assert(atomicLoad(sharedGet(seen)) == 9000, "every message received once");
+    assert(total == 18003000 + 4500000000, "sum of all messages");
+}
+
+test "外层 timeout 反复取消：不丢、不堆积，之后照常收值" {
+    const a: Channel<int> = channelNew(1);
+    const b: Channel<string> = channelNew(1);
+    const s = selectNew<Ev>();
+    selectRecv(s, a, (v: int): Ev => Ev.Num(v));
+    selectRecv(s, b, (w: string): Ev => Ev.Word(w));
+    let timedOut = 0;
+    for (i in range(0, 100)) {
+        (await timeout(selectWait(s), 1)) catch (e) { timedOut = timedOut + 1; continue; };
+    }
+    assert(timedOut == 100, "every select timed out");
+    assert(channelPendingWaits(a) == 0 && channelPendingWaits(b) == 0, "cancelled selects left no waits");
+    sendInt(a, 3);
+    assert(show((await selectWait(s)) catch Ev.End(-1)) == "n3", "value after many cancelled selects");
+}
+
+async function feed(busy: Channel<int>, idle: Channel<string>, v: int): int {
+    // 让一轮：选择器（selectWait 里再起的任务）先登记好等待。
+    await sleepMs(0) catch (e) { return -2; };
+    channelSend(busy, v) catch (e) { return -1; };
+    return channelPendingWaits(idle);
+}
+
+test "等待不堆积：任务通道忙、控制通道空闲，十万轮" {
+    const idle: Channel<string> = channelNew(1);
+    const busy: Channel<int> = channelNew(1);
+    const s = selectNew<Ev>();
+    selectRecv(s, idle, (w: string): Ev => Ev.Word(w));
+    selectRecv(s, busy, (v: int): Ev => Ev.Num(v));
+    let good = 0;
+    let waited = 0;
+    for (i in range(0, 100000)) {
+        // 选择器先跑、在两个空通道上登记等待并挂起；feed 随后发值，选择器醒来取走，输掉的空闲通道上的等待随即撤掉。
+        const got = selectWait(s);
+        const fed = feed(busy, idle, i);
+        const ev = (await got) catch Ev.End(-1);
+        if (((await fed) catch -1) == 1) { waited = waited + 1; }
+        if (show(ev) == "n" + toStr(i)) { good = good + 1; }
+    }
+    assert(good == 100000, "every round got the busy channel's value");
+    assert(waited == 100000, "the select was really waiting on the idle channel every round");
+    assert(channelPendingWaits(idle) == 0 && channelPendingWaits(busy) == 0, "no wait left");
+}
+
+function keepFull(ch: Channel<int>, stop: Shared<Atomic<int>>, ready: Shared<Atomic<int>>): Thread<int> {
+    return threadSpawn((): int => {
+            let i = 0;
+            while (atomicLoad(sharedGet(stop)) == 0) {
+                channelSend(ch, i) catch (e) { break; };
+                i = i + 1;
+                if (i == 1024) { atomicAdd(sharedGet(ready), 1); }
+            }
+            return i;
+        });
+}
+
+test "公平：三个通道都由生产者保持有值时，各分支命中数相差不超过 5%" {
+    const stop = sharedNew(atomicNew(0));
+    const ready = sharedNew(atomicNew(0));
+    const chs: List<Channel<int>> = listNew();
+    const ts: List<Thread<int>> = listNew();
+    const s = selectNew<int>();
+    for (k in range(0, 3)) {
+        const ch: Channel<int> = channelNew(1024);
+        listPush(chs, ch);
+        listPush(ts, keepFull(ch, stop, ready));
+        selectRecv(s, ch, (v: int): int => k);
+    }
+    let spins = 0;
+    while (atomicLoad(sharedGet(ready)) < 3 && spins < 20000) {
+        await sleepMs(1) catch (e) {};
+        spins = spins + 1;
+    }
+    assert(atomicLoad(sharedGet(ready)) == 3, "producers filled their channels");
+    const hits: List<int> = listNew();
+    for (k in range(0, 3)) { listPush(hits, 0); }
+    for (i in range(0, 30000)) {
+        const k = (await selectWait(s)) catch -1;
+        assert(k >= 0, "select failed");
+        listSet(hits, k, listGet(hits, k) + 1);
+    }
+    atomicStore(sharedGet(stop), 1);
+    for (ch in chs) { channelClose(ch); }
+    for (t in ts) { threadJoin(t) catch 0; }
+    let lo = 30000;
+    let hi = 0;
+    for (h in hits) {
+        if (h < lo) { lo = h; }
+        if (h > hi) { hi = h; }
+    }
+    assert(hi * 100 <= lo * 105, "hits " + toStr(listGet(hits, 0)) + " " + toStr(listGet(hits, 1)) + " " + toStr(listGet(hits, 2)));
+}

@@ -1,9 +1,9 @@
 # 太虚速查手册（quickref）
 
 写码时随手查的单文件手册：语言面、内建函数、诊断码、命令行子命令与标准库
-模块，对应 0.3.0-beta.3。与[入门教程](tutorial/README.md)配套——教程讲
+模块，对应 0.3.0-beta.4。与[入门教程](tutorial/README.md)配套——教程讲
 “怎么用”，本手册管“查细节”；语言的权威定义见
-语言规范。
+[语言规范](design/D3-s1-language-spec-v0.65.md)。
 
 诊断码一节与 `taixu explain` 的输出同源。若发现手册与工具实际行为不一致，
 以工具为准，并欢迎反馈。
@@ -30,7 +30,7 @@
 | 失败联合 | `T \| Error`、`T \| E` | 可能故障的结果 |
 | 堆引用 | `Ref<T>` | `new T { ... }` 构造；`.` 自动解引用；引用计数；按同一性比较 |
 | 弱引用 | `Weak<T>` | `weak(r)` 构造；`deref(w)` 得 `T?`（值拷贝） |
-| 动态序列 | `List<T>` | `listNew()` 构造；句柄共享；元素可为值类型（存取拷贝），不能是 `T?`／`T \| Error` |
+| 动态序列 | `List<T>` | `listNew()` 构造；句柄共享；元素可为值类型（存取拷贝）与 `T?`，不能是 `T \| Error` |
 | 映射与集合 | `Map<K, V>`、`Set<T>` | 编译器自带（不用 import）；键须可哈希；插入序迭代；句柄共享 |
 | 数组与切片 | `[N]T`／`[]T` | 数组值拷贝、按内容比较；切片共享、按同一性比较；字面量 `[1, 2, 3]` |
 | 字节 | `Bytes` | 可变字节序列，句柄共享；`==` 比句柄，内容比较用 `bytesEqual` |
@@ -47,8 +47,9 @@
 if (cond) { ... } else { ... }        // cond 严格 bool
 while (cond) { ... }
 for (let i = 0; i < n; i += 1) { ... }   // 复合赋值 += -= *= /= %= &= |= ^=（v0.49）；没有 ++／--
-for (x in xs) { ... }                 // List/string(字节)/[N]T/[]T/Map(键)/Set/Gen
-for (k, v in m) { ... }               // 双变量只用于 Map
+for (x in xs) { ... }                 // List/string(码点)/[N]T/[]T/Map(键)/Set/Gen
+for (k, v in m) { ... }               // 双变量：Map(键, 值)、List/数组/切片(下标, 元素)、string(字节偏移, 码点)
+for (i in range(n)) { ... }           // 计数循环 0..n-1，不分配；range(a, b) 即 a..b-1
 const s = n > 0 ? "正" : "非正";      // 三元（v0.50）：最低一层、右结合；条件以后缀 ? 结尾须加括号
 const r = switch (v) {                // switch 是表达式
     case Variant(a, b) => expr,       // 模式＝enum 变体（字段可绑定）
@@ -103,7 +104,10 @@ const (a, b) = xs;                           // 解构声明：每个都是 T?
 ```
 
 插值段的类型＝`toStr` 能接受的类型；不支持嵌套模板串；串内 `` \` ``/`\$`
-转义。位运算 `& | ^ ~ << >> >>>`（`>>` 算术、`>>>` 逻辑右移；移位位数
+转义。模块顶层的 `let`／`const` 按声明顺序初始化、被导入的模块在先；初值是字面量的
+`const` 是编译期常量，声明在后面也读得到，其余绑定在赋值之前被读到是错误
+（数值、布尔类型的在读取处报“模块全局 X 在初始化之前被读取”，v0.65）。
+位运算 `& | ^ ~ << >> >>>`（`>>` 算术、`>>>` 逻辑右移；移位位数
 0..63，越界 4016）。
 
 ---
@@ -145,14 +149,14 @@ const (a, b) = xs;                           // 解构声明：每个都是 T?
 | `strSlice` | `(string, int, int) string` | `strSlice(s, from, to)`，字节区间 `[from, to)`；越界、`to < from` 或切在字符中间 4002（v0.52） |
 | `strFind` | `(string, string) int` | 首现位置（字节下标）；缺席 `-1`；可直接交给 `strSlice`（v0.52） |
 | `strCompare` | `(string, string) int` | 按字节字典序（即码点序）：-1／0／1（v0.52） |
-
-字符串的整数位置与长度一律按字节：`len`、`byteAt`、`strSlice`、`strFind` 一套（v0.52）；要字符就迭代（`for (c in s)` 得码点），
-按“字”数的少数场合用 `std/utf8` 的 `slice`／`find`／`count`。`strSub`／`strIndexOf`／`strByteSub`／`strByteIndexOf` 已移除（3001，诊断给改写）。
 | `strSplit` | `(string, string) List<string>` | 分隔符切分（保留空片；空分隔符为运行期错误） |
 | `imul` | `(int, int) int` | 64 位环绕乘 |
 | `wrapTo` | `wrapTo<T>(整数) T` | 截断转换（取低位，不检查） |
 | `wrapAdd`／`wrapSub`／`wrapMul` | `<T>(T, T) T` | 按整数类型 `T` 的宽度环绕加减乘 |
 | `floatToBits`／`floatFromBits` | `(float) int`／`(int) float` | 双精度与 64 位模式互转 |
+
+字符串的整数位置与长度一律按字节：`len`、`byteAt`、`strSlice`、`strFind` 一套（v0.52）；要字符就迭代（`for (c in s)` 得码点），
+按“字”数的少数场合用 `std/utf8` 的 `slice`／`find`／`count`。`strSub`／`strIndexOf`／`strByteSub`／`strByteIndexOf` 已移除（3001，诊断给改写）。
 
 ### List
 
@@ -237,7 +241,7 @@ const (a, b) = xs;                           // 解构声明：每个都是 T?
 
 ---
 
-## 3. 诊断码（`taixu explain [码]` 同源，共 74 个，含已退役的 4015）
+## 3. 诊断码（`taixu explain [码]` 同源，共 75 个，含已退役的 4015）
 
 编译期诊断形如 `文件:行:列: error 3006: 消息`，并提示
 `处置详见: taixu explain 3006`；运行期错误形如
@@ -301,7 +305,7 @@ const (a, b) = xs;                           // 解构声明：每个都是 T?
 | 3034 | fixed_width | 定宽数值用法不合法（字面量越界、无公共类型、无符号取负等） |
 | 3035 | not_sendable | 值不能跨线程发送（含 Weak、Future、Gen、Thread、平台句柄等） |
 | 3036 | dead_copy_write | 对 struct 拷贝的字段写入之后再没读取、传出或返回（拷贝不写回原处） |
-| 3037 | bad_manifest | 包清单 pkg.tx 不合规：只能有一条 `const pkg = { … }`，字段限 name、version、langMin、deps、replace，包路径第一段须含“.” |
+| 3037 | bad_manifest | 包清单 pkg.tx 不合规：只能有一条 `const pkg = { … }`，字段限 name、version、langMin、caps、deps、replace，包路径第一段须含“.” |
 | 3038 | bad_package_graph | 包图不成立：写版本的依赖不在缓存里（运行 taixu pkg get）、vendor 版本不符、local 依赖没有 replace、目录里没有 pkg.tx 或其 name 与路径不同、langMin 高于工具链 |
 | 3039 | capability_undeclared | 程序引用到的依赖函数用到敏感能力而该包 pkg.tx 的 caps 未声明（给出包名、能力与调用链） |
 
@@ -358,8 +362,9 @@ const (a, b) = xs;                           // 解构声明：每个都是 T?
 | `taixu init <名> [--template=console\|library\|gui]` | 脚手架（也可 `taixu init <模板> <名>`）；三个模板都带 `<名>/pkg.tx`，console 另生成 `<名>/main.tx`，gui 另生成重放脚本与期望输出（要用外部 GUI 库） |
 | `taixu pkg init\|add\|lock\|verify` | 包管理试验版（本地依赖）：`init [--name <包路径>]` 写 pkg.tx 与锁；`add <包路径> --dir <目录>` 加依赖与主项目替代；`lock` 重写 taixu.lock；`verify [--format=json]` 与锁比较。见[教程第 06 章](tutorial/06-modules-stdlib.md) |
 | `taixu pkg get\|vendor\|serve` | `get [<包路径>@<版本>] [--allow <包路径>=<能力>] [--offline] [--jobs N]`：先取清单、确认能力后再下载代码（GitHub、GitLab、Bitbucket、Codeberg、Gitee），重试与续传；令牌 `TAIXU_PKG_AUTH` 或 netrc；镜像 `TAIXU_PKG_MIRROR`。`vendor` 复制进 vendor/。`serve [--addr 127.0.0.1:7070] [--upstream <基地址>] [--offline]`：把缓存当镜像提供，缺的按需回源（不带令牌） |
+| `taixu pkg report\|why\|audit` | `report <入口.tx>` 按包列出声明的与实际用到的能力；`why <能力> <入口.tx>` 指出哪个包经什么调用链用到它；`audit` 在库目录里查漏声明的能力 |
 | `taixu bench [--rounds N] <file.tx>` | 编译一次、多轮运行计时（中位／最小／最大） |
-| `taixu disasm [--target=…] <file.tx>` | 按函数和源码行显示生成的汇编（目前只有 x86_64） |
+| `taixu disasm [--target=…] <file.tx>` | 按函数和源码行显示生成的汇编（各目标都可看） |
 | `taixu profile compile <file.tx>` | 编译画像（`taixu profile compile --help` 看用法） |
 | `taixu lsp [--stdio]` | 语言服务器 |
 | `taixu dap` | 调试适配器（Debug Adapter Protocol，stdio） |
@@ -372,7 +377,7 @@ const (a, b) = xs;                           // 解构声明：每个都是 T?
 
 | 选项 | 适用 | 作用 |
 |---|---|---|
-| `--target=…` | build、disasm | `windows`、`linux`、`macos`（按本机架构）或 `x86_64-windows`、`x86_64-linux`、`x86_64-macos`、`aarch64-macos` |
+| `--target=…` | build、disasm、profile compile | `windows`、`linux`、`macos`（按本机架构）或 `x86_64-windows`、`x86_64-linux`、`x86_64-macos`、`aarch64-macos`、`aarch64-linux`、`loongarch64-linux`、`riscv64-linux`、`aarch64-windows`（后四个没有发布包，只供交叉编译） |
 | `--out <目录>` | build | 输出目录（必填；只自动创建最后一层） |
 | `--leak-check` | build、run、test | 退出时报告仍存活的对象（引用成环等），退出码 23 |
 | `--heap-check` | build、run、test | 链接检测内核，查越界、释放后使用、重复释放（很慢，只供调试） |
@@ -381,7 +386,7 @@ const (a, b) = xs;                           // 解构声明：每个都是 T?
 | `--static` | build | Linux 产物必须静态（调用了 `from "库"` 的外部函数则报 3033） |
 | `--subsystem=windows` | build | Windows GUI 子系统产物（启动不带控制台；只用于 Windows 目标，缺省 `console`） |
 | `--lib` | build | 入口不要求 main，只检查库模块能否编成原生代码（产物不是库） |
-| `--format=json` | run、test、fmt、doc、bench、disasm、capabilities、changes | 机读输出 |
+| `--format=json` | run、test、fmt、doc、bench、disasm、profile compile、pkg get、pkg verify、capabilities、changes | 机读输出 |
 | `--toolchain` | run、build、test 等 | 放行工具链专用内建（构建编译器自身与工具脚本用） |
 
 完整用法以 `taixu --help` 为准。
@@ -394,33 +399,47 @@ const (a, b) = xs;                           // 解构声明：每个都是 T?
 |---|---|
 | `std/path` | pathJoin／pathBase／pathDir／pathExt／pathNormalize |
 | `std/string` | contains／indexOf／split／join／replace／trim／trimStart／trimEnd／toLower／toUpper |
-| `std/strconv` | parseInt／parseFloat（`T \| Error`）／formatInt／formatFloat／formatFloatF |
+| `std/strconv` | parseInt（十进制，可带 `+`／`-`，范围 i64）／parseFloat（`T \| Error`）／formatInt／formatFloat／formatFloatF |
 | `std/fmt` | format（`{}`、`{:d} {:f} {:x}`、对齐与精度——printf 子集；宽度按显示列宽）＋ d／s／f／x／spaces |
 | `std/text` | repeat／startsWith／endsWith／padStart／padEnd／truncate（按显示列宽，汉字 2 列）／displayWidth／codepointWidth／padStartBytes／padEndBytes／truncateBytes（按字节）／indent／lineCount／wordCount |
 | `std/utf8` | count／seqLen／decode／encode／codepoints／fromCodepoints／byteLenOf |
-| `std/bytes` | newBuilder／writeString／writeInt／writeByte／writeLn／builderLen／build／reset＋hexEncode／hexDecode |
+| `std/bytes` | newBuilder／writeString／writeInt／writeByte／writeLn／builderLen／build／reset＋hexEncode／hexDecode＋bytesToInts／bytesFromInts／strToInts／strFromInts（与 `List<int>` 互转） |
 | `std/base64` | b64Encode／b64Decode／b64EncodeUrl／b64DecodeUrl |
 | `std/csv` | parseRows／serializeRows |
 | `std/json` | Json（enum）／jsonParse（`Ref<Json> \| Error`）／jsonStringify／objToMap、mapToObj（与 `Map<string, Ref<Json>>` 互转） |
-| `std/hash` | sha256Hex／sha256Bytes |
+| `std/hash` | sha256Hex／sha256Bytes（得 `Bytes`）／sha256Sum／sha256SumHex |
 | `std/regexp` | matches／findGroups |
-| `std/compress` | inflate／zlibDecompress／gzipDecompress／adler32／crc32＋deflateStore 等（只写不压缩的 stored 块） |
-| `std/image` | decodePng／decodePngHex（PNG 解码为 RGBA8） |
+| `std/compress` | 全部收发 `Bytes`：inflate／zlibDecompress／gzipDecompress／deflate／zlibCompress／gzipCompress（及 *Level，级别 0..9）／adler32／crc32；deflateStore 等只写 stored 块，不压缩 |
+| `std/gzip` | gzipDecode（多成员 gzip，给定输出上限） |
+| `std/zip` | zipRead（解开整个归档；zipDefaultLimits 给条目数与总量上限）／zipNameSafe |
+| `std/half` | f16ToF32／f32ToF16／bf16ToF32／f32ToBf16，f32ToBits／f32FromBits 与各自的位模式版本 |
+| `std/image` | decodePng(Bytes)／decodePngHex（解码为 RGBA8，`pixels: Bytes`）／encodePng／encodePngWith（色彩类型 PNG_GRAY、PNG_GRAY_ALPHA、PNG_RGB、PNG_RGBA）／decodeBmp／encodeBmp，都收发 `Bytes` |
 | `std/math` | sin／cos／tan／asin／acos／atan／atan2／sqrt／cbrt／pow／exp／log／log2／log10／floor／ceil／round／trunc／abs／fmin／fmax／hypot＋PI()／E() |
 | `std/sort` | sortInt／sortFloat／sortString（稳定） |
 | `std/collections` | range／reverseInt／takeInt／dropInt／mapInt／filterInt／foldInt／sumInt／maxInt |
 | `std/collect` | 泛型 map／filter／fold／take／drop／reverse／containsWith／sortBy／binarySearch／heapPush／heapPop |
-| `std/fs` | fsReadAll／fsWriteAll／fsReadLines／fsExists／fsMkdir／fsMkdirs／fsRemove／fsRename／statSize／statIsDir／readDir／cwd |
-| `std/file` | fileOpen／fileRead／fileWrite／fileSeek／fileClose（流式读写，数据为 Bytes） |
+| `std/fs` | fsReadAll／fsWriteAll／fsReadLines／fsExists／fsMkdir／fsMkdirs／fsRemove／fsRename（目标文件已存在时原子覆盖）／fsSyncDir（目录刷盘）／statSize／statIsDir／readDir／cwd |
+| `std/file` | fileOpen（FILE_READ、FILE_WRITE、FILE_APPEND、FILE_READ_WRITE）／fileRead／fileWrite／fileSeek／fileClose（流式读写，数据为 Bytes）；fileSync／fileDataSync（刷盘）、fileTruncate、fileLock／fileTryLock／fileUnlock（文件锁） |
 | `std/dir` | makeDirAll（递归建目录） |
 | `std/os` | getenv／getenvOr／setenv／args／argsLen／argAt |
-| `std/net` | 异步 TCP／UDP：listenTcp／accept／connectTcp／read／readFull／writeAll／shutdownWrite／close，bindUdp／sendTo／recvFrom，detachConn／adoptConn；都要 await，截止为 std/deadline 的绝对纳秒（0 不设），失败用 errAs<NetError> 区分 |
-| `std/channel` | 线程间有界通道：channelNew／channelSend／channelSendUntil／channelRecv／channelRecvUntil／channelTryRecv／channelClose，异步接收 channelRecvAsync／channelRecvAsyncUntil（await，只让出调度泵）；元素类型须可发送，收发阻塞线程，截止为 std/deadline 的绝对纳秒，失败用 errAs<ChannelError> 区分 |
-| `std/fetch` | fetch（http／https 同步取页：TLS 1.3、跟随跳转、chunked、gzip；缺省 30 秒、16 MiB）／fetchWith（选项与取消回调）／fetchUntil（绝对截止）；**阻塞调用线程**，界面程序放进工作线程；异步版 fetchAsync／fetchAsyncUntil（await，只让出调度泵，取消外层任务即关闭连接）；按 https_proxy／http_proxy／no_proxy 经 HTTP 代理（回环直连） |
+| `std/net` | 异步 TCP／UDP：listenTcp／accept／connectTcp／read／readFull／writeAll，bindUdp／sendTo／recvFrom 要 await；shutdownWrite／close、detachConn／adoptConn 是普通函数，不写 await。截止为 std/deadline 的绝对纳秒（0 不设），失败用 errAs<NetError> 区分 |
+| `std/channel` | 线程间有界通道：channelNew／channelSend／channelSendUntil／channelRecv／channelRecvUntil／channelTryRecv／channelClose，异步接收 channelRecvAsync／channelRecvAsyncUntil（await，只让出调度泵）；选择器 selectNew／selectRecv／selectOnClosed／selectWait／selectWaitUntil／selectTry 同时等几个通道的接收；元素类型须可发送，channelSend、channelRecv 阻塞线程，截止为 std/deadline 的绝对纳秒，失败用 errAs<ChannelError> 区分 |
+| `std/deadline` | deadlineAfterMs（毫秒数 → 绝对截止，单调钟纳秒）／deadlineRemainingMs／monotonicNs |
+| `std/fetch` | fetch（http／https 同步取页：TLS 1.3、跟随跳转、chunked、gzip；缺省 30 秒、16 MiB）／fetchWith（选项与取消回调）／fetchUntil（绝对截止）；**阻塞调用线程**，界面程序放进工作线程；异步版 fetchAsync／fetchAsyncUntil（await，只让出调度泵，取消外层任务即关闭连接）；带正文的请求 fetchRequestWith／fetchRequestUntil／fetchRequestAsync（请求由 fetchPost、fetchPostText 或 FetchRequest 构造）；流式读取 fetchOpen／fetchRead／fetchClose 与异步版 fetchOpenAsync／fetchReadAsync／fetchCloseAsync；按 https_proxy／http_proxy／no_proxy 经 HTTP 代理（回环直连） |
+| `std/fetch_download` | fetchDownload／fetchDownloadAsync（及 *Until，绝对截止）：流式写盘，中断后再次调用从断点续传，完成后原子改名；选项见 fetchDownloadDefaults |
+| `std/http_range` | httpRangeHeader／httpIfRangeHeader／httpContentRange／httpValidators 等（Range、If-Range、Content-Range 的构造与解析） |
+| `std/url`、`std/ip` | parseUri／uriString／resolveUri／escapeComponent／unescapeComponent／parseQuery／encodeQuery；parseIp |
 | `std/http_server` | 最小 HTTP/1.1 服务端（拉取式）：httpListen（async；httpServerDefaults 读请求 10 秒、空闲 60 秒、写 30 秒，头 64 KiB、正文 16 MiB、连接 1024）→ 循环 `await httpAccept(srv)` 得 HttpRequest（method、path、query、head、body），每个请求 `detach` 给自己的 async 函数，里面 await 任意事情，最后 `await httpRespond(req, HttpResponse { status, headers, body })` 恰一次；httpShutdown 优雅关闭；路由辅助 httpRouter／httpRoute（`{参数}`、末段 `*`）／httpMatch 只给路由名与参数，分派用 switch；keep-alive、chunked 请求正文、100-continue、408／413／431／400 自动处理；不做 TLS |
 | `std/conn` | connOpen（解析＋多地址连接＋可选 TLS 1.3）／connRead／connWrite／connShutdown／connClose，共用一个截止与取消回调 |
+| `std/conn_async` | connOpenAsync／connOpenRouteAsync／connReadAsync／connWriteAsync／connShutdownAsync／connCloseAsync（std/conn 的异步版） |
 | `std/proxy` | proxyFromEnv（按环境变量选代理）／proxyChoose／proxyParse／proxyBypassed；std/conn 的 connOpenProxied、connOpenRoute 用它 |
 | `std/dns` | dnsResolve（主机名 → 地址列表；Linux 不经 libc、macOS 经 DNSService、Windows 经 GetAddrInfoExW） |
+| `std/crypto/rand`、`std/crypto/subtle` | randomBytes／randomFill（系统安全随机源）；constantTimeEqual |
+| `std/crypto/sha384`、`std/crypto/sha512`、`std/crypto/hmac`、`std/crypto/hkdf` | sha384Sum；sha512Sum；hmacSha256；hkdfSha256 |
+| `std/crypto/gcm`、`std/crypto/chacha20_poly1305` | aes128GcmSeal／aes128GcmOpen；chacha20Poly1305Seal／chacha20Poly1305Open（同一密钥下 nonce 不得重复） |
+| `std/crypto/ed25519`、`std/crypto/ecdh`、`std/crypto/p256` | ed25519PublicKey／ed25519Sign／ed25519Verify；x25519PublicKey／x25519；p256PublicKey／p256Ecdh |
+| `std/crypto/ecdsa_p256`、`std/crypto/ecdsa_p384`、`std/crypto/rsa` | 只验签：ecdsaP256Sha256Verify；ecdsaP384Sha384Verify；rsaPssSha256Verify／rsaPkcs1Sha256Verify |
+| `std/pem`、`std/x509`、`std/tls13_client` | pemDecode；x509ParseCertificate；与套接字无关的 TLS 1.3 客户端（一般经 std/fetch、std/conn 使用） |
 | `std/time` | timeNowMs／formatMs |
 | `std/datetime` | formatEpochMs／dateOf／timeOf／dayOfWeekEpoch／isLeap／daysInMonth |
 | `std/random` | randomNew（种子）／randomSeed／randomNext／randomRange／randomFloat（同种子同序列） |
@@ -428,7 +447,7 @@ const (a, b) = xs;                           // 解构声明：每个都是 T?
 | `std/pool` | poolNew／poolDefault／poolSubmit／poolDrain／poolFailed／poolLanes（分道执行池；对结果类型泛型：`poolNew<int>(2)`） |
 | `std/events` | EventRecord／listenersNew／on／off／dispatch／listenersCount |
 
-失败一律经 `T | Error` 返回。完整签名以 `taixu doc <模块文件>` 的输出或
+失败一律经 `T | Error` 返回。表中未列的是上述模块所用的协议层与平台层模块。完整签名以 `taixu doc <模块文件>` 的输出或
 标准库源码为准。
 
-GUI 库随附于 `gui/`：安装、`taixu init gui`、真窗与重放测试见[教程第 10 章](tutorial/10-gui.md)。
+GUI 库随附于 `gui/`：安装、`taixu init gui`、真窗、界面描述（`gui/ui`）与重放测试见[教程第 10 章](tutorial/10-gui.md)。

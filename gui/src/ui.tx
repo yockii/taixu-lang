@@ -1,0 +1,977 @@
+// ============================================================================
+// gui/ui —— 按界面描述渲染组件（数据化渲染器）。
+//
+// 应用只写三样纯数据：
+// - 界面描述：一棵 UiNode 树，只说“有什么、怎么排”，不含函数与表达式；会变的地方只写名字。
+// - 取值表 Values：界面要显示的数据。名字在声明时换成整数槽位，之后按槽位读写。
+// - 动作：用户做了什么（哪个动作名、由哪个组件发出），渲染器只记录，应用取走后用普通代码处理。
+//
+// 挂载（uiMount）时一次做完所有按名字的事：占位文字拆成片段、名字解析成槽位、按编号建好组件实例并接好事件、
+// 检查名字与编号。之后每帧不查名字、不拼字符串。
+//
+// 一帧（uiFrame）只做有变化的部分，判定规则：
+// - 画面由这些输入决定：描述（挂载后不变）、取值表、组件内部状态（输入框的文字与光标、勾选）、焦点、悬停、
+//   动画相位（输入框光标闪烁、不确定进度条的条纹）、窗口尺寸、缩放比例、字体与字号、绘制面。
+// - 取值表每改一个槽位记一条日志，渲染器只处理上次之后的日志，按“槽位 → 用到它的节点”表找到受影响的节点：
+//   文字重新替换（结果不同才重量宽度）、显示条件翻转则重排、进度与勾选只重画该节点。
+// - 组件内部状态只会被事件改动；渲染器给每个交互件挂了监听，事件到达即把该节点记为待重画。
+// - 焦点、悬停、动画相位每帧与上一帧的值比较，不同才把相关节点记为待重画。
+// - 内容尺寸变了的节点才触发它所在容器重排；盒子尺寸没变的子树不重算。窗口尺寸、缩放、字体、绘制面变了则整窗重画。
+// - 待重画的节点合成一块脏区（它们旧的与新的落墨范围），与脏区相交的不可裁剪节点整个并进脏区，然后只清并重画
+//   脏区；脏区过大（超过窗口一半）或重画后发现落墨超出脏区时改为整窗重画。没有待重画节点时什么都不画。
+// 只重画脏区与整窗重画得到的像素相同：脏区内每个像素经历的绘制操作及其次序与整窗重画一致，脏区外的像素不受
+// 任何已变化节点影响（tests/ui-check.tx 每帧对拍）。落墨范围在绘制时记下：文字取文字引擎实际混合过的字形位图的
+// 范围，其余取绘制记录里的矩形与线段。
+// 绘制记录（投影）只含实际做过的绘制，只重画脏区时与逐个调组件的写法不同，所以投影只在整窗重画时相同；要对照
+// 投影时设 TAIXU_UI_REPAINT=full。
+//
+// 文字走真实文本轨（gui/text）。布局在 gui/ui_flex。节点表、组件实例与绘制（整窗、脏区）在 gui/ui_scene，本模块管
+// 描述、取值表、挂载、动作与一帧的取值变化。
+// ============================================================================
+
+import { FlexItem, flexNew } from "gui/ui_flex";
+import { DIR_COLUMN, ALIGN_STRETCH } from "gui/layout";
+import { Canvas, button, input, checkbox, progress, EV_MOUSE_DOWN, EV_KEY_DOWN, EV_TEXT } from "gui/components";
+import { App, appNew, appClose, defaultSpec, onEvent, inputOnKeys, hitZoneAdd, offTarget, textCursor } from "gui/app";
+import { EventRecord } from "std/events";
+import { surfaceOpenDip, surfaceClose, windowPresent } from "gui/surface";
+import { textCanvasK } from "gui/text";
+import { surfOk } from "./engine/raster";
+import { getenv } from "std/os";
+import { Scene, MNode, sceneNew, nodeAdd, pathOf, markPaint, setText, indeterminate, revis, measure, setHidden, canvasFor, sceneInputText, sceneSetInput, sceneChecked, sceneBox } from "gui/ui_scene";
+import { sceneFrame, paintFull } from "gui/ui_paint";
+
+export const K_COL: int = 0;
+export const K_ROW: int = 1;
+export const K_TEXT: int = 2;
+export const K_BUTTON: int = 3;
+export const K_INPUT: int = 4;
+export const K_CHECK: int = 5;
+export const K_BAR: int = 6;
+export const K_RULE: int = 7;
+
+const INPUT_H: int = 18;
+const NO_MAX: int = 536870911;
+
+// ============================================================================
+// 界面描述
+// ============================================================================
+
+/// 描述节点（纯数据）。id：编号，交互件必须有（窗口内唯一的正整数，是事件目标与内部状态的键），其余节点可选
+/// （有编号的可以按编号查盒子）。text 可含 {名字} 占位；show_if、value、action 都只是名字。fill、stroke 为
+/// 底色与边框色（负＝没有）。其余是布局样式，含义同 gui/layout 的 Style（宽高与 basis 负＝自动）。
+export struct UiNode {
+    kind: int,
+    id: int,
+    text: string,
+    color: int,
+    fill: int,
+    stroke: int,
+    show_if: string,
+    value: string,
+    action: string,
+    max: int,
+    direction: int,
+    grow: int,
+    shrink: int,
+    basis: int,
+    width: int,
+    height: int,
+    min_w: int,
+    min_h: int,
+    max_w: int,
+    max_h: int,
+    pad_top: int,
+    pad_right: int,
+    pad_bottom: int,
+    pad_left: int,
+    mar_top: int,
+    mar_right: int,
+    mar_bottom: int,
+    mar_left: int,
+    gap: int,
+    justify: int,
+    align_items: int,
+    align_self: int,
+    kids: List<Ref<UiNode>>,
+}
+
+function node(kind: int, kids: []Ref<UiNode>): Ref<UiNode> {
+    const n: Ref<UiNode> = new UiNode {
+        kind: kind,
+        id: 0,
+        text: "",
+        color: 0,
+        fill: -1,
+        stroke: -1,
+        show_if: "",
+        value: "",
+        action: "",
+        max: 0,
+        direction: 0,
+        grow: 0,
+        shrink: 1,
+        basis: -1,
+        width: -1,
+        height: -1,
+        min_w: 0,
+        min_h: 0,
+        max_w: NO_MAX,
+        max_h: NO_MAX,
+        pad_top: 0,
+        pad_right: 0,
+        pad_bottom: 0,
+        pad_left: 0,
+        mar_top: 0,
+        mar_right: 0,
+        mar_bottom: 0,
+        mar_left: 0,
+        gap: 0,
+        justify: 0,
+        align_items: ALIGN_STRETCH,
+        align_self: -1,
+        kids: listNew(),
+    };
+    for (k in kids) {
+        listPush(n.kids, k);
+    }
+    return n;
+}
+
+/// 列：子节点自上而下排。
+export function col(kids: []Ref<UiNode>): Ref<UiNode> {
+    const n = node(K_COL, kids);
+    n.direction = DIR_COLUMN;
+    return n;
+}
+
+/// 行：子节点自左向右排。
+export function row(kids: []Ref<UiNode>): Ref<UiNode> {
+    return node(K_ROW, kids);
+}
+
+/// 文字（单行）。
+export function label(body: string, color: int): Ref<UiNode> {
+    const n = node(K_TEXT, []);
+    n.text = body;
+    n.color = color;
+    return n;
+}
+
+/// 按钮：点击产生名为 action 的动作。
+export function push(id: int, body: string, action: string): Ref<UiNode> {
+    const n = node(K_BUTTON, []);
+    n.id = id;
+    n.text = body;
+    n.action = action;
+    return n;
+}
+
+/// 单行输入：回车产生名为 action 的动作（空串＝不产生）；内容按编号读（uiText）。
+export function field(id: int, w: int, action: string): Ref<UiNode> {
+    const n = node(K_INPUT, []);
+    n.id = id;
+    n.width = w;
+    n.height = INPUT_H;
+    n.action = action;
+    return n;
+}
+
+/// 勾选框：勾选变化产生名为 action 的动作；勾选态按编号读（uiChecked）。
+export function check(id: int, body: string, action: string): Ref<UiNode> {
+    const n = node(K_CHECK, []);
+    n.id = id;
+    n.text = body;
+    n.action = action;
+    return n;
+}
+
+/// 进度条：进度取名为 value 的整数（负＝不确定态），满值为 max。
+export function bar(value: string, max: int): Ref<UiNode> {
+    const n = node(K_BAR, []);
+    n.value = value;
+    n.max = max;
+    return n;
+}
+
+/// 分隔线（横向，占满所在列的宽度）。
+export function rule(): Ref<UiNode> {
+    const n = node(K_RULE, []);
+    n.align_self = ALIGN_STRETCH;
+    return n;
+}
+
+/// 上、左内边距。
+export function pad(n: Ref<UiNode>, top: int, left: int): Ref<UiNode> {
+    n.pad_top = top;
+    n.pad_left = left;
+    return n;
+}
+
+/// 四边内边距（上、右、下、左）。
+export function padAll(n: Ref<UiNode>, top: int, right: int, bottom: int, left: int): Ref<UiNode> {
+    n.pad_top = top;
+    n.pad_right = right;
+    n.pad_bottom = bottom;
+    n.pad_left = left;
+    return n;
+}
+
+export function mt(n: Ref<UiNode>, v: int): Ref<UiNode> {
+    n.mar_top = v;
+    return n;
+}
+
+export function ml(n: Ref<UiNode>, v: int): Ref<UiNode> {
+    n.mar_left = v;
+    return n;
+}
+
+export function mr(n: Ref<UiNode>, v: int): Ref<UiNode> {
+    n.mar_right = v;
+    return n;
+}
+
+export function mb(n: Ref<UiNode>, v: int): Ref<UiNode> {
+    n.mar_bottom = v;
+    return n;
+}
+
+export function wide(n: Ref<UiNode>, w: int): Ref<UiNode> {
+    n.width = w;
+    return n;
+}
+
+export function tall(n: Ref<UiNode>, h: int): Ref<UiNode> {
+    n.height = h;
+    return n;
+}
+
+/// 主轴上按比例分得剩余空间。
+export function grow(n: Ref<UiNode>, v: int): Ref<UiNode> {
+    n.grow = v;
+    return n;
+}
+
+/// 子节点之间的间距。
+export function gap(n: Ref<UiNode>, v: int): Ref<UiNode> {
+    n.gap = v;
+    return n;
+}
+
+/// 主轴对齐（gui/layout 的 JUSTIFY_*）。
+export function justify(n: Ref<UiNode>, v: int): Ref<UiNode> {
+    n.justify = v;
+    return n;
+}
+
+/// 子节点的交叉轴对齐（gui/layout 的 ALIGN_*；缺省拉伸）。
+export function align(n: Ref<UiNode>, v: int): Ref<UiNode> {
+    n.align_items = v;
+    return n;
+}
+
+/// 底色。
+export function fill(n: Ref<UiNode>, color: int): Ref<UiNode> {
+    n.fill = color;
+    return n;
+}
+
+/// 边框色。
+export function stroke(n: Ref<UiNode>, color: int): Ref<UiNode> {
+    n.stroke = color;
+    return n;
+}
+
+/// 只在名为 name 的开关为真时显示（隐藏时不占位置，内部状态保留）。
+export function showIf(n: Ref<UiNode>, name: string): Ref<UiNode> {
+    n.show_if = name;
+    return n;
+}
+
+/// 绑定取值表里的名字：勾选框的勾选态跟随名为 name 的开关。
+export function bind(n: Ref<UiNode>, name: string): Ref<UiNode> {
+    n.value = name;
+    return n;
+}
+
+/// 给不交互的节点一个编号，之后可按编号查它的盒子（uiX 等）。
+export function tag(n: Ref<UiNode>, id: int): Ref<UiNode> {
+    n.id = id;
+    return n;
+}
+
+// ============================================================================
+// 取值表
+// ============================================================================
+
+export const VAL_STR: int = 0;
+export const VAL_INT: int = 1;
+export const VAL_FLAG: int = 2;
+
+/// 取值表：界面要显示的数据。先声明名字得到槽位（valStr、valInt、valFlag），之后按槽位写（setStr、setInt、
+/// setFlag）；写入的值与原值相同时什么都不发生。可由多个窗口共用。
+export struct Values {
+    index: Map<string, int>,
+    names: List<string>,
+    kinds: List<int>,
+    strs: List<string>,
+    ints: List<int>,
+    vers: List<int>, // 各槽位最后一次改动时的 epoch
+    log: List<int>, // 改动日志：第 k 条是第 log_base + k + 1 次改动的槽位
+    log_base: int,
+    epoch: int, // 改动总次数
+}
+
+export function valuesNew(): Ref<Values> {
+    return new Values { index: mapNew(), names: listNew(), kinds: listNew(), strs: listNew(), ints: listNew(), vers: listNew(), log: listNew(), log_base: 0, epoch: 0 };
+}
+
+function declareSlot(v: Ref<Values>, name: string, kind: int, s: string, n: int): int {
+    const have = mapGet(v.index, name);
+    if (have != None) {
+        return have;
+    }
+    const slot: int = listLen(v.names);
+    mapSet(v.index, name, slot);
+    listPush(v.names, name);
+    listPush(v.kinds, kind);
+    listPush(v.strs, s);
+    listPush(v.ints, n);
+    listPush(v.vers, 0);
+    return slot;
+}
+
+/// 声明一个字符串值，返回槽位（名字已声明过则返回原槽位）。
+export function valStr(v: Ref<Values>, name: string, init: string): int {
+    return declareSlot(v, name, VAL_STR, init, 0);
+}
+
+/// 声明一个整数值，返回槽位。
+export function valInt(v: Ref<Values>, name: string, init: int): int {
+    return declareSlot(v, name, VAL_INT, "", init);
+}
+
+/// 声明一个开关，返回槽位。
+export function valFlag(v: Ref<Values>, name: string, init: bool): int {
+    if (init) {
+        return declareSlot(v, name, VAL_FLAG, "", 1);
+    }
+    return declareSlot(v, name, VAL_FLAG, "", 0);
+}
+
+function bump(v: Ref<Values>, slot: int): void {
+    v.epoch = v.epoch + 1;
+    listSet(v.vers, slot, v.epoch);
+    if (listLen(v.log) > 2 * listLen(v.names) + 256) {
+        // 日志过长就丢掉重开；落在日志之前的读者改为逐槽位比较 vers。
+        v.log = listNew();
+        v.log_base = v.epoch - 1;
+    }
+    listPush(v.log, slot);
+}
+
+export function setStr(v: Ref<Values>, slot: int, s: string): void {
+    if (listGet(v.strs, slot) == s) {
+        return;
+    }
+    listSet(v.strs, slot, s);
+    bump(v, slot);
+}
+
+export function setInt(v: Ref<Values>, slot: int, n: int): void {
+    if (listGet(v.ints, slot) == n) {
+        return;
+    }
+    listSet(v.ints, slot, n);
+    bump(v, slot);
+}
+
+export function setFlag(v: Ref<Values>, slot: int, on: bool): void {
+    let n: int = 0;
+    if (on) {
+        n = 1;
+    }
+    setInt(v, slot, n);
+}
+
+// ============================================================================
+// 挂载后的节点与渲染器状态
+// ============================================================================
+
+// 占位文字拆成的片段：lits 比 slots 多一项，结果＝lits[0] + 值(slots[0]) + lits[1] + …。
+struct Tpl {
+    lits: List<string>,
+    slots: List<int>,
+}
+
+/// 一个窗口的渲染器状态。full_paints、part_paints、skips 是整窗重画、局部重画、未重画的帧数（观测用）。
+export struct Ui {
+    sc: Ref<Scene>, // 节点表、组件实例与绘制状态（gui/ui_scene）
+    nodes: List<Ref<MNode>>, // 同 sc.nodes、sc.flex（同一张表）
+    flex: List<Ref<FlexItem>>,
+    vals: Ref<Values>,
+    tpls: List<Ref<Tpl>>,
+    deps: List<List<int>>, // 槽位 → 依赖项（节点下标 * 4 + 种类：0 文字、1 显示条件、2 值）
+    actions: List<string>,
+    q_act: List<int>, // 待取走的动作：成对的（动作名下标, 来源编号）
+    q_at: int,
+    cur_act: int,
+    cur_src: int,
+    seen: int, // 已处理到取值表的第几次改动
+    q_text: List<int>,
+    always_full: bool,
+    full_paints: int,
+    part_paints: int,
+    skips: int,
+}
+
+// ============================================================================
+// 挂载
+// ============================================================================
+
+function problem(ui: Ref<Ui>, bad: List<string>, i: int, what: string): void {
+    listPush(bad, pathOf(ui.sc, i) + "：" + what);
+}
+
+// 取名字的槽位并核对种类；名字不存在或种类不对记一条问题、返回 -1。want2 < 0 表示只接受 want。
+function slotOf(ui: Ref<Ui>, bad: List<string>, i: int, name: string, want: int, want2: int, use: string): int {
+    const s = mapGet(ui.vals.index, name);
+    if (s == None) {
+        problem(ui, bad, i, use + "引用的名字“" + name + "”不在取值表里");
+        return -1;
+    }
+    const kind: int = listGet(ui.vals.kinds, s);
+    if (kind != want && kind != want2) {
+        problem(ui, bad, i, use + "引用的名字“" + name + "”种类不对");
+        return -1;
+    }
+    return s;
+}
+
+function depend(ui: Ref<Ui>, slot: int, i: int, what: int): void {
+    if (slot >= 0) {
+        listPush(listGet(ui.deps, slot), i * 4 + what);
+    }
+}
+
+// 把含 {名字} 的文字拆成片段；没有占位返回 -1。
+function parseTpl(ui: Ref<Ui>, bad: List<string>, i: int, body: string): int {
+    if (strFind(body, "{") < 0) {
+        return -1;
+    }
+    const t: Ref<Tpl> = new Tpl { lits: listNew(), slots: listNew() };
+    let rest: string = body;
+    let lit: string = "";
+    while (true) {
+        const a: int = strFind(rest, "{");
+        if (a < 0) {
+            break;
+        }
+        const tail: string = strSlice(rest, a + 1, len(rest));
+        const b: int = strFind(tail, "}");
+        if (b < 0) {
+            break;
+        }
+        const slot: int = slotOf(ui, bad, i, strSlice(tail, 0, b), VAL_STR, VAL_INT, "文字");
+        listPush(t.lits, lit + strSlice(rest, 0, a));
+        listPush(t.slots, slot);
+        depend(ui, slot, i, 0);
+        lit = "";
+        rest = strSlice(tail, b + 1, len(tail));
+    }
+    listPush(t.lits, lit + rest);
+    listPush(ui.tpls, t);
+    return listLen(ui.tpls) - 1;
+}
+
+function fillTpl(ui: Ref<Ui>, at: int): string {
+    const t = listGet(ui.tpls, at);
+    let out: string = listGet(t.lits, 0);
+    let k: int = 0;
+    const n: int = listLen(t.slots);
+    while (k < n) {
+        const slot: int = listGet(t.slots, k);
+        if (slot >= 0) {
+            if (listGet(ui.vals.kinds, slot) == VAL_INT) {
+                out = out + toStr(listGet(ui.vals.ints, slot));
+            } else {
+                out = out + listGet(ui.vals.strs, slot);
+            }
+        }
+        out = out + listGet(t.lits, k + 1);
+        k = k + 1;
+    }
+    return out;
+}
+
+function actionOf(ui: Ref<Ui>, name: string): int {
+    if (len(name) == 0) {
+        return -1;
+    }
+    for (i, a in ui.actions) {
+        if (a == name) {
+            return i;
+        }
+    }
+    listPush(ui.actions, name);
+    return listLen(ui.actions) - 1;
+}
+
+function emit(ui: Ref<Ui>, act: int, src: int): void {
+    if (act >= 0) {
+        listPush(ui.q_act, act);
+        listPush(ui.q_act, src);
+    }
+}
+
+function wire(ui: Ref<Ui>, app: Ref<App>, i: int, n: Ref<UiNode>, nd: Ref<MNode>): void {
+    const id: int = n.id;
+    const act: int = nd.act;
+    if (n.kind == K_BUTTON) {
+        nd.wi = listLen(ui.sc.buttons);
+        listPush(ui.sc.buttons, button(id, 0, 0, 0, 0, nd.text));
+        onEvent(app, id, (rec: EventRecord): void => {
+                if (rec.kind == EV_MOUSE_DOWN) {
+                    emit(ui, act, id);
+                }
+            });
+    } else if (n.kind == K_INPUT) {
+        const inp = input(id, 0, 0, n.width, n.text);
+        nd.wi = listLen(ui.sc.inputs);
+        listPush(ui.sc.inputs, inp);
+        inputOnKeys(app, inp, (v: string): void => {
+                emit(ui, act, id);
+            });
+        onEvent(app, id, (rec: EventRecord): void => {
+                if (rec.kind == EV_KEY_DOWN || rec.kind == EV_TEXT) {
+                    nd.stale = true;
+                    markPaint(ui.sc, i);
+                }
+            });
+        textCursor(app, id);
+    } else {
+        const cb = checkbox(id, 0, 0, nd.text, false);
+        nd.wi = listLen(ui.sc.checks);
+        listPush(ui.sc.checks, cb);
+        onEvent(app, id, (rec: EventRecord): void => {
+                if (rec.kind == EV_MOUSE_DOWN) {
+                    cb.checked = !cb.checked;
+                    markPaint(ui.sc, i);
+                    emit(ui, act, id);
+                }
+            });
+    }
+    nd.zone = listLen(ui.sc.zones);
+    listPush(ui.sc.zones, hitZoneAdd(app, id, 0, 0, 0, 0));
+}
+
+function mountNode(ui: Ref<Ui>, app: Ref<App>, n: Ref<UiNode>, parent: int, bad: List<string>): int {
+    const i: int = listLen(ui.sc.nodes);
+    const it = flexNew();
+    it.parent = parent;
+    it.direction = n.direction;
+    it.grow = n.grow;
+    it.shrink = n.shrink;
+    it.basis = n.basis;
+    it.sw = n.width;
+    it.sh = n.height;
+    it.min_w = n.min_w;
+    it.min_h = n.min_h;
+    it.max_w = n.max_w;
+    it.max_h = n.max_h;
+    it.pt = n.pad_top;
+    it.pr = n.pad_right;
+    it.pb = n.pad_bottom;
+    it.pl = n.pad_left;
+    it.mt = n.mar_top;
+    it.mr = n.mar_right;
+    it.mb = n.mar_bottom;
+    it.ml = n.mar_left;
+    it.gap = n.gap;
+    it.justify = n.justify;
+    it.align_items = n.align_items;
+    it.align_self = n.align_self;
+    const nd: Ref<MNode> = nodeAdd(ui.sc, n.kind, n.id, n.color, n.fill, n.stroke, n.max, n.text);
+    listPush(ui.sc.flex, it);
+    const kind: int = n.kind;
+    const active: bool = kind == K_BUTTON || kind == K_INPUT || kind == K_CHECK;
+    if (n.id > 0) {
+        const dup = mapGet(ui.sc.ids, n.id);
+        if (dup != None) {
+            problem(ui, bad, i, "编号 " + toStr(n.id) + " 重复（已用于 " + pathOf(ui.sc, dup) + "）");
+        } else {
+            mapSet(ui.sc.ids, n.id, i);
+        }
+    } else if (active) {
+        problem(ui, bad, i, "交互件缺编号（须为窗口内唯一的正整数）");
+    }
+    if (len(n.show_if) > 0) {
+        nd.show_slot = slotOf(ui, bad, i, n.show_if, VAL_FLAG, -1, "显示条件");
+        depend(ui, nd.show_slot, i, 1);
+    }
+    if (kind != K_INPUT) {
+        nd.tpl = parseTpl(ui, bad, i, n.text);
+    }
+    if (kind == K_BAR) {
+        nd.val_slot = slotOf(ui, bad, i, n.value, VAL_INT, -1, "进度");
+        depend(ui, nd.val_slot, i, 2);
+        nd.wi = listLen(ui.sc.bars);
+        const pb = progress(0, 0, 0, 0, 0, n.max);
+        listPush(ui.sc.bars, pb);
+        if (indeterminate(pb)) {
+            ui.sc.indet = ui.sc.indet + 1;
+        }
+    } else if (kind == K_CHECK && len(n.value) > 0) {
+        nd.val_slot = slotOf(ui, bad, i, n.value, VAL_FLAG, -1, "勾选");
+        depend(ui, nd.val_slot, i, 2);
+    }
+    nd.act = actionOf(ui, n.action);
+    if (active && n.id > 0 && listLen(bad) == 0) {
+        wire(ui, app, i, n, nd);
+    }
+    let last: int = -1;
+    for (k in n.kids) {
+        const at: int = mountNode(ui, app, k, i, bad);
+        if (last < 0) {
+            it.first = at;
+        } else {
+            const prev = listGet(ui.sc.flex, last);
+            prev.next = at;
+        }
+        last = at;
+    }
+    it.end = listLen(ui.sc.nodes);
+    return i;
+}
+
+/// 挂载界面描述：建好节点表，名字解析成槽位，按编号建组件实例并接好事件（首帧之前到达的事件也有人接）。
+/// 描述有问题（引用了取值表里没有的名字、名字种类不对、编号重复、交互件缺编号）时不挂载，返回列出每处问题及其
+/// 在树里位置的错误。取值表里的名字须在挂载前声明。
+export function uiMount(app: Ref<App>, root: Ref<UiNode>, vals: Ref<Values>, bg: int): Ref<Ui> | Error {
+    const sc = sceneNew(bg);
+    const ui: Ref<Ui> = new Ui {
+        sc: sc,
+        nodes: sc.nodes,
+        flex: sc.flex,
+        vals: vals,
+        tpls: listNew(),
+        deps: listNew(),
+        actions: listNew(),
+        q_act: listNew(),
+        q_at: 0,
+        cur_act: -1,
+        cur_src: 0,
+        seen: vals.epoch,
+        q_text: listNew(),
+        always_full: getenv("TAIXU_UI_REPAINT") == "full",
+        full_paints: 0,
+        part_paints: 0,
+        skips: 0,
+    };
+    let s: int = 0;
+    while (s < listLen(vals.names)) {
+        const none: List<int> = listNew();
+        listPush(ui.deps, none);
+        s = s + 1;
+    }
+    const bad: List<string> = listNew();
+    mountNode(ui, app, root, -1, bad);
+    if (listLen(bad) > 0) {
+        let msg: string = "界面描述有 " + toStr(listLen(bad)) + " 处问题";
+        for (b in bad) {
+            msg = msg + "\n  " + b;
+        }
+        uiUnmount(ui, app);
+        return err(msg);
+    }
+    // 取值表的当前值写进节点：文字、显示条件、进度、勾选。
+    let i: int = 0;
+    const n: int = listLen(ui.sc.nodes);
+    while (i < n) {
+        const nd = listGet(ui.sc.nodes, i);
+        if (nd.tpl >= 0) {
+            setText(ui.sc, i, nd, fillTpl(ui, nd.tpl));
+        }
+        if (nd.show_slot >= 0 && listGet(vals.ints, nd.show_slot) == 0) {
+            const it = listGet(ui.sc.flex, i);
+            it.hidden = true;
+        }
+        if (nd.val_slot >= 0) {
+            applyValue(ui, i, nd);
+        }
+        i = i + 1;
+    }
+    revis(ui.sc, 0, n);
+    return ui;
+}
+
+/// 卸载：注销挂载时装上的监听，停用命中区。之后这个 Ui 不要再用。
+export function uiUnmount(ui: Ref<Ui>, app: Ref<App>): void {
+    for (nd in ui.sc.nodes) {
+        if (nd.zone >= 0) {
+            offTarget(app, nd.id);
+            const hz = listGet(ui.sc.zones, nd.zone);
+            hz.w = 0;
+        }
+    }
+}
+
+// 槽位的值写进组件实例（进度、勾选）。
+function applyValue(ui: Ref<Ui>, i: int, nd: Ref<MNode>): void {
+    const v: int = listGet(ui.vals.ints, nd.val_slot);
+    if (nd.kind == K_BAR) {
+        const pb = listGet(ui.sc.bars, nd.wi);
+        const was: bool = indeterminate(pb);
+        pb.value = v;
+        if (was && !indeterminate(pb)) {
+            ui.sc.indet = ui.sc.indet - 1;
+        } else if (!was && indeterminate(pb)) {
+            ui.sc.indet = ui.sc.indet + 1;
+        }
+    } else if (nd.wi >= 0) {
+        const cb = listGet(ui.sc.checks, nd.wi);
+        cb.checked = v != 0;
+    }
+}
+
+// ============================================================================
+// 动作与按编号的读写
+// ============================================================================
+
+/// 取下一条动作：有则返回 true，之后用 uiAct、uiSrc 读它；没有返回 false。
+export function uiPoll(ui: Ref<Ui>): bool {
+    if (ui.q_at >= listLen(ui.q_act)) {
+        while (listLen(ui.q_act) > 0) {
+            listPop(ui.q_act);
+        }
+        ui.q_at = 0;
+        return false;
+    }
+    ui.cur_act = listGet(ui.q_act, ui.q_at);
+    ui.cur_src = listGet(ui.q_act, ui.q_at + 1);
+    ui.q_at = ui.q_at + 2;
+    return true;
+}
+
+/// 当前动作的动作号（与 uiActionId 的结果比较）。
+export function uiAct(ui: Ref<Ui>): int {
+    return ui.cur_act;
+}
+
+/// 当前动作的来源组件编号。
+export function uiSrc(ui: Ref<Ui>): int {
+    return ui.cur_src;
+}
+
+/// 动作名对应的动作号；描述里没有这个动作名返回 -1。挂载后查一次、存起来用。
+export function uiActionId(ui: Ref<Ui>, name: string): int {
+    for (i, a in ui.actions) {
+        if (a == name) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+/// 动作号对应的动作名。
+export function uiActionName(ui: Ref<Ui>, act: int): string {
+    return listTryGet(ui.actions, act) catch "";
+}
+
+/// 输入框当前内容（没有这个编号或不是输入框得空串）。
+export function uiText(ui: Ref<Ui>, id: int): string {
+    return sceneInputText(ui.sc, id);
+}
+
+/// 改写输入框内容（光标落到末尾）。
+export function uiSetText(ui: Ref<Ui>, id: int, s: string): void {
+    sceneSetInput(ui.sc, id, s);
+}
+
+/// 勾选框当前是否勾选。
+export function uiChecked(ui: Ref<Ui>, id: int): bool {
+    return sceneChecked(ui.sc, id);
+}
+
+/// 有编号节点的盒子（逻辑像素，上一次布局的结果）；没有这个编号得 0。
+export function uiX(ui: Ref<Ui>, id: int): int {
+    return sceneBox(ui.sc, id, 0);
+}
+
+export function uiY(ui: Ref<Ui>, id: int): int {
+    return sceneBox(ui.sc, id, 1);
+}
+
+export function uiW(ui: Ref<Ui>, id: int): int {
+    return sceneBox(ui.sc, id, 2);
+}
+
+export function uiH(ui: Ref<Ui>, id: int): int {
+    return sceneBox(ui.sc, id, 3);
+}
+
+/// 每帧都整窗重画（调试用；不设时环境变量 TAIXU_UI_REPAINT=full 也打开它）。整窗重画时绘制操作的序列与逐个
+/// 直接调组件绘制函数的写法相同。
+export function uiRepaintAlways(ui: Ref<Ui>, on: bool): void {
+    ui.always_full = on;
+}
+
+/// 下一帧整窗重画（绘制面被换过或被别处画过时调）。
+export function uiInvalidate(ui: Ref<Ui>): void {
+    ui.sc.full = true;
+}
+
+/// 取值表在上一帧之后有没有改动过。
+export function uiStale(ui: Ref<Ui>): bool {
+    return ui.vals.epoch != ui.seen;
+}
+
+// ============================================================================
+// 一帧：收集变化
+// ============================================================================
+
+// 一个槽位变了：按依赖表处理用到它的节点。
+function touch(ui: Ref<Ui>, slot: int): void {
+    if (slot >= listLen(ui.deps)) {
+        return;
+    }
+    for (dep in listGet(ui.deps, slot)) {
+        const i: int = dep / 4;
+        const what: int = dep % 4;
+        const nd = listGet(ui.sc.nodes, i);
+        if (what == 0) {
+            if (!nd.td) {
+                nd.td = true;
+                listPush(ui.q_text, i);
+            }
+        } else if (what == 1) {
+            setHidden(ui.sc, i, listGet(ui.vals.ints, slot) == 0);
+        } else {
+            applyValue(ui, i, nd);
+            markPaint(ui.sc, i);
+        }
+    }
+}
+
+function pullValues(ui: Ref<Ui>): void {
+    const v = ui.vals;
+    if (v.epoch == ui.seen) {
+        return;
+    }
+    if (ui.seen >= v.log_base) {
+        let k: int = ui.seen - v.log_base;
+        const n: int = listLen(v.log);
+        while (k < n) {
+            touch(ui, listGet(v.log, k));
+            k = k + 1;
+        }
+    } else {
+        let s: int = 0;
+        const n: int = listLen(v.vers);
+        while (s < n) {
+            if (listGet(v.vers, s) > ui.seen) {
+                touch(ui, s);
+            }
+            s = s + 1;
+        }
+    }
+    ui.seen = v.epoch;
+}
+
+function refill(ui: Ref<Ui>, cv: Ref<Canvas>): void {
+    for (i in ui.q_text) {
+        const nd = listGet(ui.sc.nodes, i);
+        nd.td = false;
+        const s: string = fillTpl(ui, nd.tpl);
+        if (s != nd.text) {
+            setText(ui.sc, i, nd, s);
+            measure(ui.sc, cv, i, nd, true);
+            markPaint(ui.sc, i);
+        }
+    }
+    while (listLen(ui.q_text) > 0) {
+        listPop(ui.q_text);
+    }
+}
+
+/// 一帧：把上一帧之后的变化落到 surface 上（surface 的尺寸须与窗口当前尺寸、缩放相符）。返回这一帧有没有动过像素。
+/// 没有变化时不画、不分配。绘制面被换过或被别处画过要先调 uiInvalidate。
+export function uiFrame(ui: Ref<Ui>, app: Ref<App>, surface: int, font: int, size: int): bool {
+    const cv = canvasFor(ui.sc, app, surface, font, size);
+    pullValues(ui);
+    if (listLen(ui.q_text) > 0) {
+        refill(ui, cv);
+    }
+    const any: bool = sceneFrame(ui.sc, app, cv, ui.always_full);
+    ui.full_paints = ui.sc.full_paints;
+    ui.part_paints = ui.sc.part_paints;
+    ui.skips = ui.sc.skips;
+    return any;
+}
+// ============================================================================
+// 整窗另画
+// ============================================================================
+
+/// 把当前状态整窗画到另一块面上（不影响增量状态；截图与对拍用）。须在至少一次 uiFrame 之后调，面的尺寸同窗口。
+export function uiPaintAll(ui: Ref<Ui>, app: Ref<App>, surface: int): void {
+    if (ui.sc.font == 0 || !surfOk(surface)) {
+        return;
+    }
+    paintFull(ui.sc, app, textCanvasK(surface, app.w, app.h, ui.sc.font, ui.sc.size, app.k), false);
+}
+
+// ============================================================================
+// 窗口助手：窗口、绘制面与渲染器放在一起
+// ============================================================================
+
+/// 一个窗口：应用骨架、渲染器、绘制面、字体与字号。
+export struct UiWindow {
+    app: Ref<App>,
+    ui: Ref<Ui>,
+    surface: int,
+    sw: int, // 绘制面对应的窗口尺寸与缩放
+    sh: int,
+    sk: int,
+    resizes: int, // 绘制面建立时窗口的 resize_count
+    font: int,
+    size: int,
+}
+
+/// 开一个窗口并挂上界面描述。描述有问题时不开窗、返回错误。
+export function uiOpen(title: string, w: int, h: int, root: Ref<UiNode>, vals: Ref<Values>, bg: int, font: int, size: int): Ref<UiWindow> | Error {
+    const app = appNew(defaultSpec(title, w, h));
+    const ui = uiMount(app, root, vals, bg) catch (e) {
+        appClose(app);
+        return e;
+    };
+    return new UiWindow { app: app, ui: ui, surface: surfaceOpenDip(w, h, app.k) catch 0, sw: w, sh: h, sk: app.k, resizes: app.resize_count, font: font, size: size };
+}
+
+/// 画一帧并呈现：收到过尺寸变化事件（尺寸相同也算）或缩放变了，先换绘制面并整窗重画。返回是否呈现成功。
+/// 画面没有变化时不重画，仍照常呈现（帧号照走）。
+export function uiShow(win: Ref<UiWindow>): bool {
+    const app = win.app;
+    app.dirty = false;
+    if (app.resize_count != win.resizes || app.w != win.sw || app.h != win.sh || app.k != win.sk) {
+        surfaceClose(win.surface);
+        win.surface = surfaceOpenDip(app.w, app.h, app.k) catch 0;
+        win.sw = app.w;
+        win.sh = app.h;
+        win.sk = app.k;
+        win.resizes = app.resize_count;
+        uiInvalidate(win.ui);
+    }
+    if (win.surface == 0) {
+        return false;
+    }
+    uiFrame(win.ui, app, win.surface, win.font, win.size);
+    return windowPresent(app.hwnd, win.surface) == 0;
+}
+
+/// 关窗并放掉绘制面。
+export function uiClose(win: Ref<UiWindow>): void {
+    appClose(win.app);
+    surfaceClose(win.surface);
+    win.surface = 0;
+}

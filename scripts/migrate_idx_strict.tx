@@ -1,8 +1,10 @@
-// 源码改写工具：把 `listGet(a, i) catch d`、`listGet(a, i) ?? d`（以及 listPop、byteAt）里的简单默认值去掉，
+// 源码改写工具：把 `listTryGet(a, i) catch d`、`listTryGet(a, i) ?? d`（以及 listPop、byteAt）里的简单默认值去掉，
 // 改成不带默认值的调用（越界即 trap）。不能机械改写的位置只报告、不改。
 //
-// 运行：taixu run --toolchain scripts/migrate_idx_strict.tx [--write] [--self-test] <文件或目录>...
+// 运行：taixu run --toolchain scripts/migrate_idx_strict.tx [--write] [--probe] [--self-test] <文件或目录>...
 // - 缺省只统计（dry-run）；--write 原地写回，除改写处外逐字节保持原样（含 CRLF／LF）。
+// - --probe（配合 --write）不删默认值，而是把它包进 idxMiss("<位置>", …)：探针构建跑一遍测试，越界真发生的位置会留下标记，
+//   据此分出该改成 listTryGet 等的位置（idxMiss 由探针构建临时加在 prelude 里，不入库）。
 // - 目录则递归处理其中的 .tx（跳过 .git）。
 // - --self-test 跑内嵌的输入／期望对，全过退出 0，否则打印差异退出 1。
 // 退出码：0 正常；1 自测失败或有文件读写失败；2 参数不对。
@@ -44,6 +46,8 @@ struct Stats {
     reasons: List<string>,
     rcount: List<int>,
     items: List<string>,
+    probe: bool,
+    ins: Map<int, string>,
 }
 
 // ---- 字节与记号访问 ----
@@ -84,35 +88,35 @@ function tk(lx: Ref<Lx>, i: int): string {
     if (i < 0 || i >= listLen(lx.tx)) {
         return "";
     }
-    return listGet(lx.tx, i) catch "";
+    return listTryGet(lx.tx, i) catch "";
 }
 
 function kd(lx: Ref<Lx>, i: int): int {
     if (i < 0 || i >= listLen(lx.kind)) {
         return 0;
     }
-    return listGet(lx.kind, i) catch 0;
+    return listTryGet(lx.kind, i) catch 0;
 }
 
 function stOf(lx: Ref<Lx>, i: int): int {
     if (i < 0 || i >= listLen(lx.st)) {
         return -1;
     }
-    return listGet(lx.st, i) catch -1;
+    return listTryGet(lx.st, i) catch -1;
 }
 
 function enOf(lx: Ref<Lx>, i: int): int {
     if (i < 0 || i >= listLen(lx.en)) {
         return -1;
     }
-    return listGet(lx.en, i) catch -1;
+    return listTryGet(lx.en, i) catch -1;
 }
 
 function cmOf(lx: Ref<Lx>, i: int): int {
     if (i < 0 || i >= listLen(lx.cm)) {
         return 0;
     }
-    return listGet(lx.cm, i) catch 0;
+    return listTryGet(lx.cm, i) catch 0;
 }
 
 // ---- 记号扫描器 ----
@@ -394,13 +398,13 @@ function lineCol(lx: Ref<Lx>, pos: int): string {
     let hi = listLen(lx.ls) - 1;
     while (lo < hi) {
         const mid = (lo + hi + 1) / 2;
-        if ((listGet(lx.ls, mid) catch 0) <= pos) {
+        if ((listTryGet(lx.ls, mid) catch 0) <= pos) {
             lo = mid;
         } else {
             hi = mid - 1;
         }
     }
-    const start = listGet(lx.ls, lo) catch 0;
+    const start = listTryGet(lx.ls, lo) catch 0;
     return toStr(lo + 1) + ":" + toStr(pos - start + 1);
 }
 
@@ -438,8 +442,8 @@ function bump(st: Ref<Stats>, reason: string): void {
     st.skipped = st.skipped + 1;
     let i = 0;
     while (i < listLen(st.reasons)) {
-        if ((listGet(st.reasons, i) catch "") == reason) {
-            listSet(st.rcount, i, (listGet(st.rcount, i) catch 0) + 1);
+        if ((listTryGet(st.reasons, i) catch "") == reason) {
+            listSet(st.rcount, i, (listTryGet(st.rcount, i) catch 0) + 1);
             return;
         }
         i = i + 1;
@@ -449,10 +453,29 @@ function bump(st: Ref<Stats>, reason: string): void {
 }
 
 function newStats(): Ref<Stats> {
-    return new Stats { fix: 0, bare: 0, skipped: 0, reasons: listNew(), rcount: listNew(), items: listNew() };
+    return new Stats { fix: 0, bare: 0, skipped: 0, reasons: listNew(), rcount: listNew(), items: listNew(), probe: false, ins: mapNew() };
 }
 
 // ---- 主改写 ----
+
+/// 探针位置名：路径与行列里的分隔符换成文件名可用的字符。
+function siteName(path: string, lc: string): string {
+    let out = "";
+    let i = 0;
+    const t = path + "@" + lc;
+    while (i < len(t)) {
+        const c = byteTryAt(t, i) ?? 0;
+        if (c == 47 || c == 92) {
+            out = out + "!";
+        } else if (c == 58) {
+            out = out + "_";
+        } else {
+            out = out + strSlice(t, i, i + 1);
+        }
+        i = i + 1;
+    }
+    return out;
+}
 
 /// 改写一个文件的内容：返回新内容（没有改动则返回原对象）；统计与报告项记入 st。
 function transform(path: string, src: Bytes, st: Ref<Stats>): Bytes {
@@ -603,6 +626,16 @@ function transform(path: string, src: Bytes, st: Ref<Stats>): Bytes {
         // 改写：删 [`)` 末, 处理式末记号末)；分组括号一并去掉。
         let p = enOf(lx, close);
         const pe = enOf(lx, e - 1);
+        if (st.probe) {
+            // 探针模式：处理式包进 idxMiss("<位置>", …)，不删任何字节；越界真发生时留下标记。
+            const hp = stOf(lx, hs);
+            mapSet(st.ins, hp, (mapGet(st.ins, hp) ?? "") + "idxMiss(\"" + siteName(path, lineCol(lx, stOf(lx, i))) + "\", ");
+            mapSet(st.ins, pe, ")" + (mapGet(st.ins, pe) ?? ""));
+            fixed = fixed + 1;
+            st.fix = st.fix + 1;
+            i = i + 1;
+            continue;
+        }
         while (p < pe) {
             bytesSet(mark, p, 1);
             p = p + 1;
@@ -620,6 +653,20 @@ function transform(path: string, src: Bytes, st: Ref<Stats>): Bytes {
     }
     const out = bytesNew(0);
     let a = 0;
+    if (st.probe) {
+        let from = 0;
+        while (a <= lx.n) {
+            const t = mapGet(st.ins, a) ?? "";
+            if (len(t) > 0) {
+                bytesAppend(out, bytesSlice(src, from, a - from));
+                bytesAppend(out, bytesFromStr(t));
+                from = a;
+            }
+            a = a + 1;
+        }
+        bytesAppend(out, bytesSlice(src, from, lx.n - from));
+        return out;
+    }
     while (a < lx.n) {
         if ((bytesGet(mark, a) ?? 0) == 1) {
             a = a + 1;
@@ -680,6 +727,7 @@ function processFile(path: string, write: bool, st: Ref<Stats>): bool {
     };
     const fix0 = st.fix;
     const skip0 = st.skipped;
+    st.ins = mapNew();
     const out = transform(path, src, st);
     const df = st.fix - fix0;
     const ds = st.skipped - skip0;
@@ -709,41 +757,41 @@ function mk(cs: List<Ref<Case>>, name: string, input: string, want: string): voi
 
 function runSelfTest(): int {
     const cs: List<Ref<Case>> = listNew();
-    mk(cs, "catch", "x = listGet(xs, 0) catch 0;", "x = listGet(xs, 0);");
-    mk(cs, "??", "x = byteAt(s, i) ?? 0;", "x = byteAt(s, i);");
-    mk(cs, "listPop", "x = listPop(xs) catch 0;", "x = listPop(xs);");
-    mk(cs, "嵌套", "x = listGet(xs, listGet(ys, i) catch 0) catch 0;", "x = listGet(xs, listGet(ys, i));");
-    mk(cs, "分组括号去（等号后）", "const a = (listGet(args, 1) catch s.dummyE).s0;", "const a = listGet(args, 1).s0;");
-    mk(cs, "分组括号去（二元运算后）", "n = 1 + (byteAt(s, 0) catch 0) * 2;", "n = 1 + byteAt(s, 0) * 2;");
-    mk(cs, "分组括号去（return）", "return (listGet(a, 0) catch d).x;", "return listGet(a, 0).x;");
-    mk(cs, "括号留（调用实参）", "f(listGet(a, 0) catch 0);", "f(listGet(a, 0));");
-    mk(cs, "括号留（if）", "if (listGet(a, 0) catch 0) { y = 1; }", "if (listGet(a, 0)) { y = 1; }");
-    mk(cs, "括号留（while）", "while (byteAt(s, i) ?? 0) { i = i + 1; }", "while (byteAt(s, i)) { i = i + 1; }");
-    mk(cs, "括号留（前面是括号结尾）", "g()(listGet(a, 0) catch 0);", "g()(listGet(a, 0));");
-    mk(cs, "字符串里的假匹配", "const s = \"listGet(a, 0) catch 0\"; const t = \"a\\\"listGet(b, 1) ?? 0\";", "const s = \"listGet(a, 0) catch 0\"; const t = \"a\\\"listGet(b, 1) ?? 0\";");
-    mk(cs, "注释里的假匹配", "// listGet(a, 0) catch 0\n/* listGet(a, 0) catch 0 */ x = 1;\ny = listGet(a, 0) catch 0; // listGet(a, 1) catch 1", "// listGet(a, 0) catch 0\n/* listGet(a, 0) catch 0 */ x = 1;\ny = listGet(a, 0); // listGet(a, 1) catch 1");
-    mk(cs, "字符字面量", "c = '\"'; d = listGet(a, 0) catch 0; e = '\\'';", "c = '\"'; d = listGet(a, 0); e = '\\'';");
-    mk(cs, "模板串插值内真匹配", "const s = `v=${listGet(a, 0) catch 0}! listGet(b, 0) catch 1`;", "const s = `v=${listGet(a, 0)}! listGet(b, 0) catch 1`;");
-    mk(cs, "模板串插值内嵌分组", "const s = `${(listGet(a, 0) catch d).x}`;", "const s = `${listGet(a, 0).x}`;");
-    mk(cs, "处理式含 None", "x = listGet(a, 0) catch None;", "x = listGet(a, 0) catch None;");
-    mk(cs, "处理式含 return", "x = listGet(a, 0) catch return 1;", "x = listGet(a, 0) catch return 1;");
-    mk(cs, "处理式含 err", "x = listGet(a, 0) catch err(\"e\");", "x = listGet(a, 0) catch err(\"e\");");
-    mk(cs, "处理式含块", "x = listGet(a, 0) catch { return 1; };", "x = listGet(a, 0) catch { return 1; };");
-    mk(cs, "绑定形式", "x = listGet(a, 0) catch (e) { return 1; };", "x = listGet(a, 0) catch (e) { return 1; };");
-    mk(cs, "处理式含嵌套 catch", "x = listGet(a, 0) catch listGet(b, 0) catch 0;", "x = listGet(a, 0) catch listGet(b, 0);");
-    mk(cs, "处理式含二元运算", "x = listGet(a, 0) catch 0 + 1;", "x = listGet(a, 0) catch 0 + 1;");
-    mk(cs, "后缀 ?", "x = listGet(a, 0)?;", "x = listGet(a, 0)?;");
+    mk(cs, "catch", "x = listTryGet(xs, 0) catch 0;", "x = listGet(xs, 0);");
+    mk(cs, "??", "x = byteTryAt(s, i) ?? 0;", "x = byteAt(s, i);");
+    mk(cs, "listPop", "x = listTryPop(xs) catch 0;", "x = listPop(xs);");
+    mk(cs, "嵌套", "x = listTryGet(xs, listTryGet(ys, i) catch 0) catch 0;", "x = listGet(xs, listGet(ys, i));");
+    mk(cs, "分组括号去（等号后）", "const a = (listTryGet(args, 1) catch s.dummyE).s0;", "const a = listGet(args, 1).s0;");
+    mk(cs, "分组括号去（二元运算后）", "n = 1 + (byteTryAt(s, 0) catch 0) * 2;", "n = 1 + byteAt(s, 0) * 2;");
+    mk(cs, "分组括号去（return）", "return (listTryGet(a, 0) catch d).x;", "return listGet(a, 0).x;");
+    mk(cs, "括号留（调用实参）", "f(listTryGet(a, 0) catch 0);", "f(listGet(a, 0));");
+    mk(cs, "括号留（if）", "if (listTryGet(a, 0) catch 0) { y = 1; }", "if (listGet(a, 0)) { y = 1; }");
+    mk(cs, "括号留（while）", "while (byteTryAt(s, i) ?? 0) { i = i + 1; }", "while (byteAt(s, i)) { i = i + 1; }");
+    mk(cs, "括号留（前面是括号结尾）", "g()(listTryGet(a, 0) catch 0);", "g()(listGet(a, 0));");
+    mk(cs, "字符串里的假匹配", "const s = \"listTryGet(a, 0) catch 0\"; const t = \"a\\\"listTryGet(b, 1) ?? 0\";", "const s = \"listTryGet(a, 0) catch 0\"; const t = \"a\\\"listTryGet(b, 1) ?? 0\";");
+    mk(cs, "注释里的假匹配", "// listTryGet(a, 0) catch 0\n/* listTryGet(a, 0) catch 0 */ x = 1;\ny = listTryGet(a, 0) catch 0; // listTryGet(a, 1) catch 1", "// listTryGet(a, 0) catch 0\n/* listTryGet(a, 0) catch 0 */ x = 1;\ny = listGet(a, 0); // listTryGet(a, 1) catch 1");
+    mk(cs, "字符字面量", "c = '\"'; d = listTryGet(a, 0) catch 0; e = '\\'';", "c = '\"'; d = listGet(a, 0); e = '\\'';");
+    mk(cs, "模板串插值内真匹配", "const s = `v=${listTryGet(a, 0) catch 0}! listTryGet(b, 0) catch 1`;", "const s = `v=${listGet(a, 0)}! listTryGet(b, 0) catch 1`;");
+    mk(cs, "模板串插值内嵌分组", "const s = `${(listTryGet(a, 0) catch d).x}`;", "const s = `${listGet(a, 0).x}`;");
+    mk(cs, "处理式含 None", "x = listTryGet(a, 0) catch None;", "x = listTryGet(a, 0) catch None;");
+    mk(cs, "处理式含 return", "x = listTryGet(a, 0) catch return 1;", "x = listTryGet(a, 0) catch return 1;");
+    mk(cs, "处理式含 err", "x = listTryGet(a, 0) catch err(\"e\");", "x = listTryGet(a, 0) catch err(\"e\");");
+    mk(cs, "处理式含块", "x = listTryGet(a, 0) catch { return 1; };", "x = listTryGet(a, 0) catch { return 1; };");
+    mk(cs, "绑定形式", "x = listTryGet(a, 0) catch (e) { return 1; };", "x = listTryGet(a, 0) catch (e) { return 1; };");
+    mk(cs, "处理式含嵌套 catch", "x = listTryGet(a, 0) catch listTryGet(b, 0) catch 0;", "x = listTryGet(a, 0) catch listGet(b, 0);");
+    mk(cs, "处理式含二元运算", "x = listTryGet(a, 0) catch 0 + 1;", "x = listTryGet(a, 0) catch 0 + 1;");
+    mk(cs, "后缀 ?", "x = listTryGet(a, 0)?;", "x = listTryGet(a, 0)?;");
     mk(cs, "x.listGet 不匹配", "x = s.listGet(a, 0) catch 0;", "x = s.listGet(a, 0) catch 0;");
     mk(cs, "function listGet 不匹配", "function listGet(a: int): int { return 0; }", "function listGet(a: int): int { return 0; }");
     mk(cs, "裸用不动", "x = listGet(a, 0); y = byteAt(s, 1) + 1;", "x = listGet(a, 0); y = byteAt(s, 1) + 1;");
-    mk(cs, "调用默认值", "x = listGet(a, 0) catch mkTy(0); y = listGet(b, 0) catch listNew(); z = byteAt(s, 0) catch -1;",
+    mk(cs, "调用默认值", "x = listTryGet(a, 0) catch mkTy(0); y = listTryGet(b, 0) catch listNew(); z = byteTryAt(s, 0) catch -1;",
         "x = listGet(a, 0); y = listGet(b, 0); z = byteAt(s, 0);");
-    mk(cs, "字段与字符串默认值", "x = listGet(a, 0) catch s.dummy; y = listGet(a, 1) catch \"\"; z = listGet(a, 2) catch true;",
+    mk(cs, "字段与字符串默认值", "x = listTryGet(a, 0) catch s.dummy; y = listTryGet(a, 1) catch \"\"; z = listTryGet(a, 2) catch true;",
         "x = listGet(a, 0); y = listGet(a, 1); z = listGet(a, 2);");
-    mk(cs, "结构字面量内逗号收口", "p = Foo { a: listGet(x, 0) catch 0, b: listGet(y, 0) catch 1 };", "p = Foo { a: listGet(x, 0), b: listGet(y, 0) };");
+    mk(cs, "结构字面量内逗号收口", "p = Foo { a: listTryGet(x, 0) catch 0, b: listTryGet(y, 0) catch 1 };", "p = Foo { a: listGet(x, 0), b: listGet(y, 0) };");
     mk(cs, "跨行处理式", "x = listGet(a, 0)\n    catch 0;\ny = 1;", "x = listGet(a, 0);\ny = 1;");
-    mk(cs, "CRLF 保持", "a = listGet(xs, 0) catch 0;\r\nb = 1;\r\nc = (byteAt(s, 0) ?? 0) + 1;\r\n", "a = listGet(xs, 0);\r\nb = 1;\r\nc = byteAt(s, 0) + 1;\r\n");
-    mk(cs, "中文与多字节保持", "// 注释：太虚\nx = listGet(a, 0) catch 0; // 尾注\n", "// 注释：太虚\nx = listGet(a, 0); // 尾注\n");
+    mk(cs, "CRLF 保持", "a = listTryGet(xs, 0) catch 0;\r\nb = 1;\r\nc = (byteTryAt(s, 0) ?? 0) + 1;\r\n", "a = listGet(xs, 0);\r\nb = 1;\r\nc = byteAt(s, 0) + 1;\r\n");
+    mk(cs, "中文与多字节保持", "// 注释：太虚\nx = listTryGet(a, 0) catch 0; // 尾注\n", "// 注释：太虚\nx = listGet(a, 0); // 尾注\n");
     let bad = 0;
     for (c in cs) {
         const st = newStats();
@@ -770,12 +818,15 @@ function runSelfTest(): int {
 function main(argv: []string): int {
     let write = false;
     let selfTest = false;
+    let probe = false;
     const paths: List<string> = listNew();
     let i = 0;
     while (i < len(argv)) {
         const a = argv[i];
         if (a == "--write") {
             write = true;
+        } else if (a == "--probe") {
+            probe = true;
         } else if (a == "--self-test") {
             selfTest = true;
         } else if (len(a) >= 2 && strSlice(a, 0, 2) == "--") {
@@ -802,6 +853,7 @@ function main(argv: []string): int {
         }
     }
     const st = newStats();
+    st.probe = probe;
     for (f in files) {
         if (!processFile(f, write, st)) {
             failed = true;
@@ -823,7 +875,7 @@ function main(argv: []string): int {
     print("未改 " + toStr(st.skipped));
     let r = 0;
     while (r < listLen(st.reasons)) {
-        print("  " + (listGet(st.reasons, r) catch "") + "：" + toStr(listGet(st.rcount, r) catch 0));
+        print("  " + (listTryGet(st.reasons, r) catch "") + "：" + toStr(listTryGet(st.rcount, r) catch 0));
         r = r + 1;
     }
     print("裸用 " + toStr(st.bare));

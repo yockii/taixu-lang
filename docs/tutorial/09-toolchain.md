@@ -93,7 +93,9 @@ taixu build app.tx --target=linux --out dist     # 交叉编译到另一平台
 入口文件名；`--out` 必填，目录不存在时自动创建（只建最后一层）。
 `--target` 可取 `windows`、`linux`、`macos`（按本机架构）或三元组
 `x86_64-windows`、`x86_64-linux`、`x86_64-macos`、`aarch64-macos`——任一
-平台都能为其余三个平台编译。其他常用选项：`--strip`（Linux、macOS 产物
+平台都能为其余三个平台编译。另可交叉编译到 `aarch64-linux`、
+`loongarch64-linux`、`riscv64-linux`、`aarch64-windows`（这四个目标没有
+发布包）。其他常用选项：`--strip`（Linux、macOS 产物
 不带函数符号）、`--leak-check`、`--debug`（调试构建）、`--subsystem=windows`
 （Windows GUI 程序，启动不带控制台）。
 
@@ -115,7 +117,7 @@ taixu build app.tx --out dist
 ## 其他工具
 
 `taixu explain <码>` 解释诊断码（11 章）；`taixu bench` 多轮运行计时；
-`taixu disasm` 按函数和源码行显示生成的汇编（目前只有 x86_64）；
+`taixu disasm` 按函数和源码行显示生成的汇编（`--target` 可看别的目标）；
 `taixu profile compile` 编译画像；`taixu capabilities`／`taixu changes`
 报告工具链能力与兼容变更（供自动化读取）。
 

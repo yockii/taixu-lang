@@ -1,0 +1,396 @@
+// ============================================================================
+// engine/shape_raster —— 形状轮廓的整数覆盖率光栅：边表按行扫描，每格累积 cover 与 area，格间常量覆盖成区间，
+// 经 engine/raster 的 src-over 混合落面。轮廓构建、曲线展平与描边见 engine/shape；设计见本仓
+// 第三、四节。
+// ============================================================================
+
+import { Surf, rCovSpan } from "./raster";
+import { Outline, Box, floorDiv, roundDiv, absI, minI, maxI, push2 } from "./shape";
+
+const ONE: int = 256;
+
+/// 按规则（0 非零、1 奇偶）把轮廓的覆盖率混合成 color（alpha 0..255）落到面上，只处理物理像素矩形 [cx0, cx1)×[cy0, cy1)
+/// 与面、轮廓包围盒的交；aa 为假时覆盖过半记满、否则不画。返回画到的包围盒。
+export function shFill(s: Surf, o: Outline, rule: int, aa: bool, color: int, alpha: int, cx0: int, cy0: int, cx1: int, cy1: int): Box {
+    const np: int = listLen(o.xy) / 2;
+    if (np < 2) {
+        const z: Box = { x: 0, y: 0, w: 0, h: 0 };
+        return z;
+    }
+    const b: Box = boxOf(o, cx0, cy0, cx1, cy1, s);
+    if (b.w <= 0 || b.h <= 0 || alpha <= 0) {
+        return b;
+    }
+    const L: int = b.x;
+    const T: int = b.y;
+    const W: int = b.w;
+    const XL: int = L * ONE;
+    const XR: int = (L + W) * ONE;
+    const YT: int = T * ONE;
+    const YB: int = (T + b.h) * ONE;
+    // 边表：每个子轮廓都闭合；左右裁剪，界外部分折成界上的竖线（右界外的丢掉）。
+    const ed: List<int> = listNew();
+    const nc: int = listLen(o.starts);
+    let c: int = 0;
+    while (c < nc) {
+        const st: int = listGet(o.starts, c);
+        let en: int = np;
+        if (c + 1 < nc) {
+            en = listGet(o.starts, c + 1);
+        }
+        let i: int = st;
+        while (i < en) {
+            let j: int = i + 1;
+            if (j >= en) {
+                j = st;
+            }
+            edgeAdd(ed, listGet(o.xy, i * 2), listGet(o.xy, i * 2 + 1), listGet(o.xy, j * 2), listGet(o.xy, j * 2 + 1), XL, XR, YT, YB);
+            i = i + 1;
+        }
+        c = c + 1;
+    }
+    const ne: int = listLen(ed) / 4;
+    if (ne == 0) {
+        return b;
+    }
+    // 按上端所在行排序（行号 << 24 | 边号）。
+    const keys: List<int> = listNew();
+    let e: int = 0;
+    while (e < ne) {
+        const ya: int = minI(listGet(ed, e * 4 + 1), listGet(ed, e * 4 + 3));
+        listPush(keys, ((maxI(ya, YT) / ONE - T) << 24) | e);
+        e = e + 1;
+    }
+    sortInPlace(keys);
+    const cov: List<int> = listNew();
+    const area: List<int> = listNew();
+    const stamp: List<int> = listNew();
+    let x: int = 0;
+    while (x <= W) {
+        listPush(cov, 0);
+        listPush(area, 0);
+        listPush(stamp, -1);
+        x = x + 1;
+    }
+    const touched: List<int> = listNew();
+    const act: List<int> = listNew();
+    const rgb: int = color & 0xFFFFFF;
+    const a8: int = minI(255, alpha);
+    let next: int = 0;
+    let row: int = 0;
+    while (row < b.h) {
+        while (next < ne && (listGet(keys, next) >> 24) <= row) {
+            listPush(act, listGet(keys, next) & 0xFFFFFF);
+            next = next + 1;
+        }
+        const Y0: int = (T + row) * ONE;
+        const Y1: int = Y0 + ONE;
+        let w: int = 0;
+        let k: int = 0;
+        const na: int = listLen(act);
+        while (k < na) {
+            const ei: int = listGet(act, k);
+            const ex0: int = listGet(ed, ei * 4);
+            const ey0: int = listGet(ed, ei * 4 + 1);
+            const ex1: int = listGet(ed, ei * 4 + 2);
+            const ey1: int = listGet(ed, ei * 4 + 3);
+            let top: int = ey0;
+            let bot: int = ey1;
+            let dir: int = 1;
+            if (ey1 < ey0) {
+                top = ey1;
+                bot = ey0;
+                dir = -1;
+            }
+            const ya: int = maxI(top, Y0);
+            const yb: int = minI(bot, Y1);
+            if (yb > ya) {
+                const xa: int = roundDiv(ex0 * (ey1 - ey0) + (ya - ey0) * (ex1 - ex0), ey1 - ey0);
+                const xb: int = roundDiv(ex0 * (ey1 - ey0) + (yb - ey0) * (ex1 - ex0), ey1 - ey0);
+                cells(cov, area, stamp, touched, row, L, W, xa, ya - Y0, xb, yb - Y0, dir);
+            }
+            if (bot > Y1) {
+                listSet(act, w, ei);
+                w = w + 1;
+            }
+            k = k + 1;
+        }
+        while (listLen(act) > w) {
+            listPop(act);
+        }
+        sweep(s, cov, area, touched, L, T + row, W, rule, aa, rgb, a8);
+        while (listLen(touched) > 0) {
+            listPop(touched);
+        }
+        row = row + 1;
+    }
+    return b;
+}
+
+// 轮廓包围盒（整像素，向外取整）与面、裁剪的交。
+function boxOf(o: Outline, cx0: int, cy0: int, cx1: int, cy1: int, s: Surf): Box {
+    const np: int = listLen(o.xy) / 2;
+    let x0: int = listGet(o.xy, 0);
+    let y0: int = listGet(o.xy, 1);
+    let x1: int = x0;
+    let y1: int = y0;
+    let i: int = 1;
+    while (i < np) {
+        const x: int = listGet(o.xy, i * 2);
+        const y: int = listGet(o.xy, i * 2 + 1);
+        x0 = minI(x0, x);
+        x1 = maxI(x1, x);
+        y0 = minI(y0, y);
+        y1 = maxI(y1, y);
+        i = i + 1;
+    }
+    const L: int = maxI(maxI(floorDiv(x0, ONE), cx0), 0);
+    const T: int = maxI(maxI(floorDiv(y0, ONE), cy0), 0);
+    const R: int = minI(minI(floorDiv(x1 + ONE - 1, ONE), cx1), s.w);
+    const B: int = minI(minI(floorDiv(y1 + ONE - 1, ONE), cy1), s.h);
+    if (R <= L || B <= T) {
+        const e: Box = { x: 0, y: 0, w: 0, h: 0 };
+        return e;
+    }
+    const r: Box = { x: L, y: T, w: R - L, h: B - T };
+    return r;
+}
+
+// 一条边加入边表：水平边、完全在可见行之外的边丢掉；左右裁剪按交点切开，左界外折成 x = XL 的竖线，右界外丢掉。
+function edgeAdd(ed: List<int>, x0: int, y0: int, x1: int, y1: int, XL: int, XR: int, YT: int, YB: int): void {
+    if (y0 == y1 || maxI(y0, y1) <= YT || minI(y0, y1) >= YB) {
+        return;
+    }
+    if (x0 >= XR && x1 >= XR) {
+        return;
+    }
+    if (x0 >= XL && x1 >= XL && x0 <= XR && x1 <= XR) {
+        edgePush(ed, x0, y0, x1, y1);
+        return;
+    }
+    // 沿边从 p0 到 p1 依次的切点。
+    const ps: List<int> = listNew();
+    push2(ps, x0, y0);
+    if (x0 < x1) {
+        crossAt(ps, x0, y0, x1, y1, XL);
+        crossAt(ps, x0, y0, x1, y1, XR);
+    } else {
+        crossAt(ps, x0, y0, x1, y1, XR);
+        crossAt(ps, x0, y0, x1, y1, XL);
+    }
+    push2(ps, x1, y1);
+    const n: int = listLen(ps) / 2;
+    let i: int = 0;
+    while (i + 1 < n) {
+        let ax: int = listGet(ps, i * 2);
+        const ay: int = listGet(ps, i * 2 + 1);
+        let bx: int = listGet(ps, i * 2 + 2);
+        const by: int = listGet(ps, i * 2 + 3);
+        // 子段整体在某一侧：中点判断。
+        const mid2: int = ax + bx;
+        if (mid2 < 2 * XL) {
+            ax = XL;
+            bx = XL;
+        }
+        if (!(mid2 > 2 * XR) && ay != by) {
+            edgePush(ed, maxI(XL, minI(ax, XR)), ay, maxI(XL, minI(bx, XR)), by);
+        }
+        i = i + 1;
+    }
+}
+
+// 边 p0→p1 与竖线 x = X 严格相交时，把交点加到 ps。
+function crossAt(ps: List<int>, x0: int, y0: int, x1: int, y1: int, X: int): void {
+    if ((x0 < X && x1 > X) || (x0 > X && x1 < X)) {
+        push2(ps, X, roundDiv(y0 * (x1 - x0) + (X - x0) * (y1 - y0), x1 - x0));
+    }
+}
+
+function edgePush(ed: List<int>, x0: int, y0: int, x1: int, y1: int): void {
+    listPush(ed, x0);
+    listPush(ed, y0);
+    listPush(ed, x1);
+    listPush(ed, y1);
+}
+
+// 一行内的一段（xa, fya）→（xb, fyb），fy 为行内纵坐标 0..256、fya < fyb，dir 为原边走向（向下 +1）：逐格记 cover 与 area。
+function cells(cov: List<int>, area: List<int>, stamp: List<int>, touched: List<int>, row: int, L: int, W: int, xa: int, fya: int, xb: int, fyb: int, dir: int): void {
+    const c0: int = xa >> 8;
+    const c1: int = xb >> 8;
+    if (c0 == c1) {
+        const dy: int = (fyb - fya) * dir;
+        cellAdd(cov, area, stamp, touched, row, c0 - L, W, dy, dy * ((xa - c0 * ONE) + (xb - c0 * ONE)));
+        return;
+    }
+    let px: int = xa;
+    let py: int = fya;
+    if (xb > xa) {
+        let c: int = c0;
+        while (c < c1) {
+            const X: int = (c + 1) * ONE;
+            const ny: int = roundDiv(fya * (xb - xa) + (X - xa) * (fyb - fya), xb - xa);
+            const dy: int = (ny - py) * dir;
+            cellAdd(cov, area, stamp, touched, row, c - L, W, dy, dy * ((px - c * ONE) + ONE));
+            px = X;
+            py = ny;
+            c = c + 1;
+        }
+    } else {
+        let c: int = c0;
+        while (c > c1) {
+            const X: int = c * ONE;
+            const ny: int = roundDiv(fya * (xb - xa) + (X - xa) * (fyb - fya), xb - xa);
+            const dy: int = (ny - py) * dir;
+            cellAdd(cov, area, stamp, touched, row, c - L, W, dy, dy * (px - c * ONE));
+            px = X;
+            py = ny;
+            c = c - 1;
+        }
+    }
+    const dy: int = (fyb - py) * dir;
+    cellAdd(cov, area, stamp, touched, row, c1 - L, W, dy, dy * ((px - c1 * ONE) + (xb - c1 * ONE)));
+}
+
+function cellAdd(cov: List<int>, area: List<int>, stamp: List<int>, touched: List<int>, row: int, i: int, W: int, dc: int, da: int): void {
+    if (i < 0 || i >= W || (dc == 0 && da == 0)) {
+        return;
+    }
+    if (listGet(stamp, i) != row) {
+        listSet(stamp, i, row);
+        listSet(cov, i, dc);
+        listSet(area, i, da);
+        listPush(touched, i);
+        return;
+    }
+    listSet(cov, i, listGet(cov, i) + dc);
+    listSet(area, i, listGet(area, i) + da);
+}
+
+// 一行的扫描：触及格按 x 排序，格与格间的区间覆盖值不变，同值相邻的像素并成一段混合。
+function sweep(s: Surf, cov: List<int>, area: List<int>, touched: List<int>, L: int, y: int, W: int, rule: int, aa: bool, rgb: int, alpha: int): void {
+    const n: int = listLen(touched);
+    if (n == 0) {
+        return;
+    }
+    sortInPlace(touched);
+    let c: int = 0;
+    let runX: int = 0;
+    let runN: int = 0;
+    let runA: int = 0;
+    let i: int = 0;
+    while (i < n) {
+        const x: int = listGet(touched, i);
+        c = c + listGet(cov, x);
+        const a1: int = alphaOf(absI(c * 512 - listGet(area, x)) >> 9, rule, aa, alpha);
+        if (a1 == runA && runX + runN == x) {
+            runN = runN + 1;
+        } else {
+            rCovSpan(s, L + runX, y, runN, rgb, runA);
+            runX = x;
+            runN = 1;
+            runA = a1;
+        }
+        let nx: int = W;
+        if (i + 1 < n) {
+            nx = listGet(touched, i + 1);
+        }
+        if (nx > x + 1) {
+            const a2: int = alphaOf(absI(c), rule, aa, alpha);
+            if (a2 == runA) {
+                runN = runN + (nx - x - 1);
+            } else {
+                rCovSpan(s, L + runX, y, runN, rgb, runA);
+                runX = x + 1;
+                runN = nx - x - 1;
+                runA = a2;
+            }
+        }
+        i = i + 1;
+    }
+    rCovSpan(s, L + runX, y, runN, rgb, runA);
+}
+
+// 内部覆盖值 v（256 为一层）→ 按规则折叠 → 8 位覆盖率 → 乘上整体 alpha。
+function alphaOf(v: int, rule: int, aa: bool, alpha: int): int {
+    let t: int = v;
+    if (rule == 1) {
+        t = t & 511;
+        if (t > 256) {
+            t = 512 - t;
+        }
+    } else if (t > 256) {
+        t = 256;
+    }
+    let a: int = 0;
+    if (aa) {
+        a = (t * 255 + 128) >> 8;
+    } else if (t >= 128) {
+        a = 255;
+    }
+    if (alpha >= 255 || a == 0) {
+        return a;
+    }
+    return (a * alpha + 127) / 255;
+}
+
+// 原地升序排序：短表插入排序，长表自底向上归并。
+function sortInPlace(xs: List<int>): void {
+    const n: int = listLen(xs);
+    if (n <= 32) {
+        let i: int = 1;
+        while (i < n) {
+            const v: int = listGet(xs, i);
+            let j: int = i - 1;
+            while (j >= 0 && listGet(xs, j) > v) {
+                listSet(xs, j + 1, listGet(xs, j));
+                j = j - 1;
+            }
+            listSet(xs, j + 1, v);
+            i = i + 1;
+        }
+        return;
+    }
+    const tmp: List<int> = listNew();
+    let i: int = 0;
+    while (i < n) {
+        listPush(tmp, 0);
+        i = i + 1;
+    }
+    let src: List<int> = xs;
+    let dst: List<int> = tmp;
+    let inTmp: bool = false;
+    let width: int = 1;
+    while (width < n) {
+        let lo: int = 0;
+        while (lo < n) {
+            const mid: int = minI(lo + width, n);
+            const hi: int = minI(lo + 2 * width, n);
+            let a: int = lo;
+            let b: int = mid;
+            let k: int = lo;
+            while (k < hi) {
+                if (a < mid && (b >= hi || listGet(src, a) <= listGet(src, b))) {
+                    listSet(dst, k, listGet(src, a));
+                    a = a + 1;
+                } else {
+                    listSet(dst, k, listGet(src, b));
+                    b = b + 1;
+                }
+                k = k + 1;
+            }
+            lo = hi;
+        }
+        const t: List<int> = src;
+        src = dst;
+        dst = t;
+        inTmp = !inTmp;
+        width = width * 2;
+    }
+    if (inTmp) {
+        i = 0;
+        while (i < n) {
+            listSet(xs, i, listGet(src, i));
+            i = i + 1;
+        }
+    }
+}

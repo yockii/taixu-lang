@@ -1,0 +1,143 @@
+// std/fetch_download 的大文件用例（macOS）：从本地服务下载 256 MiB（中途断开一次再续传），核对内容，并用 getrusage 量进程的峰值常驻内存——
+// 下载所占的内存须与文件大小无关。服务端边生成边发（第 k 个 64 KiB 的块：前 8 字节是 k 的小端，其余字节是 k % 251），不在内存里放整个文件，
+// 与客户端同在一个线程，所以量到的是两者之和。
+// 只在 macOS 宿主上运行（verify 跳过名字以 -macos.tx 结尾的用例）：ru_maxrss 的单位与结构体布局随系统而异。
+// 运行：taixu test tests/fetch-download-big-macos.tx
+import { fetchDownloadAsync, fetchDownloadDefaults } from "std/fetch_download";
+import { listenTcp, accept, read, writeAll, close, tcpListenerClose, tcpListenerAddr, TcpListener, TcpConn } from "std/net";
+import { fileOpen, fileRead, fileClose, FILE_READ } from "std/file";
+import { fsExists, fsMkdirs, fsRemove, statSize, readDir } from "std/fs";
+
+declare function getrusage(who: i32, usage: Bytes): i32 from "libSystem";
+
+const BLOCK: int = 65536;
+
+// 进程至今的峰值常驻内存，字节（macOS 的 ru_maxrss 以字节计，在 struct rusage 的偏移 32）。
+function peakRss(): int {
+    const u = bytesNew(144);
+    if (getrusage(0 as i32, u) != (0 as i32)) { return -1; }
+    return bytesGetLE<int>(u, 32) ?? -1;
+}
+
+function block(k: int): Bytes {
+    const b = bytesNew(BLOCK);
+    bytesFill(b, 0, BLOCK, k % 251);
+    bytesSetLE<int>(b, 0, k);
+    return b;
+}
+
+struct Big { blocks: int, cutBlocks: int, served: int }
+
+// 回应一个连接：认 `Range: bytes=N-`（N 须是块的整数倍）；cutBlocks ≥ 0 时第一个连接发这么多块后断开。
+async function answer(c: TcpConn, big: Ref<Big>): void {
+    defer { close(c); }
+    let raw = "";
+    while (strFind(raw, "\r\n\r\n") < 0) {
+        const part = (await read(c, 4096, 0)) catch (e) { return; };
+        if (bytesLen(part) == 0) { return; }
+        raw = raw + (bytesToStr(part) catch "");
+    }
+    big.served = big.served + 1;
+    const total = big.blocks * BLOCK;
+    let from = 0;
+    const at = strFind(raw, "\r\nRange: bytes=");
+    if (at >= 0) {
+        const rest = strSlice(raw, at + 15, len(raw));
+        for (ch in strSlice(rest, 0, strFind(rest, "-"))) { from = from * 10 + (ch - '0'); }
+    }
+    let head = "HTTP/1.1 200 OK\r\n";
+    if (at >= 0) { head = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes " + toStr(from) + "-" + toStr(total - 1) + "/" + toStr(total) + "\r\n"; }
+    head = head + "ETag: \"big\"\r\nAccept-Ranges: bytes\r\nContent-Length: " + toStr(total - from) + "\r\nConnection: close\r\n\r\n";
+    (await writeAll(c, bytesFromStr(head), 0)) catch (e) { return; };
+    let k = from / BLOCK;
+    let sent = 0;
+    while (k < big.blocks) {
+        if (big.served == 1 && big.cutBlocks >= 0 && sent >= big.cutBlocks) { return; }
+        (await writeAll(c, block(k), 0)) catch (e) { return; };
+        k = k + 1;
+        sent = sent + 1;
+    }
+}
+
+async function serve(l: TcpListener, big: Ref<Big>): int {
+    while (true) {
+        const c = (await accept(l, 0)) catch (e) { return big.served; };
+        (await answer(c, big)) catch (e) {};
+    }
+    return big.served;
+}
+
+// 逐块核对文件：块号、填充字节；每 64 块整块比一次。
+function verify(path: string, blocks: int): void | Error {
+    if (statSize(path)? != blocks * BLOCK) { return err("长度不对"); }
+    const f = fileOpen(path, FILE_READ)?;
+    defer { fileClose(f); }
+    let k = 0;
+    while (k < blocks) {
+        const b = bytesNew(0);
+        while (bytesLen(b) < BLOCK) {
+            const part = fileRead(f, BLOCK - bytesLen(b))?;
+            if (bytesLen(part) == 0) { return err("文件提前结束"); }
+            bytesAppend(b, part);
+        }
+        if ((bytesGetLE<int>(b, 0) ?? -1) != k || (bytesGet(b, 8) ?? -1) != k % 251 || (bytesGet(b, BLOCK - 1) ?? -1) != k % 251) { return err("第 " + toStr(k) + " 块不对"); }
+        if (k % 64 == 0) {
+            const want = block(k);
+            let i = 0;
+            while (i < BLOCK) {
+                if ((bytesGet(b, i) ?? -1) != (bytesGet(want, i) ?? -2)) { return err("第 " + toStr(k) + " 块的第 " + toStr(i) + " 字节不对"); }
+                i = i + 1;
+            }
+        }
+        k = k + 1;
+    }
+}
+
+function cleanDir(dir: string): void {
+    if (!fsExists(dir)) { return; }
+    const names = readDir(dir) catch panic("列目录失败：" + dir);
+    for (n in names) { fsRemove(dir + "/" + n) catch panic("删除失败：" + n); }
+    fsRemove(dir) catch panic("删除临时目录失败：" + dir);
+}
+
+async function get(url: string, path: string, blocks: int): string {
+    let o = fetchDownloadDefaults();
+    o.timeoutMs = 300000;
+    o.check = (part: string): void | Error => { return verify(part, blocks); };
+    const r = (await fetchDownloadAsync(url, path, o)) catch (e) { return "error: " + e.message; };
+    return "ok " + toStr(r.status) + " from=" + toStr(r.resumedFrom) + " len=" + toStr(r.length);
+}
+
+test "下载 256 MiB：中途断开后续传，内容正确，峰值常驻内存与文件大小无关" {
+    const dir = "taixu-dl-big.tmp";
+    cleanDir(dir);
+    fsMkdirs(dir) catch panic("建临时目录失败");
+    const l = (await listenTcp("127.0.0.1:0", 8)) catch (e) { panic(e.message); };
+    const url = "http://127.0.0.1:" + toStr(tcpListenerAddr(l).port) + "/big";
+    const start = peakRss();
+    // 先下一个 16 MiB 的小文件，记下此时的峰值作为基线。
+    const small = new Big { blocks: 256, cutBlocks: -1, served: 0 };
+    const smallServer = serve(l, small);
+    const first = (await get(url, dir + "/small.bin", 256)) catch "?";
+    assert(first == "ok 200 from=0 len=16777216", "16 MiB：" + first);
+    taskCancel(smallServer);
+    const base = peakRss();
+    // 再下 256 MiB：第一个连接发 100 MiB 后断开，第二次续传。
+    const big = new Big { blocks: 4096, cutBlocks: 1600, served: 0 };
+    const bigServer = serve(l, big);
+    const path = dir + "/big.bin";
+    const broken = (await get(url, path, 4096)) catch "?";
+    assert(strFind(broken, "error: ") == 0 && !fsExists(path), "100 MiB 处断开：" + broken);
+    const resumed = (await get(url, path, 4096)) catch "?";
+    assert(resumed == "ok 206 from=104857600 len=268435456", "续传完成：" + resumed);
+    assert(big.served == 2, "两个连接");
+    taskCancel(bigServer);
+    tcpListenerClose(l);
+    const peak = peakRss();
+    print("peak rss: at start " + toStr(start) + " bytes, after 16 MiB " + toStr(base) + " bytes, after 256 MiB " + toStr(peak) + " bytes");
+    assert(base > 0 && peak > 0, "量到了常驻内存");
+    // 文件大了 16 倍（多 240 MiB），峰值的增长须远小于此；总量也只应是几 MiB 的量级。
+    assert(peak - base < 8388608, "峰值随文件大小增长了 " + toStr(peak - base) + " 字节");
+    assert(peak < 67108864, "峰值常驻内存 " + toStr(peak) + " 字节");
+    cleanDir(dir);
+}

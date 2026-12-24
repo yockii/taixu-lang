@@ -4,8 +4,10 @@
 // 规格（ObjectSpec64）由 __tx_native_construct_facts_v1 填好，值区段帧形用调用方的缓冲（values_init），堆形新分配（values_alloc）；
 // 建对象后把 {标签, 对象号} 写进 win[dst]（先 release 旧值）。newslice 的数组再包一层切片对象（标签 11）。
 import { StructuredBuffer } from "./assemble";
-import { RtFn, L, I } from "./rtfn_base";
-import { rtBegin, rtEnd, rtFailed, rtSet, rtOp, rtShift, rtLoad, rtStore, rtAddrOf, rtLabel, rtIf, rtIf32, rtCall0, rtCall1, rtCall2, rtCall5, rtRetVoid } from "./rtfn";
+import { RtFn, RtOp, L, I, A, G } from "./rtfn_base";
+import { rtBegin, rtEnd, rtFailed, rtSet, rtOp, rtShift, rtLoad, rtStore, rtAddrOf, rtLabel, rtJump, rtIf, rtIf32, rtCall0, rtCall1, rtCall2, rtCall5, rtTailList, rtRetVoid } from "./rtfn";
+import { NRT_IMG_NFUNCS, NRT_IMG_FUNCS, NRT_FN_STRIDE } from "./nrt";
+import { CLASS_TABLE_MAX, blockPop, slotObject, slotPeek, slotTake, storeOwned } from "./kernel_fast_generic";
 
 const MODULE: string = "bootstrap/selfhost/object_construct_generic.tx";
 const M32: int = 4294967295;
@@ -15,11 +17,109 @@ function done(f: Ref<RtFn>, failures: List<string>): void {
     if (len(rtFailed(f)) > 0) { listPush(failures, rtFailed(f)); }
 }
 
+// 堆形的快路径（值类型 B 档；无帧叶函数）：常量表就地查（同 __tx_nrt_const 与 __tx_native_construct_facts_v1 的判定）、字段区与
+// 字段区就地取自尺寸类空闲链、对象号取自槽表（空闲链头，链空时取没用过的下一个）、逐槽写 None、表项直接写（同 __tx_native_object_init_v1 写出的各项），结果写进 win[dst]。
+// 常量缺失或种类不符、字段数为 0 或超过尺寸类表、切片、尺寸类空闲链空、槽表须扩容、开了泄漏检查（要记分配点）时尾跳 <name>_slow，此前什么也
+// 没改：报错、取新页、扩容与内存不足都在那里。
+function fastFn(b: Ref<StructuredBuffer>, failures: List<string>, name: string, mode: int): void {
+    let params = "win fn pc dst bx";
+    if (mode == 3) { params = params + " extra"; }
+    const f = rtBegin(b, name, params, "c n u v x y fl st idx obj", 6, MODULE);
+    if (mode == 3) { rtIf32(f, L("extra"), "ne", I(0), "slow"); }
+    rtLoad(f, "x", A("__tx_leak_on"), 0, 4);
+    rtIf(f, L("x"), "ne", I(0), "slow");
+    rtSet(f, "c", A("__tx_nrt_image"));
+    rtOp(f, "x", L("fn"), "and", I(M32));
+    rtLoad(f, "n", L("c"), NRT_IMG_NFUNCS, 8);
+    rtIf(f, L("x"), "uge", L("n"), "slow");
+    rtLoad(f, "c", L("c"), NRT_IMG_FUNCS, 8);
+    rtOp(f, "x", L("x"), "imul", I(NRT_FN_STRIDE));
+    rtOp(f, "c", L("c"), "add", L("x"));
+    rtLoad(f, "n", L("c"), 40, 8);
+    rtLoad(f, "c", L("c"), 48, 8);
+    rtOp(f, "x", L("bx"), "and", I(M32));
+    rtIf(f, L("x"), "uge", L("n"), "slow");
+    rtShift(f, "x", L("x"), "shl", 5);
+    rtOp(f, "c", L("c"), "add", L("x"));
+    // 常量 {种类@0, 类型@8, 字段数@16, 变体号@24}：struct 6、enum 7、数组 8；ref 两者皆可。
+    rtLoad(f, "x", L("c"), 0, 8);
+    if (mode == 0) { rtIf(f, L("x"), "ne", I(6), "slow"); }
+    if (mode == 1) { rtIf(f, L("x"), "ne", I(7), "slow"); }
+    if (mode == 2) { rtOp(f, "x", L("x"), "sub", I(6)); rtIf(f, L("x"), "ugt", I(1), "slow"); }
+    if (mode == 3) { rtIf(f, L("x"), "ne", I(8), "slow"); }
+    rtLoad(f, "n", L("c"), 16, 8);
+    rtOp(f, "x", L("n"), "sub", I(1));
+    rtIf(f, L("x"), "uge", I(CLASS_TABLE_MAX / 16), "slow");
+    rtSet(f, "st", G("__tx_nrt_slots"));
+    slotPeek(f, "st", "idx", "y", "s", "slow");
+    // 字段区：n × 16 字节。
+    rtSet(f, "u", L("n"));
+    blockPop(f, "v", "u", "x", "fl", "slow");
+    slotTake(f, "st", "idx", "x", "y", "t");
+    rtSet(f, "x", L("v"));
+    rtShift(f, "y", L("n"), "shl", 4);
+    rtOp(f, "y", L("y"), "add", L("v"));
+    rtSet(f, "u", I(4));
+    rtLabel(f, "fillnext");
+    rtStore(f, L("x"), 0, L("u"), 8);
+    rtStore(f, L("x"), 8, I(0), 8);
+    rtOp(f, "x", L("x"), "add", I(16));
+    rtIf(f, L("x"), "ult", L("y"), "fillnext");
+    // 表项：flags 0｜类型、分配点 0｜种类、载荷种类｜弱引用头 −1、meta｜aux 0、字段区、长度、容量 0、结果 None（标签 4）、0。
+    slotObject(f, "st", "obj", "idx", "x");
+    rtLoad(f, "x", L("c"), 8, 4);
+    rtShift(f, "x", L("x"), "shl", 32);
+    rtStore(f, L("obj"), 0, L("x"), 8);
+    rtStore(f, L("obj"), 8, I(objectKind(mode) * 4294967296), 8);
+    // 载荷种类：struct 1，enum 2，数组 3；ref 按常量种类取前两者之一。
+    let pk = mode + 1;
+    if (mode == 2) { pk = 1; }
+    if (mode == 3) { pk = 3; }
+    rtSet(f, "x", I(pk - 4294967296));
+    rtSet(f, "y", I(0));
+    if (mode == 1) { rtLoad(f, "y", L("c"), 24, 4); }
+    if (mode == 3) { rtSet(f, "y", L("n")); }
+    if (mode == 2) {
+        rtLoad(f, "u", L("c"), 0, 8);
+        rtIf(f, L("u"), "eq", I(6), "kindok");
+        rtSet(f, "x", I(2 - 4294967296));
+        rtLoad(f, "y", L("c"), 24, 4);
+        rtLabel(f, "kindok");
+    }
+    rtStore(f, L("obj"), 16, L("x"), 8);
+    rtStore(f, L("obj"), 24, L("y"), 8);
+    rtStore(f, L("obj"), 32, L("v"), 8);
+    rtStore(f, L("obj"), 40, L("n"), 8);
+    rtStore(f, L("obj"), 48, I(0), 8);
+    rtStore(f, L("obj"), 56, I(4), 8);
+    rtStore(f, L("obj"), 64, I(0), 8);
+    rtOp(f, "x", L("dst"), "and", I(M32));
+    rtShift(f, "x", L("x"), "shl", 4);
+    rtOp(f, "v", L("x"), "add", L("win"));
+    storeOwned(f, "v", I(mode + 7), "idx", "c", "x", "y", "r");
+    rtLabel(f, "slow");
+    const xs: List<Ref<RtOp>> = listNew();
+    listPush(xs, L("win")); listPush(xs, L("fn")); listPush(xs, L("pc")); listPush(xs, L("dst")); listPush(xs, L("bx"));
+    if (mode == 3) { listPush(xs, L("extra")); }
+    rtTailList(f, name + "_slow", xs);
+    done(f, failures);
+}
+
+// mode 对应的对象种类（Obj72@12）：struct 3、enum 4、ref 5（载荷为 enum 时同样是 5）、数组 6。
+function objectKind(mode: int): int {
+    if (mode == 0) { return 3; }
+    if (mode == 1) { return 4; }
+    if (mode == 2) { return 5; }
+    return 6;
+}
+
 // mode：0 struct、1 enum、2 ref、3 数组（帧形为 newarr，堆形为 newarr／newslice）。s0..s7 是规格（连续的局部槽）。
-function construct(b: Ref<StructuredBuffer>, failures: List<string>, name: string, mode: int, frame: bool): void {
+function construct(b: Ref<StructuredBuffer>, failures: List<string>, name0: string, mode: int, frame: bool, inl: bool): void {
+    let name = name0;
+    if (inl && !frame) { fastFn(b, failures, name0, mode); name = name0 + "_slow"; }
     let params = "win fn pc dst bx";
     if (frame || mode == 3) { params = params + " extra"; }
-    const f = rtBegin(b, name, params, "s0 s1 s2 s3 s4 s5 s6 s7 sp tag val x y", 5, MODULE);
+    const f = rtBegin(b, name, params, "tag val x y sp s0 s1 s2 s3 s4 s5 s6 s7", 5, MODULE);
     rtOp(f, "fn", L("fn"), "and", I(M32));
     rtOp(f, "pc", L("pc"), "and", I(M32));
     rtOp(f, "dst", L("dst"), "and", I(M32));
@@ -87,14 +187,15 @@ function construct(b: Ref<StructuredBuffer>, failures: List<string>, name: strin
     done(f, failures);
 }
 
-/// 发出八个构造器；rtfn 的失败记进 failures。t 为目标编号（只在语义随目标不同时用；这里不用）。
-export function objectConstructGenericEmit(b: Ref<StructuredBuffer>, failures: List<string>, t: int): void {
-    construct(b, failures, "__tx_newstruct", 0, false);
-    construct(b, failures, "__tx_newenum", 1, false);
-    construct(b, failures, "__tx_newref", 2, false);
-    construct(b, failures, "__tx_newarrsl", 3, false);
-    construct(b, failures, "__tx_newstruct_fr", 0, true);
-    construct(b, failures, "__tx_newenum_fr", 1, true);
-    construct(b, failures, "__tx_newref_fr", 2, true);
-    construct(b, failures, "__tx_newarr_fr", 3, true);
+/// 发出八个构造器；rtfn 的失败记进 failures。t 为目标编号（只在语义随目标不同时用；这里不用）。inl：
+/// 分配器与槽表都是可移植版（且不是页堆内核）时为真，堆形各带一个就地快路径（fastFn），否则只有通用路。
+export function objectConstructGenericEmit(b: Ref<StructuredBuffer>, failures: List<string>, t: int, inl: bool): void {
+    construct(b, failures, "__tx_newstruct", 0, false, inl);
+    construct(b, failures, "__tx_newenum", 1, false, inl);
+    construct(b, failures, "__tx_newref", 2, false, inl);
+    construct(b, failures, "__tx_newarrsl", 3, false, inl);
+    construct(b, failures, "__tx_newstruct_fr", 0, true, inl);
+    construct(b, failures, "__tx_newenum_fr", 1, true, inl);
+    construct(b, failures, "__tx_newref_fr", 2, true, inl);
+    construct(b, failures, "__tx_newarr_fr", 3, true, inl);
 }

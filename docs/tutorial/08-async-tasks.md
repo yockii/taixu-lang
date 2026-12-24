@@ -2,9 +2,9 @@
 
 **本章你将学到**：async/await 着色；调用即排队与确定性 FIFO 调度；main 里直接
 await 与 `detach`；TaskGroup 并发上限；定时器与超时、组级取消；用 std/net 收发
-TCP，等 I/O 时调度泵怎样工作。
+TCP，等 I/O 时调度泵怎样工作；线程间通道与选择器。
 （样例 [samples/08-tasks.tx](samples/08-tasks.tx)、[samples/08-timers.tx](samples/08-timers.tx)、
-[samples/08-net.tx](samples/08-net.tx)）
+[samples/08-net.tx](samples/08-net.tx)、[samples/08-channel.tx](samples/08-channel.tx)）
 
 ## 着色规则
 
@@ -45,7 +45,7 @@ done:50
 **main 返回即结束程序**：还没完成的任务按取消处理（挂起中的先执行已登记的
 `defer`），没有 join 的线程也一并结束——所以要等的任务一定要在 main 里 `await`。
 如果剩下的任务互相等待、谁也推进不了（await 等待环），程序以运行期错误 4014
-（`sched_deadlock`）结束，退出码 3。有任务在等网络 I/O 时不算死锁，见本章最后一节。
+（`sched_deadlock`）结束，退出码 3。有任务在等网络 I/O 时不算死锁，见“等 I/O 不算死锁”一节。
 
 ## 发后即忘
 
@@ -90,6 +90,7 @@ async function sleeper(tag: string): int {
 const slow = stalled("loser");                 // 内部 await sleepMs(60000)
 const v = await timeout(slow, 0) catch (e) {   // 超时包装（泛型 timeout<T>）
     print("timeout err: " + e.message);        // 0ms 立即判超时 → err("timeout")
+    return 0;
 };
 
 const tg = taskGroupNew<int>();
@@ -121,8 +122,9 @@ timeout err: timeout
 
 ## 网络（std/net）
 
-`std/net` 的 TCP、UDP 接口全是 async 函数，没有阻塞版：读写挂起时任务让出，调度
-泵照常运行别的任务。下面是样例 08-net 的骨架（同一线程里一个服务端任务、一个
+`std/net` 里要等待的操作（监听、接受、连接、读写、UDP 绑定与收发）都是 async 函数，没有
+阻塞版：挂起时任务让出，调度泵照常运行别的任务。关闭、`shutdownWrite`、取地址、交接句柄是
+普通函数，直接调用，不写 `await`。下面是样例 08-net 的骨架（同一线程里一个服务端任务、一个
 客户端任务）：
 
 ```tx
@@ -164,7 +166,9 @@ function main(args: []string): int | Error {
   `adoptConn(token)` 换回连接，每个令牌只能换一次；
 - `connectTcp` 也收主机名（`"example.com:80"`），解析目前是阻塞调用。只想取一个
   网页时用 `std/fetch`：`fetch` 是同步接口，会阻塞调用线程；在有异步任务的线程里用
-  `await fetchAsync(url, fetchDefaults())`，等网络时只让出调度泵。
+  `await fetchAsync(url, fetchDefaults())`，等网络时只让出调度泵。要发 POST 等带正文的
+  请求用 `fetchRequestWith`／`fetchRequestAsync`（请求由 `fetchPostText(正文, 请求头)` 等构造）；
+  下载大文件用 `std/fetch_download` 的 `fetchDownload`／`fetchDownloadAsync`，中断后再次调用会续传。
 - 要写 HTTP 服务端用 `std/http_server`：`httpListen` 之后循环 `await httpAccept(srv)`，
   每个请求 `detach` 给自己的 async 函数处理，最后 `await httpRespond(req, resp)`。
   处理函数不作为函数值传进服务端——函数值里不能 await，拉取式让处理函数就是普通
@@ -220,8 +224,10 @@ accept: TimedOut
   本身可发送，可以随捕获、结果、消息发到别的线程，比如把“回执通道”放进请求里。
 - `channelSend`／`channelRecv` 阻塞的是**线程**。在有异步任务的线程里（界面线程、异步服务端）接收用
   `await channelRecvAsync(ch)` 或带截止的 `channelRecvAsyncUntil`：空时只让出本线程的调度泵，别的任务照常运行，发送方放值或
-  关闭时经本线程的轮询器唤醒；等通道来值和等网络一样不算死锁。要限时就用带截止的变体，别在外面套 `timeout`。发送仍是同步的。
-- 没人关闭、也没有截止时间时，阻塞的线程会一直等，`main` 返回后进程会等它结束。
+  关闭时经本线程的轮询器唤醒；等通道来值和等网络一样不算死锁。要限时优先用带截止的变体；外面套 `timeout`、`taskCancel`
+  也行，被取消时登记的等待随即撤掉。发送仍是同步的。
+- 没人关闭、也没有截止时间时，阻塞的线程会一直等，对它 `threadJoin` 也就一直等下去。`main` 返回即
+  结束进程，没有 join 的线程随之终止（不执行它的 `defer`）；要它收好尾，就先关闭通道再 join。
 
 一个两线程的工作池（`samples/08-channel.tx`）：
 
@@ -256,3 +262,38 @@ total letters: 26
 send after close: channel: closed
 recv with deadline: channel: timed out
 ```
+
+### 同时等几个通道：选择器
+
+一个线程要同时收几个通道（任务与控制命令、几路来源），用 `std/channel` 的选择器。元素类型不同的通道各自经映射函数变成同一个
+结果类型，通常是自己定义的带载荷 enum，`switch` 时穷尽检查保证每一路都处理：
+
+```tx
+enum Ev { Job(j: Job), Cmd(c: string), Stop }
+
+const worker = threadSpawn((): int => {
+        const s = selectNew<Ev>();                                   // 建一次，循环里复用
+        selectRecv(s, jobs, (j: Job): Ev => Ev.Job(j));              // 返回分支号 0
+        const c = selectRecv(s, ctl, (x: string): Ev => Ev.Cmd(x));
+        selectOnClosed(s, c, (): Ev => Ev.Stop);                     // 控制通道关闭且取空时命中一次
+        let done = 0;
+        while (true) {
+            const ev = (await selectWait(s)) catch (e) { break; };   // 全部分支关闭且取空：ChannelError.Closed
+            const go = switch (ev) {
+                case Job(j) => true,
+                case Cmd(x) => x != "quit",
+                case Stop => false,
+            };
+            if (!go) { break; }
+            done = done + 1;
+        }
+        return done;
+    });
+```
+
+- 几个分支同时有值时轮转：从上次命中的下一个分支起试，一直有值的通道不会饿死别的通道；同一通道内先进先出。
+- 已关闭的分支先取完余量；登记过 `selectOnClosed` 的以它的结果命中一次，没登记的静默停用。
+- `selectWaitUntil(s, 截止)` 到期得 `ChannelError.TimedOut`；`selectTry(s)` 不等，没有就绪的得 `None`，界面线程每帧轮询用它。
+- `selectWait` 挂起时被取消不会丢值，登记的等待随即撤掉。不要用 `taskAwaitAny` 组合几个 `channelRecvAsync` 来做这件事：
+  输掉的那个可能已经取走了值。
+- 能自己定义消息类型时，让几个生产者往同一个 `Channel<Ev>` 发更简单；选择器用在来源通道的类型由不得自己的场合。

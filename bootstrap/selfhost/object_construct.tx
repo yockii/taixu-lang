@@ -1,11 +1,116 @@
 // Native heap/frame constructors: bytecode facts enter through ObjectSpec64.
-import { StructuredBuffer } from "./assemble";
-import { nr, nd, ni, nm, nmd, nt, nmov, nl, nj, nc, nfn, nframe, nunframe, nfnEnd } from "./native_emit";
-// 构造例程登记为手写函数（runtime-manual，PE 规范化 P3 第 7 项）：入口即分配，两个出口都撤帧返回。
-function construct(b: Ref<StructuredBuffer>, name: string, mode: int, frame: bool): void {
+import { Operand, StructuredBuffer, asStructuredMem } from "./assemble";
+import { nr, nd, ni, nm, nmd, nmb, nt, nmov, nl, nj, nc, nfn, nframe, nunframe, nfnEnd } from "./native_emit";
+import { NRT_IMG_NFUNCS, NRT_IMG_FUNCS, NRT_FN_STRIDE } from "./nrt";
+import { TB_MASK, TB_SLOTS, TB_MEM_STATE } from "./thread_block_abi";
+import { CLASS_TABLE_MAX } from "./kernel_fast_generic";
+
+// 快路径接受的最大字段数：字段区不超过小块上限（16384 字节），同 object_construct_generic.tx。
+const FAST_FIELDS_MAX: int = 1024;
+
+function rip(size: int, name: string): Ref<Operand> { return asStructuredMem(size, -1, -1, 0, 0, 1, name); }
+
+// 堆形的快路径（值类型 B 档，同 object_construct_generic.tx 的 fastPath，只在 NRT 内核且不是页堆内核时发出）：参数已存进帧
+// （win@48、fn@56、pc@60、dst@64、bx@68、extra@72）。常量表就地查，规格不合、字段数为 0 或超过上限、尺寸类空闲链为空、槽表既无空闲号
+// 也无没用过的号时转 slow（通用路，此前没有任何改动）；两边都有才一起取下，之后不再失败。分配器（runtime_memory_gen.tx 的 allocProc）
+// 与槽表（store_slots.tx）的布局同可移植版。表项写法同 __tx_native_object_init_v1。帧 80..104 作暂存（通用路会重写）。
+function fastPath(b: Ref<StructuredBuffer>, name: string, mode: int): void {
+    const slow = name + "_slow";
+    if (mode == 3) { nmov(b, nd(0), nmd(4, 72)); nt(b, "test", nd(0), nd(0)); nj(b, "jne", slow); }
+    // r11 = 常量记录 {种类@0, 类型@8, 字段数@16, 变体号@24}。
+    nt(b, "lea", nr(10), rip(2, "__tx_nrt_image"));
+    nmov(b, nd(0), nmd(4, 56)); nt(b, "cmp", nr(0), nm(10, NRT_IMG_NFUNCS)); nj(b, "jae", slow);
+    nmov(b, nr(11), ni(NRT_FN_STRIDE)); nt(b, "imul", nr(0), nr(11)); nt(b, "add", nr(0), nm(10, NRT_IMG_FUNCS));
+    nmov(b, nd(11), nmd(4, 68)); nt(b, "cmp", nr(11), nm(0, 40)); nj(b, "jae", slow);
+    nt(b, "shl", nr(11), ni(5)); nt(b, "add", nr(11), nm(0, 48));
+    nmov(b, nr(0), nm(11, 0));
+    if (mode == 0) { nt(b, "cmp", nr(0), ni(6)); nj(b, "jne", slow); }
+    if (mode == 1) { nt(b, "cmp", nr(0), ni(7)); nj(b, "jne", slow); }
+    if (mode == 2) { nt(b, "cmp", nr(0), ni(6)); nj(b, "je", name + "_kindok"); nt(b, "cmp", nr(0), ni(7)); nj(b, "jne", slow); nl(b, name + "_kindok"); }
+    if (mode == 3) { nt(b, "cmp", nr(0), ni(8)); nj(b, "jne", slow); }
+    // r10 = 字段数（另存帧 80）；r8 = 本尺寸类链头的地址，r9 = 数据尺寸（16 起倍增到 ≥ 字段数×16），rdx = 字段数×16。
+    nmov(b, nr(10), nm(11, 16)); nt(b, "test", nr(10), nr(10)); nj(b, "jz", slow);
+    nt(b, "cmp", nr(10), ni(FAST_FIELDS_MAX)); nj(b, "ja", slow); nmov(b, nm(4, 80), nr(10));
+    nmov(b, nr(2), nr(10)); nt(b, "shl", nr(2), ni(4));
+    nmov(b, nr(8), nr(3)); nt(b, "and", nr(8), ni(TB_MASK)); nt(b, "add", nr(8), ni(TB_MEM_STATE));
+    // 尺寸类表（kernel_fast_generic.tx 的 sizeClassTable）内一步取到档，更大的逐档翻倍。
+    nt(b, "cmp", nr(10), ni(CLASS_TABLE_MAX / 16)); nj(b, "ja", name + "_walk");
+    nt(b, "lea", nr(9), rip(2, "__tx_nrt_size_class")); nmov(b, nd(9), asStructuredMem(1, 9, 10, 2, 0, 0, ""));
+    nmov(b, nd(10), nd(9)); nt(b, "shr", nr(10), ni(16)); nt(b, "add", nr(8), nr(10)); nt(b, "and", nd(9), ni(65535)); nj(b, "jmp", name + "_grown");
+    nl(b, name + "_walk"); nmov(b, nd(9), ni(16));
+    nl(b, name + "_grow"); nt(b, "cmp", nr(9), nr(2)); nj(b, "jae", name + "_grown"); nt(b, "add", nr(9), nr(9)); nt(b, "add", nr(8), ni(8)); nj(b, "jmp", name + "_grow");
+    nl(b, name + "_grown");
+    nmov(b, nr(0), nm(8, 0)); nt(b, "test", nr(0), nr(0)); nj(b, "jz", slow);
+    // rcx = 槽表，rdx = 空闲链头，无空闲号（0xFFFFFFFF）时取没用过的下一个。
+    nmov(b, nr(1), nr(3)); nt(b, "and", nr(1), ni(TB_MASK)); nmov(b, nr(1), nm(1, TB_SLOTS));
+    nmov(b, nr(2), nm(1, 32)); nmov(b, nd(10), ni(-1)); nt(b, "cmp", nr(2), nr(10)); nj(b, "jne", name + "_seen");
+    nmov(b, nr(2), nm(1, 16)); nt(b, "cmp", nr(2), nm(1, 24)); nj(b, "jae", slow);
+    nl(b, name + "_seen");
+    // 摘块：链头改为下一块，块头写数据尺寸，rax = 字段区。
+    nmov(b, nr(10), nm(0, 0)); nmov(b, nm(8, 0), nr(10)); nmov(b, nm(0, 0), nr(9)); nt(b, "add", nr(0), ni(16));
+    // 摘号：等于“已用”的是没用过的号，“已用”加一；否则空闲链头改为链项里的下一个，空闲数减一。链项记为在用（0xFFFFFFFE），计数置 1。
+    nmov(b, nr(8), nr(2)); nt(b, "shl", nr(8), ni(2));
+    nmov(b, nr(9), nm(1, 8)); nt(b, "add", nr(9), nr(8));
+    nmov(b, nr(10), nm(1, 16)); nt(b, "cmp", nr(2), nr(10)); nj(b, "jne", name + "_pop");
+    nt(b, "add", nr(10), ni(1)); nmov(b, nm(1, 16), nr(10)); nj(b, "jmp", name + "_live");
+    nl(b, name + "_pop"); nmov(b, nd(10), nmd(9, 0)); nmov(b, nm(1, 32), nr(10));
+    nmov(b, nr(10), nm(1, 40)); nt(b, "sub", nr(10), ni(1)); nmov(b, nm(1, 40), nr(10));
+    nl(b, name + "_live"); nmov(b, nmd(9, 0), ni(-2));
+    nmov(b, nr(9), nm(1, 0)); nt(b, "add", nr(9), nr(8)); nmov(b, nmd(9, 0), ni(1));
+    // 字段逐个写 None（标签 4）。
+    nmov(b, nr(9), nm(4, 80)); nt(b, "shl", nr(9), ni(4)); nt(b, "add", nr(9), nr(0)); nmov(b, nr(8), nr(0));
+    nl(b, name + "_fill"); nmov(b, nm(8, 0), ni(4)); nmov(b, nm(8, 8), ni(0)); nt(b, "add", nr(8), ni(16)); nt(b, "cmp", nr(8), nr(9)); nj(b, "jb", name + "_fill");
+    // 分配点：未开泄漏检查时为 0（同 __tx_site_of）；调用前后字段区、对象号、常量记录经帧 88／96／104 保存。
+    nmov(b, nd(8), ni(0));
+    nmov(b, nd(9), rip(1, "__tx_leak_on")); nt(b, "test", nd(9), nd(9)); nj(b, "jz", name + "_nosite");
+    nmov(b, nm(4, 88), nr(0)); nmov(b, nm(4, 96), nr(2)); nmov(b, nm(4, 104), nr(11));
+    nmov(b, nd(1), nmd(4, 56)); nmov(b, nd(2), nmd(4, 60)); nc(b, "__tx_site_of"); nmov(b, nd(8), nd(0));
+    nmov(b, nr(0), nm(4, 88)); nmov(b, nr(2), nm(4, 96)); nmov(b, nr(11), nm(4, 104));
+    nl(b, name + "_nosite");
+    // r9 = 表项（对象区指针重取）。
+    nmov(b, nr(9), nr(3)); nt(b, "and", nr(9), ni(TB_MASK)); nmov(b, nr(9), nm(9, TB_SLOTS)); nmov(b, nr(9), nm(9, 48));
+    nmov(b, nd(10), ni(72)); nt(b, "imul", nr(10), nr(2)); nt(b, "add", nr(9), nr(10));
+    // flags 0｜类型、分配点｜种类、载荷种类｜弱引用头 −1、meta｜aux 0、字段区、长度、容量 0、结果 None、0。
+    nmov(b, nd(10), nmd(11, 8)); nt(b, "shl", nr(10), ni(32)); nmov(b, nm(9, 0), nr(10));
+    nmov(b, nd(10), ni(objectKind(mode))); nt(b, "shl", nr(10), ni(32)); nt(b, "or", nr(10), nr(8)); nmov(b, nm(9, 8), nr(10));
+    // 载荷种类与 meta：struct 1／0，enum 2／变体号，数组 3／字段数；ref 按常量种类取前两者之一。
+    if (mode == 0) { nmov(b, nmd(9, 16), ni(1)); nmov(b, nm(9, 24), ni(0)); }
+    if (mode == 1) { nmov(b, nmd(9, 16), ni(2)); nmov(b, nd(10), nmd(11, 24)); nmov(b, nm(9, 24), nr(10)); }
+    if (mode == 2) {
+        nmov(b, nmd(9, 16), ni(1)); nmov(b, nm(9, 24), ni(0));
+        nt(b, "cmp", nm(11, 0), ni(7)); nj(b, "jne", name + "_pkdone");
+        nmov(b, nmd(9, 16), ni(2)); nmov(b, nd(10), nmd(11, 24)); nmov(b, nm(9, 24), nr(10));
+        nl(b, name + "_pkdone");
+    }
+    nmov(b, nr(10), nm(4, 80));
+    if (mode == 3) { nmov(b, nmd(9, 16), ni(3)); nmov(b, nd(8), nd(10)); nmov(b, nm(9, 24), nr(8)); }
+    nmov(b, nmd(9, 20), ni(-1));
+    nmov(b, nm(9, 32), nr(0)); nmov(b, nm(9, 40), nr(10)); nmov(b, nm(9, 48), ni(0)); nmov(b, nm(9, 56), ni(4)); nmov(b, nm(9, 64), ni(0));
+    // 结果：win[dst] 的旧值不是堆引用时直接写 {标签, 对象号} 返回，否则经帧 144／152 接通用路的 _result 尾（先 release）。
+    nmov(b, nd(8), nmd(4, 64)); nt(b, "shl", nr(8), ni(4)); nt(b, "add", nr(8), nm(4, 48));
+    nt(b, "movzx", nd(9), nmb(8, 0)); nt(b, "lea", nr(10), rip(2, "__tx_is_heapref"));
+    nt(b, "cmp", asStructuredMem(0, 10, 9, 0, 0, 0, ""), ni(0)); nj(b, "jne", name + "_fastrel");
+    nmov(b, nm(8, 0), ni(mode + 7)); nmov(b, nm(8, 8), nr(2)); nunframe(b, 184);
+    nl(b, name + "_fastrel");
+    nmov(b, nm(4, 144), ni(mode + 7)); nmov(b, nm(4, 152), nr(2)); nj(b, "jmp", name + "_result");
+    // 转通用路：恢复通用路开头要用的 edx、r8d。
+    nl(b, slow); nmov(b, nd(2), nmd(4, 56)); nmov(b, nd(8), nmd(4, 60));
+}
+
+// mode 对应的对象种类（Obj72@12）：struct 3、enum 4、ref 5（载荷为 enum 时同样是 5）、数组 6。
+function objectKind(mode: int): int {
+    if (mode == 0) { return 3; }
+    if (mode == 1) { return 4; }
+    if (mode == 2) { return 5; }
+    return 6;
+}
+
+// 构造例程登记为手写函数（runtime-manual，PE 规范化 P3 第 7 项）：入口即分配，各出口都撤帧返回。fast 见 fastPath。
+function construct(b: Ref<StructuredBuffer>, name: string, mode: int, frame: bool, fast: bool): void {
     nfn(b, "bootstrap/selfhost/object_construct.tx", name); nframe(b, 184); nmov(b, nm(4, 48), nr(1)); nmov(b, nmd(4, 56), nd(2)); nmov(b, nmd(4, 60), nd(8)); nmov(b, nmd(4, 64), nd(9));
     nmov(b, nd(10), nmd(4, 224)); nmov(b, nmd(4, 68), nd(10));
     if (frame || mode == 3) { nmov(b, nr(10), nm(4, 232)); nmov(b, nm(4, 72), nr(10)); }
+    if (fast && !frame) { fastPath(b, name, mode); }
     nmov(b, nd(1), nd(2)); nmov(b, nd(2), nd(8)); nmov(b, nd(8), nmd(4, 68)); nmov(b, nd(9), ni(mode)); nmov(b, nr(10), nr(4)); nt(b, "add", nr(10), ni(80)); nmov(b, nm(4, 32), nr(10)); nc(b, "__tx_native_construct_facts_v1");
     if (frame) {
         nmov(b, nr(1), nm(4, 72)); nmov(b, nr(2), nm(4, 104)); nmov(b, nm(4, 96), nr(1)); nc(b, "__tx_native_values_init_v1"); nt(b, "test", nd(0), nd(0)); nj(b, "jz", name + "_oom");
@@ -31,7 +136,8 @@ function construct(b: Ref<StructuredBuffer>, name: string, mode: int, frame: boo
 export function objectConstructNames(): List<string> {
     const names: List<string> = listNew(); listPush(names, "__tx_newstruct"); listPush(names, "__tx_newenum"); listPush(names, "__tx_newref"); listPush(names, "__tx_newarrsl"); listPush(names, "__tx_newstruct_fr"); listPush(names, "__tx_newenum_fr"); listPush(names, "__tx_newref_fr"); listPush(names, "__tx_newarr_fr"); return names;
 }
-export function objectConstructEmit(b: Ref<StructuredBuffer>): void {
-    construct(b, "__tx_newstruct", 0, false); construct(b, "__tx_newenum", 1, false); construct(b, "__tx_newref", 2, false); construct(b, "__tx_newarrsl", 3, false);
-    construct(b, "__tx_newstruct_fr", 0, true); construct(b, "__tx_newenum_fr", 1, true); construct(b, "__tx_newref_fr", 2, true); construct(b, "__tx_newarr_fr", 3, true);
+/// fast：堆形构造器带快路径（NRT 内核且不是页堆内核时为真；快路径要 NRT 的线程块、常量表与 __tx_leak_on）。
+export function objectConstructEmit(b: Ref<StructuredBuffer>, fast: bool): void {
+    construct(b, "__tx_newstruct", 0, false, fast); construct(b, "__tx_newenum", 1, false, fast); construct(b, "__tx_newref", 2, false, fast); construct(b, "__tx_newarrsl", 3, false, fast);
+    construct(b, "__tx_newstruct_fr", 0, true, fast); construct(b, "__tx_newenum_fr", 1, true, fast); construct(b, "__tx_newref_fr", 2, true, fast); construct(b, "__tx_newarr_fr", 3, true, fast);
 }

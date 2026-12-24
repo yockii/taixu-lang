@@ -4,10 +4,10 @@
 // 临时用 x9..x12（x9 兼作缓存），x16／x17 只给合法化与间接调用。除法显式检查除零与 INT_MIN／−1 并 brk（x86 的 idiv 在这两种
 // 情况下出异常，A64 的 sdiv 不会）。
 import { TB_MASK, tbOffset } from "./thread_block_abi";
-import { a64Emit, a64B, a64BCond, a64Cbz, a64AddrOf, a64SymAccess, a64MovImm, a64AddImm, a64Mem, a64Frame, a64FrameAlloc } from "./a64_asm";
-import { a64AddSubImm, a64AddSubShifted, a64LogicalImm, a64LogicalShifted, a64DataProc2, a64DataProc3, a64Bitfield, a64LdStPair, a64BranchReg, a64Brk, a64Svc, a64FpInt, a64FpUnary, a64FpBinary, a64Fcmp, a64AtomicAl, a64Casal, a64AcqRel, a64Ldaxr, a64Stlxr, A64_SDIV, A64_DMB_ISH } from "./a64_encode";
+import { a64Emit, a64B, a64BCond, a64Cbz, a64Tbz, a64AddrOf, a64SymAccess, a64MovImm, a64AddImm, a64Mem, a64Frame, a64FrameAlloc } from "./a64_asm";
+import { a64AddSubImm, a64AddSubShifted, a64LogicalImm, a64LogicalShifted, a64DataProc2, a64DataProc3, a64Bitfield, a64LdStPair, a64LdStReg, a64BranchReg, a64Brk, a64Svc, a64FpInt, a64FpUnary, a64FpBinary, a64Fcmp, a64AtomicAl, a64Casal, a64AcqRel, a64Ldaxr, a64Stlxr, A64_SDIV, A64_DMB_ISH } from "./a64_encode";
 import { asBufferLabel, asBufferFunctionPrologueEnd, asBufferFunctionEpilogueStart, A64_OS_APPLE, A64_OS_LINUX, A64_OS_WINDOWS } from "./assemble";
-import { RtOp, RtFn, OP_LOCAL, OP_IMM, OP_ADDR, OP_GLOBAL_ACQ, L, I, rtfnFail, rtfnOpen, rtfnSlot, rtfnCache, rtfnCached, rtfnLabel, rtfnCFloat, rtfnCVar, rtfnHome, rtfnGuardWrite } from "./rtfn_base";
+import { RtOp, RtFn, RtCall, K_LOAD, K_STORE, OP_LOCAL, OP_IMM, OP_ADDR, OP_GLOBAL_ACQ, L, I, rtfnFail, rtfnOpen, rtfnSlot, rtfnCache, rtfnCached, rtfnLabel, rtfnCFloat, rtfnCVar, rtfnHome, rtfnGuardWrite } from "./rtfn_base";
 import { rtfnParallelMoves } from "./rtfn_alloc";
 
 const X_S0: int = 9;
@@ -120,6 +120,21 @@ function aSize(width: int): int {
     return size;
 }
 
+// 寄存器里来的参数（前 8 个）搬进各自的家（并行赋值，成环经 x16）。
+function aParamMoves(f: Ref<RtFn>, nparams: int): void {
+    const dsts: List<int> = listNew();
+    const srcs: List<int> = listNew();
+    let k = 0;
+    while (k < nparams && k < 8) {
+        const home = rtfnHome(f, listTryGet(f.locals, k) catch "");
+        if (home >= 0) { listPush(dsts, home); listPush(srcs, k); }
+        k = k + 1;
+    }
+    const moves = rtfnParallelMoves(dsts, srcs, 16);
+    k = 0;
+    while (k < listLen(moves)) { aMov(f, listTryGet(moves, k) catch 0, listTryGet(moves, k + 1) catch 0); k = k + 2; }
+}
+
 export function a64RtBegin(f: Ref<RtFn>, nparams: int, maxArgs: int): void {
     let outArgs = maxArgs - 8;
     if (outArgs < 0) { outArgs = 0; }
@@ -127,6 +142,13 @@ export function a64RtBegin(f: Ref<RtFn>, nparams: int, maxArgs: int): void {
     f.frame = f.base + listLen(f.locals) * 8;
     if (f.frame % 16 != 0) { f.frame = f.frame + 8; }
     asBufferLabel(f.b, f.name, 1);
+    if (f.leaf) {
+        // 无帧叶函数：x30 原样留在寄存器里，没有帧事件（同 x86 的手写叶函数），实参直接搬进各自的家；没用到的参数没有家。
+        f.frame = 0;
+        asBufferFunctionPrologueEnd(f.b);
+        aParamMoves(f, nparams);
+        return;
+    }
     let first = listLen(f.b.entries);
     aw(f, a64LdStPair(2, 0, 0, 29, 30, 31, -16, 3), "stp");
     aFrame(f, first, "push-nonvolatile", 30, 8); aFrame(f, first, "push-nonvolatile", 29, 8);
@@ -136,32 +158,27 @@ export function a64RtBegin(f: Ref<RtFn>, nparams: int, maxArgs: int): void {
     if (f.frame > 0 && rtfnOpen(f)) { a64FrameAlloc(f.b, f.frame); }
     asBufferFunctionPrologueEnd(f.b);
     // 在栈槽的参数照旧入槽；落寄存器的，寄存器来的经并行赋值（成环经 x16）入家，栈上来的最后直接取。
-    const dsts: List<int> = listNew();
-    const srcs: List<int> = listNew();
     let k = 0;
     while (k < nparams) {
-        const home = rtfnHome(f, listGet(f.locals, k) catch "");
-        if (home >= 0) {
-            if (k < 8) { listPush(dsts, home); listPush(srcs, k); }
-        } else if (k < 8) { aMem(f, 3, 0, k, 31, f.base + k * 8); }
-        else {
+        const home = rtfnHome(f, listTryGet(f.locals, k) catch "");
+        if (home < 0 && k < 8) { aMem(f, 3, 0, k, 31, f.base + k * 8); }
+        else if (home < 0) {
             aMem(f, 3, 1, X_S0, 29, 16 + (k - 8) * 8);
             aMem(f, 3, 0, X_S0, 31, f.base + k * 8);
         }
         k = k + 1;
     }
-    const moves = rtfnParallelMoves(dsts, srcs, 16);
-    k = 0;
-    while (k < listLen(moves)) { aMov(f, listGet(moves, k) catch 0, listGet(moves, k + 1) catch 0); k = k + 2; }
+    aParamMoves(f, nparams);
     k = 8;
     while (k < nparams) {
-        const home = rtfnHome(f, listGet(f.locals, k) catch "");
+        const home = rtfnHome(f, listTryGet(f.locals, k) catch "");
         if (home >= 0) { aMem(f, 3, 1, home, 29, 16 + (k - 8) * 8); }
         k = k + 1;
     }
 }
 // 尾声从释放起；帧为 0 时 mov sp, x29 不动 sp，留在尾声之前（事件只记改变栈的指令，尾声里的事件首尾相接）。
 export function a64RtRetVoid(f: Ref<RtFn>): void {
+    if (f.leaf) { aw(f, a64BranchReg(2, 30), "ret"); return; }
     if (f.frame == 0) { aw(f, a64AddSubImm(1, 0, 0, 31, 29, 0, 0), "mov sp, x29"); }
     asBufferFunctionEpilogueStart(f.b);
     let first = listLen(f.b.entries);
@@ -210,6 +227,21 @@ export function a64RtOp(f: Ref<RtFn>, dst: string, a: Ref<RtOp>, op: string, c: 
         aw(f, a64AddSubImm(1, neg, 0, rr, ri, n, 0), "op " + op);
         aPut(f, dst, rr);
         return;
+    }
+    if (f.alloc && c.kind == OP_IMM && (op == "and" || op == "or" || op == "xor")) {
+        // 低 32 位的零扩展是一条 mov wd, wn；其余能编成逻辑立即数的也只要一条。
+        const zext = op == "and" && c.num == 4294967295;
+        let opc = 0;
+        if (op == "or") { opc = 1; }
+        if (op == "xor") { opc = 2; }
+        if (zext || a64LogicalImm(1, opc, 0, 0, c.num) >= 0) {
+            const rn = aSrc(f, X_S0, a);
+            const rz = aDst(f, dst, X_S0);
+            if (zext) { aw(f, a64LogicalShifted(0, 1, 0, rz, 31, rn, 0, 0), "mov w"); }
+            else { aw(f, a64LogicalImm(1, opc, rz, rn, c.num), "op " + op); }
+            aPut(f, dst, rz);
+            return;
+        }
     }
     const ra = aSrc(f, X_S0, a);
     const rc = aSrc(f, X_S1, c);
@@ -264,8 +296,70 @@ export function a64RtLoad(f: Ref<RtFn>, dst: string, addr: Ref<RtOp>, off: int, 
 }
 export function a64RtStore(f: Ref<RtFn>, addr: Ref<RtOp>, off: int, value: Ref<RtOp>, width: int): void {
     const ra = aSrc(f, X_S0, addr);
-    const rv = aSrc(f, X_S1, value);
-    aMem(f, aSize(width), 0, rv, ra, off);
+    aMem(f, aSize(width), 0, aValue(f, X_S1, value), ra, off);
+}
+/// 相邻两条 8 字节的读（或写）同一局部为基址、偏移相差 8 的，合成一条 ldp（stp）；合成了返回真，否则什么也不发。
+export function a64RtPair(f: Ref<RtFn>, c: Ref<RtCall>, d: Ref<RtCall>): bool {
+    if (!f.alloc || c.k != d.k || (c.k != K_LOAD && c.k != K_STORE) || c.n2 != 8 || d.n2 != 8 || d.n1 != c.n1 + 8) { return false; }
+    if (c.o1.kind != OP_LOCAL || d.o1.kind != OP_LOCAL || c.o1.name != d.o1.name || rtfnHome(f, c.o1.name) < 0) { return false; }
+    if (c.n1 % 8 != 0 || c.n1 < -512 || c.n1 > 504) { return false; }
+    const base = rtfnHome(f, c.o1.name);
+    f.keep = c.keep;
+    if (c.k == K_LOAD) {
+        const r1 = rtfnHome(f, c.s1);
+        const r2 = rtfnHome(f, d.s1);
+        if (r1 < 0 || r2 < 0 || r1 == r2 || c.s1 == c.o1.name) { f.keep = 0; return false; }
+        aw(f, a64LdStPair(2, 0, 1, r1, r2, base, c.n1, 2), "ldp");
+    } else {
+        const v1 = aValue(f, X_S1, c.o2);
+        let v2 = v1;
+        if (c.o2.kind != OP_IMM || d.o2.kind != OP_IMM || c.o2.num != d.o2.num) { v2 = aValue(f, X_S2, d.o2); }
+        aw(f, a64LdStPair(2, 0, 0, v1, v2, base, c.n1, 2), "stp");
+    }
+    f.keep = 0;
+    return true;
+}
+// 要存的值所在的寄存器：常数 0 用 xzr。
+function aValue(f: Ref<RtFn>, r: int, x: Ref<RtOp>): int {
+    if (f.alloc && x.kind == OP_IMM && x.num == 0) { return 31; }
+    return aSrc(f, r, x);
+}
+/// dst = base + (idx << shift)。
+export function a64RtIndex(f: Ref<RtFn>, dst: string, base: Ref<RtOp>, idx: Ref<RtOp>, shift: int): void {
+    const rb = aSrc(f, X_S0, base);
+    const ri = aSrc(f, X_S1, idx);
+    const rd = aDst(f, dst, X_S0);
+    aw(f, a64AddSubShifted(1, 0, 0, rd, rb, ri, 0, shift), "add shifted");
+    aPut(f, dst, rd);
+}
+// 寄存器偏移形的读写只编得出 shift 为 0 或等于宽度的 log2。
+function aIndexShift(f: Ref<RtFn>, shift: int, width: int): int {
+    if (shift == 0) { return 0; }
+    if (shift != aSize(width)) { rtfnFail(f, "BadIndexShift"); }
+    return 1;
+}
+export function a64RtLoadX2(f: Ref<RtFn>, dst: string, base: Ref<RtOp>, idx: Ref<RtOp>, shift: int, width: int): void {
+    const rb = aSrc(f, X_S0, base);
+    const ri = aSrc(f, X_S1, idx);
+    const rd = aDst(f, dst, X_S0);
+    aw(f, a64LdStReg(aSize(width), 0, 1, rd, rb, ri, 3, aIndexShift(f, shift, width)), "ldr index");
+    aPut(f, dst, rd);
+}
+export function a64RtStoreX2(f: Ref<RtFn>, base: Ref<RtOp>, idx: Ref<RtOp>, shift: int, value: Ref<RtOp>, width: int): void {
+    const rb = aSrc(f, X_S0, base);
+    const ri = aSrc(f, X_S1, idx);
+    aw(f, a64LdStReg(aSize(width), 0, 0, aValue(f, X_S2, value), rb, ri, 3, aIndexShift(f, shift, width)), "str index");
+}
+/// 无帧叶函数的尾跳：实参进 x0..x7 后 b target（x30 仍是本函数的返回地址）。
+export function a64RtTail(f: Ref<RtFn>, target: string, args: List<Ref<RtOp>>): void {
+    if (!f.leaf || listLen(args) > 8) { rtfnFail(f, "BadTailCall"); return; }
+    let k = 0;
+    while (k < listLen(args)) {
+        aLoad(f, k, listTryGet(args, k) catch I(0));
+        k = k + 1;
+    }
+    if (rtfnOpen(f)) { a64B(f.b, 0, target); }
+    f.raxSlot = -1;
 }
 export function a64RtAddrOf(f: Ref<RtFn>, dst: string, local: string): void {
     if (rtfnHome(f, local) >= 0) { rtfnFail(f, "AddressOfRegisterLocal"); return; }
@@ -275,7 +369,27 @@ export function a64RtJump(f: Ref<RtFn>, label: string): void { if (rtfnOpen(f)) 
 /// if (a <cc> c) goto label；sf 0 只比低 32 位（rtIf32）。
 export function a64RtIf(f: Ref<RtFn>, sf: int, a: Ref<RtOp>, cc: string, c: Ref<RtOp>, label: string): void {
     const ra = aSrc(f, X_S0, a);
-    if (aImm(f, c, false)) { aw(f, a64AddSubImm(sf, 1, 1, 31, ra, c.num, 0), "cmp"); }
+    if (f.alloc && c.kind == OP_IMM && c.num == 0 && (cc == "eq" || cc == "ne")) {
+        let nz = 0;
+        if (cc == "ne") { nz = 1; }
+        if (rtfnOpen(f)) { a64Cbz(f.b, sf, nz, ra, rtfnLabel(f, label)); }
+        return;
+    }
+    if (f.alloc && c.kind == OP_IMM && c.num == 0 && (cc == "lt" || cc == "ge")) {
+        // 与 0 比大小只看符号位。
+        let neg = 0;
+        if (cc == "lt") { neg = 1; }
+        if (rtfnOpen(f)) { a64Tbz(f.b, neg, ra, 31 + sf * 32, rtfnLabel(f, label)); }
+        return;
+    }
+    // 小的负立即数（低 32 位比较时也包括它的零扩展写法）：cmn 的标志与 cmp 相同（立即数不为 0）。
+    let minus = 0;
+    if (f.alloc && c.kind == OP_IMM) {
+        if (c.num < 0 && c.num >= -4095) { minus = -c.num; }
+        if (sf == 0 && c.num <= 4294967295 && c.num >= 4294963201) { minus = 4294967296 - c.num; }
+    }
+    if (minus > 0) { aw(f, a64AddSubImm(sf, 0, 1, 31, ra, minus, 0), "cmn"); }
+    else if (aImm(f, c, false)) { aw(f, a64AddSubImm(sf, 1, 1, 31, ra, c.num, 0), "cmp"); }
     else { aw(f, a64AddSubShifted(sf, 1, 1, 31, ra, aSrc(f, X_S1, c), 0, 0), "cmp"); }
     if (rtfnOpen(f)) { a64BCond(f.b, aCond(cc), rtfnLabel(f, label)); }
 }
@@ -286,18 +400,18 @@ export function a64RtCall(f: Ref<RtFn>, result: string, target: string, args: Li
     }
     let k = 8;
     while (k < listLen(args)) {
-        aLoad(f, X_S0, listGet(args, k) catch I(0));
+        aLoad(f, X_S0, listTryGet(args, k) catch I(0));
         aMem(f, 3, 0, X_S0, 31, (k - 8) * 8);
         k = k + 1;
     }
     let indirect = false;
-    if (len(target) > 1 && (byteAt(target, 0) catch 0) == 42) {
+    if (len(target) > 1 && (byteTryAt(target, 0) catch 0) == 42) {
         indirect = true;
         aLoad(f, 16, L(strSlice(target, 1, len(target))));
     }
     k = 0;
     while (k < listLen(args) && k < 8) {
-        aLoad(f, k, listGet(args, k) catch I(0));
+        aLoad(f, k, listTryGet(args, k) catch I(0));
         k = k + 1;
     }
     if (indirect) { aw(f, a64BranchReg(1, 16), "blr"); }
@@ -314,7 +428,7 @@ export function a64RtSyscall(f: Ref<RtFn>, result: string, nr: int, args: List<R
     }
     let k = 0;
     while (k < listLen(args)) {
-        aLoad(f, k, listGet(args, k) catch I(0));
+        aLoad(f, k, listTryGet(args, k) catch I(0));
         k = k + 1;
     }
     aLoad(f, 8, I(nr));
@@ -343,7 +457,7 @@ export function a64RtCallC(f: Ref<RtFn>, ri: string, rf: string, fp: string, arg
     let so = 0;
     let k = 0;
     while (k < listLen(args)) {
-        const c = listGet(cls, k) catch 0;
+        const c = listTryGet(cls, k) catch 0;
         let lg = -1;
         if (std) {
             if (rtfnCFloat(c) && !(win && rtfnCVar(c))) { if (nf >= 8) { lg = 3; } nf = nf + 1; }
@@ -359,7 +473,7 @@ export function a64RtCallC(f: Ref<RtFn>, ri: string, rf: string, fp: string, arg
                 rtfnFail(f, "OutgoingCallFrameTooSmall");
                 return;
             }
-            aLoad(f, X_S0, listGet(args, k) catch I(0));
+            aLoad(f, X_S0, listTryGet(args, k) catch I(0));
             aMem(f, lg, 0, X_S0, 31, so);
             so = so + size;
         }
@@ -368,9 +482,9 @@ export function a64RtCallC(f: Ref<RtFn>, ri: string, rf: string, fp: string, arg
     nf = 0;
     k = 0;
     while (k < listLen(args) && nf < 8) {
-        const ck = listGet(cls, k) catch 0;
+        const ck = listTryGet(cls, k) catch 0;
         if (rtfnCFloat(ck) && ((std && !win) || !rtfnCVar(ck))) {
-            aLoad(f, X_S0, listGet(args, k) catch I(0));
+            aLoad(f, X_S0, listTryGet(args, k) catch I(0));
             aw(f, a64FpInt(1, 1, 0, 7, nf, X_S0), "fmov");
             nf = nf + 1;
         }
@@ -378,14 +492,14 @@ export function a64RtCallC(f: Ref<RtFn>, ri: string, rf: string, fp: string, arg
     }
     aLoad(f, 16, L(fp));
     // X8 间接返回地址先取进非池的 x11（整数实参写 x0..x7 之后再放进 x8，那时它的家可能已被改写）。
-    const x8 = listGet(ex, 4) catch "";
+    const x8 = listTryGet(ex, 4) catch "";
     if (len(x8) > 0) { aLoad(f, X_S2, L(x8)); }
     ni = 0;
     k = 0;
     while (k < listLen(args) && ni < 8) {
-        const c = listGet(cls, k) catch 0;
+        const c = listTryGet(cls, k) catch 0;
         if ((!rtfnCFloat(c) && (std || !rtfnCVar(c))) || (win && rtfnCVar(c))) {
-            aLoad(f, ni, listGet(args, k) catch I(0));
+            aLoad(f, ni, listTryGet(args, k) catch I(0));
             ni = ni + 1;
         }
         k = k + 1;
@@ -396,7 +510,7 @@ export function a64RtCallC(f: Ref<RtFn>, ri: string, rf: string, fp: string, arg
     let extra = false;
     let e = 0;
     while (e < 4) {
-        if (len(listGet(ex, e) catch "") > 0) { extra = true; }
+        if (len(listTryGet(ex, e) catch "") > 0) { extra = true; }
         e = e + 1;
     }
     if (!extra) {
@@ -416,14 +530,14 @@ export function a64RtCallC(f: Ref<RtFn>, ri: string, rf: string, fp: string, arg
     }
     e = 1;
     while (e < 4) {
-        const name = listGet(ex, e) catch "";
+        const name = listTryGet(ex, e) catch "";
         if (len(name) > 0) {
             aw(f, a64FpInt(1, 1, 0, 6, X_S1, e), "fmov");
             aStore(f, name, X_S1);
         }
         e = e + 1;
     }
-    const ri2 = listGet(ex, 0) catch "";
+    const ri2 = listTryGet(ex, 0) catch "";
     if (len(ri2) > 0) { aStore(f, ri2, X_S2); }
     if (len(ri) > 0) { aStore(f, ri, X_S3); }
 }

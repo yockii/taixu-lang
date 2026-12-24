@@ -1,0 +1,285 @@
+// Ed25519，RFC 8032 §5.1 的纯 Ed25519（不含 Ed25519ctx／Ed25519ph）。纯太虚实现。
+// 密钥：私钥是 32 字节种子（用 crypto/rand 的 randomBytes(32) 生成），公钥 32 字节，签名 64 字节（R 在前、S 在后）。
+//
+// 验签策略：
+// - 判等式不带余因子：计算 R' = [S]B - [k]A，要求 R' 的规范编码与签名里的 R 逐字节相同。RFC 8032 §5.1.7 允许这种做法，
+//   ref10、OpenSSL、Go 用的也是这个判等式；本模块不做批量验签，不需要带余因子的判等式来让单条与批量的结论一致。
+//   下面几条是在判等式之外多做的拒绝，接受范围因此是上述实现的子集；按 RFC 8032 生成的签名都接受。
+// - S 须小于群阶 L（否则同一签名可改写成另一个有效编码）。
+// - 公钥须是规范编码（y 小于 p，x 为 0 时符号位为 0）且在曲线上；R 不解码，非规范的 R 编码与规范编码比较必然不等，因此被拒绝。
+// - 公钥与 R 是 8 个小阶点之一时拒绝：小阶公钥下不需要私钥就能造出通过判等式的签名（公钥为单位元时，R 取单位元、S 取 0 对任何消息都成立）。
+//   按 RFC 8032 生成的公钥与 R 不会是小阶点。
+//   含小阶分量但本身不是小阶点的公钥不另外拒绝。
+//
+// 常量时间：签名与公钥导出里，标量乘用固定 4 位窗口，每个窗口固定 4 次倍点加 1 次完全加法，取表时 16 项全部读出、按掩码并入结果；
+// 模 L 的约减与乘加是固定次数的循环；域运算见 ed25519_field。这些路径没有依赖私钥、随机标量的分支或下标。
+// 这是源码层面的性质，没有在机器码上逐条核对；整数乘法的耗时取决于处理器。验签只处理公开数据，按窗口值取表并跳过零窗口，耗时可变。
+// 含密钥的 Bytes 与 List<int> 在返回前清零；运算中途的域元素与曲线点不逐一清零。
+import { sha512Sum } from "./sha512";
+import { wipeBytes, wipeInts } from "./subtle";
+import { Fe, feSmall, feDecode, feEncode, feAdd, feSub, feNeg, feMul, feSquare, feInvert, fePow22523, feLookup, fePush, feAt, feParity, feIsZero, feEqual } from "./ed25519_field";
+
+// 扩展坐标 (X:Y:Z:T)，x = X/Z，y = Y/Z，xy = T/Z。
+struct Point { x: Fe, y: Fe, z: Fe, t: Fe }
+
+// d = -121665/121666。
+function curveD(): Fe {
+    return Fe { l0: 56195235, l1: 13857412, l2: 51736253, l3: 6949390, l4: 114729, l5: 24766616, l6: 60832955, l7: 30306712, l8: 48412415, l9: 21499315 };
+}
+
+function curveD2(): Fe {
+    return Fe { l0: 45281625, l1: 27714825, l2: 36363642, l3: 13898781, l4: 229458, l5: 15978800, l6: 54557047, l7: 27058993, l8: 29715967, l9: 9444199 };
+}
+
+// 2^((p-1)/4)，-1 的平方根。
+function sqrtMinusOne(): Fe {
+    return Fe { l0: 34513072, l1: 25610706, l2: 9377949, l3: 3500415, l4: 12389472, l5: 33281959, l6: 41962654, l7: 31548777, l8: 326685, l9: 11406482 };
+}
+
+// 基点 B：y = 4/5，x 取偶数的那个根。
+function basePoint(): Ref<Point> {
+    return new Point { x: Fe { l0: 52811034, l1: 25909283, l2: 16144682, l3: 17082669, l4: 27570973, l5: 30858332, l6: 40966398, l7: 8378388, l8: 20764389, l9: 8758491 },
+        y: Fe { l0: 40265304, l1: 26843545, l2: 13421772, l3: 20132659, l4: 26843545, l5: 6710886, l6: 53687091, l7: 13421772, l8: 40265318, l9: 26843545 },
+        z: feSmall(1),
+        t: Fe { l0: 28827043, l1: 27438313, l2: 39759291, l3: 244362, l4: 8635006, l5: 11264893, l6: 19351346, l7: 13413597, l8: 16611511, l9: 27139452 } };
+}
+
+function identity(): Ref<Point> { return new Point { x: feSmall(0), y: feSmall(1), z: feSmall(1), t: feSmall(0) }; }
+
+// a = -1 的扭曲 Edwards 曲线上的统一加法（EFD add-2008-hwcd-3）。d 不是平方数，公式对任意两点都成立，包括相同点与单位元。
+function pointAdd(p: Ref<Point>, q: Ref<Point>, d2: Fe): Ref<Point> {
+    const a = feMul(feSub(p.y, p.x), feSub(q.y, q.x)); const b = feMul(feAdd(p.y, p.x), feAdd(q.y, q.x));
+    const c = feMul(feMul(p.t, q.t), d2); const zz = feMul(p.z, q.z); const d = feAdd(zz, zz);
+    const e = feSub(b, a); const f = feSub(d, c); const g = feAdd(d, c); const h = feAdd(b, a);
+    return new Point { x: feMul(e, f), y: feMul(h, g), z: feMul(g, f), t: feMul(e, h) };
+}
+
+// EFD dbl-2008-hwcd，不读 T。
+function pointDouble(p: Ref<Point>): Ref<Point> {
+    const a = feSquare(p.x); const b = feSquare(p.y); const zz = feSquare(p.z); const c = feAdd(zz, zz);
+    const sum = feAdd(a, b); const e = feSub(feSquare(feAdd(p.x, p.y)), sum);
+    const g = feSub(b, a); const f = feSub(g, c); const h = feNeg(sum);
+    return new Point { x: feMul(e, f), y: feMul(g, h), z: feMul(f, g), t: feMul(e, h) };
+}
+
+function pointEncode(p: Ref<Point>): Bytes {
+    const inverse = feInvert(p.z); const out = feEncode(feMul(p.y, inverse));
+    bytesSet(out, 31, (bytesGet(out, 31) catch 0) | (feParity(feMul(p.x, inverse)) << 7));
+    return out;
+}
+
+// RFC 8032 §5.1.3，并要求编码规范。
+function pointDecode(data: Bytes): Ref<Point> | Error {
+    const y = feDecode(data, 0); const canonical = feEncode(y);
+    const top = bytesGet(data, 31) catch panic("ed25519: internal point bounds"); const sign = top >> 7;
+    bytesSet(canonical, 31, (bytesGet(canonical, 31) catch 0) | (sign << 7));
+    if (!bytesEqual(canonical, data)) { return err("ed25519: non-canonical point encoding"); }
+    const yy = feSquare(y); const u = feSub(yy, feSmall(1)); const v = feAdd(feMul(yy, curveD()), feSmall(1));
+    const v3 = feMul(feSquare(v), v); const v7 = feMul(feSquare(v3), v);
+    let x = feMul(feMul(u, v3), fePow22523(feMul(u, v7)));
+    const check = feMul(v, feSquare(x));
+    if (!feEqual(check, u)) {
+        if (!feEqual(check, feNeg(u))) { return err("ed25519: point is not on the curve"); }
+        x = feMul(x, sqrtMinusOne());
+    }
+    if (feIsZero(x) && sign == 1) { return err("ed25519: non-canonical point encoding"); }
+    if (feParity(x) != sign) { x = feNeg(x); }
+    return new Point { x: x, y: y, z: feSmall(1), t: feMul(x, y) };
+}
+
+// [8]P 是单位元。
+function smallOrder(p: Ref<Point>): bool {
+    const q = pointDouble(pointDouble(pointDouble(p)));
+    return feIsZero(q.x) && feEqual(q.y, q.z);
+}
+
+// P 的 0..15 倍，按坐标分开存放（表的格式见 fePush），供逐坐标取表。
+struct Multiples { x: List<int>, y: List<int>, z: List<int>, t: List<int> }
+
+function multiples(p: Ref<Point>, d2: Fe): Ref<Multiples> {
+    const out = new Multiples { x: listNew(), y: listNew(), z: listNew(), t: listNew() };
+    let q = identity(); let i = 0;
+    while (i < 16) {
+        fePush(out.x, q.x); fePush(out.y, q.y); fePush(out.z, q.z); fePush(out.t, q.t);
+        q = pointAdd(q, p, d2); i = i + 1;
+    }
+    return out;
+}
+
+function nibble(scalar: Bytes, i: int): int {
+    const b = bytesGet(scalar, i / 2) catch panic("ed25519: internal scalar bounds");
+    return (b >> (4 * (i & 1))) & 15;
+}
+
+// 第 n 项：secret 为真时扫描全表以掩码取出（访问序列与 n 无关），否则直接取。
+function coord(table: List<int>, n: int, secret: bool): Fe {
+    if (secret) { return feLookup(table, n); }
+    return feAt(table, n);
+}
+
+// sum([scalars[j]] tables[j] 的底点)，标量都是 32 字节小端，tables[j] 是 multiples(P_j)。从高到低每 4 位一个窗口：倍点 4 次，
+// 再对每个 j 加上表里窗口值对应的倍点。secret 为真时每个窗口都扫描全表并做加法（窗口值为 0 时加单位元）；为假时直接取表并跳过
+// 零窗口，耗时随标量变化。累加点的四个坐标放在局部 Fe 变量里，倍点与加法的公式就地展开（同 pointDouble、pointAdd），
+// 循环中不建曲线点对象。
+function multiplyWindows(tables: List<Ref<Multiples>>, scalars: List<Bytes>, secret: bool, d2: Fe): Ref<Point> {
+    let qx = feSmall(0); let qy = feSmall(1); let qz = feSmall(1); let qt = feSmall(0);
+    const count = listLen(tables); let i = 63;
+    while (i >= 0) {
+        let r = 0;
+        while (r < 4) {
+            const a = feSquare(qx); const b = feSquare(qy); const zz = feSquare(qz); const c = feAdd(zz, zz);
+            const sum = feAdd(a, b); const e = feSub(feSquare(feAdd(qx, qy)), sum);
+            const g = feSub(b, a); const f = feSub(g, c); const h = feNeg(sum);
+            qx = feMul(e, f); qy = feMul(g, h); qz = feMul(f, g); qt = feMul(e, h);
+            r = r + 1;
+        }
+        let j = 0;
+        while (j < count) {
+            const table = listGet(tables, j); const n = nibble(listGet(scalars, j), i);
+            if (secret || n != 0) {
+                const px = coord(table.x, n, secret); const py = coord(table.y, n, secret);
+                const pz = coord(table.z, n, secret); const pt = coord(table.t, n, secret);
+                const a = feMul(feSub(qy, qx), feSub(py, px)); const b = feMul(feAdd(qy, qx), feAdd(py, px));
+                const c = feMul(feMul(qt, pt), d2); const zz = feMul(qz, pz); const d = feAdd(zz, zz);
+                const e = feSub(b, a); const f = feSub(d, c); const g = feAdd(d, c); const h = feAdd(b, a);
+                qx = feMul(e, f); qy = feMul(h, g); qz = feMul(g, f); qt = feMul(e, h);
+            }
+            j = j + 1;
+        }
+        i = i - 1;
+    }
+    return new Point { x: qx, y: qy, z: qz, t: qt };
+}
+
+// [scalar]P，scalar 为秘密标量，table 是 multiples(P)。
+function multiplySecret(table: Ref<Multiples>, scalar: Bytes, d2: Fe): Ref<Point> {
+    const tables: List<Ref<Multiples>> = [table]; const scalars: List<Bytes> = [scalar];
+    return multiplyWindows(tables, scalars, true, d2);
+}
+
+// [s]B + [k]P，s 与 k 都是公开标量。
+function multiplyPublic(s: Bytes, k: Bytes, p: Ref<Point>, d2: Fe): Ref<Point> {
+    const tables: List<Ref<Multiples>> = [multiples(basePoint(), d2), multiples(p, d2)]; const scalars: List<Bytes> = [s, k];
+    return multiplyWindows(tables, scalars, false, d2);
+}
+
+// 群阶 L = 2^252 + 27742317777372353535851937790883648493 的小端字节。
+function order(): List<int> {
+    return [0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10];
+}
+
+// 把 64 个小端分量（每个的绝对值远小于 2^62）表示的整数约减到 0..L-1，输出 32 字节；x 被清零。
+// 先从高到低逐个消去第 32..63 个分量（2^252 ≡ -(L - 2^252)，带符号进位），再按商估计减去 L 的倍数并做一次修正。循环次数固定。
+function reduceWide(x: List<int>): Bytes {
+    const l = order(); let i = 63;
+    while (i >= 32) {
+        let c = 0; let j = i - 32; const top = listGet(x, i);
+        while (j < i - 12) {
+            const v = listGet(x, j) + c - 16 * top * listGet(l, j - (i - 32));
+            c = (v + 128) >> 8; listSet(x, j, v - c * 256); j = j + 1;
+        }
+        listSet(x, j, listGet(x, j) + c); listSet(x, i, 0); i = i - 1;
+    }
+    let c = 0; let j = 0; const q = listGet(x, 31) >> 4;
+    while (j < 32) {
+        const v = listGet(x, j) + c - q * listGet(l, j);
+        c = v >> 8; listSet(x, j, v & 255); j = j + 1;
+    }
+    j = 0;
+    while (j < 32) { listSet(x, j, listGet(x, j) - c * listGet(l, j)); j = j + 1; }
+    const out = bytesNew(32); j = 0;
+    while (j < 32) {
+        const v = listGet(x, j);
+        listSet(x, j + 1, listGet(x, j + 1) + (v >> 8)); bytesSet(out, j, v & 255); j = j + 1;
+    }
+    wipeInts(x);
+    return out;
+}
+
+function wide(): List<int> {
+    const x: List<int> = listNew(); let i = 0;
+    while (i < 64) { listPush(x, 0); i = i + 1; }
+    return x;
+}
+
+function at(data: Bytes, i: int): int { return bytesGet(data, i) catch panic("ed25519: internal byte bounds"); }
+
+// 64 字节小端整数模 L。
+function reduceHash(hash: Bytes): Bytes {
+    const x = wide(); let i = 0;
+    while (i < 64) { listSet(x, i, at(hash, i)); i = i + 1; }
+    return reduceWide(x);
+}
+
+// (r + k * a) mod L，三者都是 32 字节小端。
+function multiplyAdd(r: Bytes, k: Bytes, a: Bytes): Bytes {
+    const x = wide(); let i = 0;
+    while (i < 32) { listSet(x, i, at(r, i)); i = i + 1; }
+    i = 0;
+    while (i < 32) {
+        let j = 0; const ki = at(k, i);
+        while (j < 32) { listSet(x, i + j, listGet(x, i + j) + ki * at(a, j)); j = j + 1; }
+        i = i + 1;
+    }
+    return reduceWide(x);
+}
+
+// signature[32..64) 作为小端整数小于 L。只用于验签，输入公开。
+function scalarCanonical(signature: Bytes): bool {
+    const l = order(); let i = 31;
+    while (i >= 0) {
+        const s = at(signature, 32 + i); const b = listGet(l, i);
+        if (s < b) { return true; }
+        if (s > b) { return false; }
+        i = i - 1;
+    }
+    return false;
+}
+
+// RFC 8032 §5.1.5：SHA-512(seed) 的前半钳位后是秘密标量，后半是签名用的前缀。返回 64 字节，由调用方清零。
+function expand(seed: Bytes): Bytes {
+    const h = sha512Sum(seed);
+    bytesSet(h, 0, at(h, 0) & 248); bytesSet(h, 31, (at(h, 31) & 127) | 64);
+    return h;
+}
+
+// 由 32 字节种子导出 32 字节公钥。
+export function ed25519PublicKey(seed: Bytes): Bytes | Error {
+    if (bytesLen(seed) != 32) { return err("ed25519: seed must contain 32 bytes"); }
+    const h = expand(seed); const scalar = bytesSlice(h, 0, 32); const d2 = curveD2();
+    const out = pointEncode(multiplySecret(multiples(basePoint(), d2), scalar, d2));
+    wipeBytes(h); wipeBytes(scalar);
+    return out;
+}
+
+// RFC 8032 §5.1.6 的确定性签名，返回 64 字节。公钥每次由种子重新导出，不接受调用方另给的公钥。不修改输入。
+export function ed25519Sign(seed: Bytes, message: Bytes): Bytes | Error {
+    if (bytesLen(seed) != 32) { return err("ed25519: seed must contain 32 bytes"); }
+    const h = expand(seed); const scalar = bytesSlice(h, 0, 32); const d2 = curveD2();
+    const table = multiples(basePoint(), d2);
+    const publicKey = pointEncode(multiplySecret(table, scalar, d2));
+    const prefixed = bytesSlice(h, 32, 32); bytesAppend(prefixed, message);
+    const nonceHash = sha512Sum(prefixed); const nonce = reduceHash(nonceHash);
+    const out = pointEncode(multiplySecret(table, nonce, d2));
+    const challengeInput = bytesSlice(out, 0, 32); bytesAppend(challengeInput, publicKey); bytesAppend(challengeInput, message);
+    const challenge = reduceHash(sha512Sum(challengeInput));
+    const s = multiplyAdd(nonce, challenge, scalar);
+    bytesAppend(out, s);
+    wipeBytes(h); wipeBytes(scalar); wipeBytes(prefixed); wipeBytes(nonceHash); wipeBytes(nonce);
+    return out;
+}
+
+// 签名有效为 true，无效（含长度不对、S 不小于 L、R 非规范或为小阶点）为 false；公钥长度不对、编码非规范、不在曲线上或是小阶点时返回 Error。
+export function ed25519Verify(publicKey: Bytes, message: Bytes, signature: Bytes): bool | Error {
+    if (bytesLen(publicKey) != 32) { return err("ed25519: public key must contain 32 bytes"); }
+    const a = pointDecode(publicKey)?;
+    if (smallOrder(a)) { return err("ed25519: small-order public key"); }
+    if (bytesLen(signature) != 64 || !scalarCanonical(signature)) { return false; }
+    const r = bytesSlice(signature, 0, 32);
+    const challengeInput = bytesSlice(signature, 0, 32); bytesAppend(challengeInput, publicKey); bytesAppend(challengeInput, message);
+    const k = reduceHash(sha512Sum(challengeInput));
+    const negated = new Point { x: feNeg(a.x), y: a.y, z: a.z, t: feNeg(a.t) };
+    const candidate = multiplyPublic(bytesSlice(signature, 32, 32), k, negated, curveD2());
+    if (smallOrder(candidate)) { return false; }
+    return bytesEqual(pointEncode(candidate), r);
+}

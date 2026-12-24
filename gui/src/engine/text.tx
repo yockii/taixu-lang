@@ -12,23 +12,118 @@
 // - 绘制：(x, y) 为行顶；基线 = y + round(上升 × size ÷ (上升 − 下降))（em 盒归一化上升，上升与下降
 //   取 hhea）。字形按 glyph 模块光栅（不做 hinting），按覆盖度 src-over 混合；每次绘制记一条 text
 //   投影（全文，不再截断）。字号 1..1024 像素才光栅，度量不限。字形位图按（字体、字号、字形号）缓存，
-//   超过 8192 个或释放字体时清空。
+//   超过 8192 个或释放字体时清空；字形落在纯色底上时按（颜色、底色）缓存混合结果整段贴（逐行核对底色，结果不变）；
+//   排版结果按（字体、字号、文本）缓存，超过 4096 条或载入、释放字体时清空。
 // ============================================================================
 
 import { Font, fontParseFace, glyphOf, advanceOf, outlineOf, pairAdjust, singleSubst, ligatureSubst } from "./sfnt";
 import { SysFace, sysFontFind } from "./fontdir";
 import { GlyphBm, rasterize } from "./glyph";
-import { surfOk, surfAt, rRecordText, rBlendMask } from "./raster";
+import { Tile, surfOk, surfAt, rRecordText, rBlendMask, rMaskSpans, rTileMake, rInkBg, rTileBlend } from "./raster";
 import { replayLoad, replayActive, freezeFrame } from "./replay";
 
 const MAX_FONTS: int = 8;
 const MAX_RENDER_SIZE: int = 1024;
 const MAX_MEASURE_SIZE: int = 1000000;
 const CACHE_MAX: int = 8192;
+const LAY_MAX: int = 4096;
+const TILES_PER_GLYPH: int = 4;
+
+// 字形缓存项：位图（同 GlyphBm 各字段）、各行落墨区间、按（颜色、底色）缓存的合成块（每个字形最多 TILES_PER_GLYPH 个，
+// 满了先丢最早的）。
+struct GlyphEnt {
+    w: int,
+    h: int,
+    left: int,
+    top: int,
+    cov: Bytes,
+    spans: List<int>,
+    tiles: List<Ref<Tile>>,
+}
 
 let fonts: List<Font> = listNew();
 let live: List<bool> = listNew();
-let cache: Map<int, GlyphBm> = mapNew();
+let cache: Map<int, Ref<GlyphEnt>> = mapNew();
+// 排版结果缓存：键为“字体/字号/文本”，值为 layout 的结果（只读共享）。超过 LAY_MAX 条或字体载入、释放时清空。
+let lays: Map<string, List<int>> = mapNew();
+// 最近一次排版（度量之后紧接着画同一段文字时不必再查表）。
+let lastFont: int = 0;
+let lastSize: int = 0;
+let lastText: string = "";
+let lastLay: List<int> = listNew();
+// 最近一次上升量。
+let ascFont: int = 0;
+let ascSize: int = 0;
+let ascVal: int = 0;
+
+// 字体表变了：清掉与字体句柄相关的缓存。
+function cachesReset(): void {
+    mapClear(cache);
+    mapClear(lays);
+    lastFont = 0;
+    ascFont = 0;
+}
+
+// 落墨记账（textInkBegin 到 textInkEnd 之间 textDraw 实际混合过的字形位图的包围盒并集，面坐标）。
+let inkOn: bool = false;
+let inkAny: bool = false;
+let inkX0: int = 0;
+let inkY0: int = 0;
+let inkX1: int = 0;
+let inkY1: int = 0;
+
+/// 开始落墨记账：之后每次 textDraw 把它混合的字形位图的范围并进账里。
+export function textInkBegin(): void {
+    inkOn = true;
+    inkAny = false;
+}
+
+/// 结束落墨记账，把并集 [左, 上, 右, 下)（面坐标，不与面求交）写进 out 的前四项（不足四项时补足）；没画过字形时
+/// 四项全为 0、得 false。只画一部分画面时用它得知刚画的文字碰到了哪些像素，不必再排一遍字形。
+export function textInkEnd(out: List<int>): bool {
+    inkOn = false;
+    while (listLen(out) < 4) {
+        listPush(out, 0);
+    }
+    if (!inkAny) {
+        listSet(out, 0, 0);
+        listSet(out, 1, 0);
+        listSet(out, 2, 0);
+        listSet(out, 3, 0);
+        return false;
+    }
+    listSet(out, 0, inkX0);
+    listSet(out, 1, inkY0);
+    listSet(out, 2, inkX1);
+    listSet(out, 3, inkY1);
+    return true;
+}
+
+function inkNote(x: int, y: int, w: int, h: int): void {
+    if (!inkOn || w <= 0 || h <= 0) {
+        return;
+    }
+    if (!inkAny) {
+        inkX0 = x;
+        inkY0 = y;
+        inkX1 = x + w;
+        inkY1 = y + h;
+        inkAny = true;
+        return;
+    }
+    if (x < inkX0) {
+        inkX0 = x;
+    }
+    if (y < inkY0) {
+        inkY0 = y;
+    }
+    if (x + w > inkX1) {
+        inkX1 = x + w;
+    }
+    if (y + h > inkY1) {
+        inkY1 = y + h;
+    }
+}
 
 function fontOk(h: int): bool {
     return h >= 1 && (listTryGet(live, h - 1) catch false);
@@ -51,6 +146,7 @@ export function textFontLoadFace(data: Bytes, index: int): int {
     let i: int = 0;
     while (i < listLen(live)) {
         if (!(listTryGet(live, i) catch true)) {
+            cachesReset();
             listSet(fonts, i, f);
             listSet(live, i, true);
             return i + 1;
@@ -69,7 +165,7 @@ export function textFontLoadFace(data: Bytes, index: int): int {
 export function textFontFree(h: int): void {
     if (fontOk(h)) {
         listSet(live, h - 1, false);
-        mapClear(cache);
+        cachesReset();
     }
 }
 
@@ -212,12 +308,35 @@ function layout(f: Font, size: int, t: string): List<int> {
     return out;
 }
 
+// 带缓存的排版（同一字体、字号、文本的结果相同；度量与绘制共用一份）。
+function layoutOf(font: int, size: int, t: string): List<int> {
+    if (font == lastFont && size == lastSize && t == lastText) {
+        return lastLay;
+    }
+    const key: string = toStr(font) + "/" + toStr(size) + "/" + t;
+    let lay: List<int> = listNew();
+    if (mapHas(lays, key)) {
+        lay = mapGet(lays, key) catch panic("不可达");
+    } else {
+        lay = layout(fontAt(font), size, t);
+        if (mapLen(lays) >= LAY_MAX) {
+            mapClear(lays);
+        }
+        mapSet(lays, key, lay);
+    }
+    lastFont = font;
+    lastSize = size;
+    lastText = t;
+    lastLay = lay;
+    return lay;
+}
+
 /// 单行宽度（像素）；字体无效或字号不在 1..1000000 得 -1。
 export function textMeasure(font: int, size: int, t: string): int {
     if (!fontOk(font) || size < 1 || size > MAX_MEASURE_SIZE) {
         return -1;
     }
-    return listTryGet(layout(fontAt(font), size, t), 1) catch 0;
+    return listTryGet(layoutOf(font, size, t), 1) catch 0;
 }
 
 /// em 盒归一化上升（像素，四舍五入）。
@@ -225,19 +344,29 @@ export function textAscent(font: int, size: int): int {
     if (!fontOk(font) || size < 1) {
         return 0;
     }
+    if (font == ascFont && size == ascSize) {
+        return ascVal;
+    }
     const f: Font = fontAt(font);
     const total: int = f.asc - f.desc;
+    let v: int = 0;
     if (total <= 0) {
-        return (f.asc * size + f.upem / 2) / f.upem;
+        v = (f.asc * size + f.upem / 2) / f.upem;
+    } else {
+        v = (f.asc * size * 2 + total) / (2 * total);
     }
-    return (f.asc * size * 2 + total) / (2 * total);
+    ascFont = font;
+    ascSize = size;
+    ascVal = v;
+    return v;
 }
 
-function glyphBm(font: int, f: Font, size: int, gid: int): GlyphBm {
+function glyphBm(font: int, size: int, gid: int): Ref<GlyphEnt> {
     const key: int = (font * 4096 + size) * 65536 + gid;
     if (mapHas(cache, key)) {
         return mapGet(cache, key) catch panic("不可达");
     }
+    const f: Font = fontAt(font);
     const path: List<float> = listNew();
     let bm: GlyphBm = { w: 0, h: 0, left: 0, top: 0, cov: bytesNew(0) };
     if (outlineOf(f, gid, path)) {
@@ -246,8 +375,78 @@ function glyphBm(font: int, f: Font, size: int, gid: int): GlyphBm {
     if (mapLen(cache) >= CACHE_MAX) {
         mapClear(cache);
     }
-    mapSet(cache, key, bm);
-    return bm;
+    const ent = new GlyphEnt { w: bm.w, h: bm.h, left: bm.left, top: bm.top, cov: bm.cov, spans: rMaskSpans(bm.cov, bm.w, bm.h), tiles: listNew() };
+    mapSet(cache, key, ent);
+    return ent;
+}
+
+// 字形 g 以 color 画在底色 bg 上的合成块（没有就算一个存进字形缓存项）。
+function tileOf(g: Ref<GlyphEnt>, color: int, bg: int): Ref<Tile> {
+    const rgb: int = color & 0xFFFFFF;
+    for (t in g.tiles) {
+        if (t.color == rgb && t.bg == bg) {
+            return t;
+        }
+    }
+    if (listLen(g.tiles) >= TILES_PER_GLYPH) {
+        listRemoveAt(g.tiles, 0);
+    }
+    const t = rTileMake(g.cov, g.w, g.spans, rgb, bg);
+    listPush(g.tiles, t);
+    return t;
+}
+
+/// 单行文字的落墨范围：以行顶原点为 (0, 0)，把会被 textDraw 改动的像素的包围盒 [左, 上, 右, 下) 写进 out 的前四项
+/// （out 不足四项时补足）；没有墨迹（空串、全是空白）时四项全为 0。字体无效或字号不在可画范围得 false。
+/// 用途：只重画一部分画面时，判断一段文字会碰到哪些像素。
+export function textInk(font: int, size: int, t: string, out: List<int>): bool {
+    while (listLen(out) < 4) {
+        listPush(out, 0);
+    }
+    listSet(out, 0, 0);
+    listSet(out, 1, 0);
+    listSet(out, 2, 0);
+    listSet(out, 3, 0);
+    if (!fontOk(font) || size < 1 || size > MAX_RENDER_SIZE) {
+        return false;
+    }
+    const lay: List<int> = layoutOf(font, size, t);
+    const n: int = listTryGet(lay, 0) catch 0;
+    const base: int = textAscent(font, size);
+    let any: bool = false;
+    let x0: int = 0;
+    let y0: int = 0;
+    let x1: int = 0;
+    let y1: int = 0;
+    let i: int = 0;
+    while (i < n) {
+        const gid: int = listTryGet(lay, 2 + i * 2) catch 0;
+        const gx: int = listTryGet(lay, 3 + i * 2) catch 0;
+        const bm = glyphBm(font, size, gid);
+        if (bm.w > 0 && bm.h > 0) {
+            const l: int = gx + bm.left;
+            const t0: int = base + bm.top;
+            if (!any || l < x0) {
+                x0 = l;
+            }
+            if (!any || t0 < y0) {
+                y0 = t0;
+            }
+            if (!any || l + bm.w > x1) {
+                x1 = l + bm.w;
+            }
+            if (!any || t0 + bm.h > y1) {
+                y1 = t0 + bm.h;
+            }
+            any = true;
+        }
+        i = i + 1;
+    }
+    listSet(out, 0, x0);
+    listSet(out, 1, y0);
+    listSet(out, 2, x1);
+    listSet(out, 3, y1);
+    return true;
 }
 
 /// 画单行文字，(x, y) 为行顶；记一条 text 投影。面或字体无效得 -1。
@@ -266,17 +465,26 @@ export function textDrawStyled(surface: int, font: int, size: int, t: string, x:
     if (size < 1 || size > MAX_RENDER_SIZE) {
         return 0;
     }
-    const f: Font = fontAt(font);
-    const lay: List<int> = layout(f, size, t);
+    const lay: List<int> = layoutOf(font, size, t);
     const n: int = listTryGet(lay, 0) catch 0;
     const base: int = y + textAscent(font, size);
     let i: int = 0;
     while (i < n) {
         const gid: int = listTryGet(lay, 2 + i * 2) catch 0;
         const gx: int = listTryGet(lay, 3 + i * 2) catch 0;
-        const bm: GlyphBm = glyphBm(font, f, size, gid);
+        const bm = glyphBm(font, size, gid);
         if (bm.w > 0) {
-            if (!bold && !italic) { rBlendMask(s, x + gx + bm.left, base + bm.top, bm.w, bm.h, bm.cov, color); }
+            if (!bold && !italic) {
+                const bx: int = x + gx + bm.left;
+                const by: int = base + bm.top;
+                const bg: int = rInkBg(s, bx, by, bm.w, bm.spans);
+                if (bg >= 0) {
+                    rTileBlend(s, bx, by, bm.w, bm.cov, bm.spans, tileOf(bm, color, bg));
+                } else {
+                    rBlendMask(s, bx, by, bm.w, bm.h, bm.cov, color);
+                }
+                inkNote(bx, by, bm.w, bm.h);
+            }
             else {
                 let spread = 0; let slant = 0;
                 if (bold) { spread = size / 24; if (spread < 1) { spread = 1; } }
@@ -295,6 +503,7 @@ export function textDrawStyled(surface: int, font: int, size: int, t: string, x:
                     } row = row + 1;
                 }
                 rBlendMask(s, x + gx + bm.left, base + bm.top, width, bm.h, mask, color);
+                inkNote(x + gx + bm.left, base + bm.top, width, bm.h);
             }
         }
         i = i + 1;

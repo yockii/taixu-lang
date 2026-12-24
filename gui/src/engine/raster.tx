@@ -11,7 +11,10 @@
 //   line 为整数 Bresenham、两端点都着色；filla 为 src-over 整数混合
 //   (s·a + d·(255−a) + 127) / 255，a=255 与 fill_rect 逐字节相同；blit 为不透明块拷贝，源外
 //   读作黑色、面外丢弃。裁剪矩形旧引擎从未由 .tx 设置过，恒为整面，故不再保留。
-// - 绘制记录从面创建起累积（每条 8 项：种类＋7 个参数），投影文法即 schema v1。
+// - 绘制记录（每条 8 项：种类＋7 个参数）从面创建或上次丢弃起累积，投影文法即 schema v1。丢弃由窗口层决定
+//   （呈现之后、整面清除之前；定格帧还没写出时不丢），长时间运行时记录不随帧数增长。
+// - schema v1 只增行种类、不改已有行的文法（不含新种类的面投影逐字节不变）；读取方遇到不认识的行种类应报错。
+//   改动已有行的文法才升 v2，并在首行加版本标记。shape 行（gui/shapes 的形状）按此规则加入：前四项是物理像素包围盒。
 // - 坐标与尺寸在入口钳到 32 位有符号范围（旧引擎对越界值直接崩溃）；面边长 1..16384、
 //   像素总数不超过 2^26。
 // ============================================================================
@@ -26,6 +29,7 @@ const OP_LINE: int = 4;
 const OP_BLIT: int = 5;
 const OP_FILLA: int = 6;
 const OP_TEXT: int = 7;
+const OP_SHAPE: int = 8;
 const OP_SLOTS: int = 8;
 
 const MAX_SIDE: int = 16384;
@@ -111,19 +115,6 @@ function setPx(s: Surf, x: int, y: int, rgb: int): void {
         return;
     }
     bytesSetLE<u32>(s.px, (y * s.w + x) * 4, rgb as u32);
-}
-
-function blendPx(s: Surf, x: int, y: int, rgb: int, a: int): void {
-    if (x < 0 || y < 0 || x >= s.w || y >= s.h) {
-        return;
-    }
-    const at: int = (y * s.w + x) * 4;
-    const d: int = bytesGetLE<u32>(s.px, at) catch 0;
-    const na: int = 255 - a;
-    const r: int = (((rgb >> 16) & 255) * a + ((d >> 16) & 255) * na + 127) / 255;
-    const g: int = (((rgb >> 8) & 255) * a + ((d >> 8) & 255) * na + 127) / 255;
-    const b: int = ((rgb & 255) * a + (d & 255) * na + 127) / 255;
-    bytesSetLE<u32>(s.px, at, ((r << 16) | (g << 8) | b) as u32);
 }
 
 /// 整面填色（记录 clear）。
@@ -249,11 +240,18 @@ export function rFillRectA(s: Surf, x: int, y: int, w: int, h: int, color: int, 
     const y0: int = maxI(ry, 0);
     const x1: int = minI(rx + rw, s.w);
     const y1: int = minI(ry + rh, s.h);
+    if (a == 0) {
+        return;
+    }
+    const sp: int = spread(rgb);
     let yy: int = y0;
     while (yy < y1) {
+        let at: int = (yy * s.w + x0) * 4;
         let xx: int = x0;
         while (xx < x1) {
-            blendPx(s, xx, yy, rgb, a);
+            const d: int = bytesGetLE<u32>(s.px, at) catch 0;
+            bytesSetLE<u32>(s.px, at, mixSpread(sp, a, d) as u32);
+            at = at + 4;
             xx = xx + 1;
         }
         yy = yy + 1;
@@ -384,6 +382,9 @@ export function rProject(s: Surf): string {
         } else if (k == OP_TEXT) {
             const t: string = listTryGet(s.texts, g) catch "";
             out = out + "text x=" + toStr(a) + " y=" + toStr(b) + " size=" + toStr(c) + " font=" + toStr(d) + " len=" + toStr(len(t)) + " color=" + colorStr(e) + " bytes=" + escapeBytes(t);
+        } else if (k == OP_SHAPE) {
+            const t: string = listTryGet(s.texts, g) catch "";
+            out = out + "shape x=" + toStr(a) + " y=" + toStr(b) + " w=" + toStr(c) + " h=" + toStr(d) + " color=" + colorStr(e) + " a=" + toStr(f) + " " + t;
         }
         out = out + "\n";
         i = i + 1;
@@ -397,18 +398,223 @@ export function rRecordText(s: Surf, x: int, y: int, size: int, font: int, color
     record(s, OP_TEXT, c32(x), c32(y), size, font, color & 0xFFFFFF, 0, listLen(s.texts) - 1);
 }
 
+/// 记一条形状绘制（像素由 engine/shape 画）：x、y、w、h 为物理像素包围盒，desc 为投影里的形状描述。
+export function rRecordShape(s: Surf, x: int, y: int, w: int, h: int, color: int, alpha: int, desc: string): void {
+    listPush(s.texts, desc);
+    record(s, OP_SHAPE, c32(x), c32(y), nonNeg(w), nonNeg(h), color & 0xFFFFFF, maxI(0, minI(255, alpha)), listLen(s.texts) - 1);
+}
+
+/// 把第 y 行从 x 起的 n 个像素按同一 alpha（0..255）混合成 color（255 时整段写入；混合同 rFillRectA）。
+/// 不记录；调用方保证区间在面内。
+export function rCovSpan(s: Surf, x: int, y: int, n: int, color: int, alpha: int): void {
+    if (n <= 0 || alpha <= 0) {
+        return;
+    }
+    const rgb: int = color & 0xFFFFFF;
+    let at: int = (y * s.w + x) * 4;
+    if (alpha >= 255) {
+        fillRun(s.px, at, n, rgb);
+        return;
+    }
+    const sp: int = spread(rgb);
+    const end: int = at + n * 4;
+    while (at < end) {
+        const d: int = bytesGetLE<u32>(s.px, at) catch 0;
+        bytesSetLE<u32>(s.px, at, mixSpread(sp, alpha, d) as u32);
+        at = at + 4;
+    }
+}
+
+// 三通道摊开到 64 位整数的三个 16 位槽（b 在 0 位、r 在 16 位、g 在 32 位），一次乘加混合三个通道。
+function spread(c: int): int {
+    return (c & 0xFF00FF) | ((c & 0xFF00) << 24);
+}
+
+// 槽内 src-over：(s·a + d·(255−a) + 127) / 255 逐槽求值，结果收回 0xRRGGBB。
+// 槽值不超过 255·255+127，除以 255 用 (v + 1 + (v >> 8)) >> 8，在此范围内与整除逐值相同。
+// 热循环里按同一算式手工展开（见 blendRow、rFillRectA）。
+function mixSpread(sp: int, a: int, d: int): int {
+    const v: int = sp * a + ((d & 0xFF00FF) | ((d & 0xFF00) << 24)) * (255 - a) + 0x7F007F007F;
+    const q: int = ((v + 0x0100010001 + ((v >> 8) & 0xFF00FF00FF)) >> 8) & 0xFF00FF00FF;
+    return (q & 0xFF00FF) | ((q >> 24) & 0xFF00);
+}
+
+// 把一行覆盖度 cov[ci .. ci+n) 混合到像素字节偏移 at 起的 n 个像素；四个一组读覆盖度，全零的组整组跳过。
+function blendRow(px: Bytes, at: int, cov: Bytes, ci: int, n: int, rgb: int, sp: int): void {
+    let i: int = 0;
+    let p: int = at;
+    while (i < n) {
+        let q: int = -1;
+        let g: int = 1;
+        if (i + 4 <= n) {
+            q = bytesGetLE<u32>(cov, ci + i) catch -1;
+            g = 4;
+        }
+        if (q < 0) {
+            q = bytesGet(cov, ci + i) catch 0;
+            g = 1;
+        }
+        let pp: int = p;
+        while (q != 0) {
+            const a: int = q & 255;
+            if (a == 255) {
+                bytesSetLE<u32>(px, pp, rgb as u32);
+            } else if (a != 0) {
+                const d: int = bytesGetLE<u32>(px, pp) catch 0;
+                const v: int = sp * a + ((d & 0xFF00FF) | ((d & 0xFF00) << 24)) * (255 - a) + 0x7F007F007F;
+                const r: int = ((v + 0x0100010001 + ((v >> 8) & 0xFF00FF00FF)) >> 8) & 0xFF00FF00FF;
+                bytesSetLE<u32>(px, pp, ((r & 0xFF00FF) | ((r >> 24) & 0xFF00)) as u32);
+            }
+            q = q >> 8;
+            pp = pp + 4;
+        }
+        i = i + g;
+        p = p + g * 4;
+    }
+}
+
 /// 按 8 位覆盖度把颜色混合到 (x, y) 起的 w×h 区域（文字字形用；覆盖度为 0 的像素不动，越出面的丢弃）。
 export function rBlendMask(s: Surf, x: int, y: int, w: int, h: int, cov: Bytes, color: int): void {
     const rgb: int = color & 0xFFFFFF;
+    const c0: int = maxI(0, -x);
+    const c1: int = minI(w, s.w - x);
+    const r0: int = maxI(0, -y);
+    const r1: int = minI(h, s.h - y);
+    if (c0 >= c1 || r0 >= r1) {
+        return;
+    }
+    const sp: int = spread(rgb);
+    let row: int = r0;
+    while (row < r1) {
+        blendRow(s.px, ((y + row) * s.w + x + c0) * 4, cov, row * w + c0, c1 - c0, rgb, sp);
+        row = row + 1;
+    }
+}
+
+// ============================================================================
+// 字形合成块：同一覆盖度位图、同一颜色、落在同一纯色底上时，混合结果逐像素相同，可以算一次反复贴。
+// 每行只贴落墨区间（覆盖度非零的首列到末列），贴之前逐行核对目标区间确为该底色，不是就按覆盖度逐像素混合，
+// 所以结果与 rBlendMask 逐像素相同。
+// ============================================================================
+
+/// 合成块：color 画在纯色 bg 上的结果，按 rMaskSpans 的区间逐行紧排（每像素 4 字节）。
+export struct Tile {
+    color: int,
+    bg: int,
+    px: Bytes,
+}
+
+/// 覆盖度位图各行的落墨区间：每行一项，c0 | c1 << 16 | off << 32（[c0, c1) 为区间，off 为该行在合成块里的字节偏移）；
+/// 无墨的行 c0 = c1 = 0。末尾再加一项：合成块的总字节数。
+export function rMaskSpans(cov: Bytes, w: int, h: int): List<int> {
+    const out: List<int> = listNew();
+    let off: int = 0;
     let row: int = 0;
     while (row < h) {
+        let c0: int = -1;
+        let c1: int = 0;
         let col: int = 0;
         while (col < w) {
-            const a: int = bytesGet(cov, row * w + col) catch 0;
-            if (a != 0) {
-                blendPx(s, x + col, y + row, rgb, a);
+            if ((bytesGet(cov, row * w + col) catch 0) != 0) {
+                if (c0 < 0) {
+                    c0 = col;
+                }
+                c1 = col + 1;
             }
             col = col + 1;
+        }
+        if (c0 < 0) {
+            listPush(out, 0);
+        } else {
+            listPush(out, c0 | (c1 << 16) | (off << 32));
+            off = off + (c1 - c0) * 4;
+        }
+        row = row + 1;
+    }
+    listPush(out, off);
+    return out;
+}
+
+/// 按区间算出 color 画在纯色 bg 上的合成块。
+export function rTileMake(cov: Bytes, w: int, spans: List<int>, color: int, bg: int): Ref<Tile> {
+    const rgb: int = color & 0xFFFFFF;
+    const sp: int = spread(rgb);
+    const h: int = listLen(spans) - 1;
+    const px = bytesNew(listGet(spans, h));
+    let row: int = 0;
+    while (row < h) {
+        const e: int = listGet(spans, row);
+        const c0: int = e & 0xFFFF;
+        const c1: int = (e >> 16) & 0xFFFF;
+        let at: int = e >> 32;
+        let col: int = c0;
+        while (col < c1) {
+            const a: int = bytesGet(cov, row * w + col) catch 0;
+            let v: int = bg;
+            if (a != 0) {
+                v = mixSpread(sp, a, bg);
+            }
+            bytesSetLE<u32>(px, at, v as u32);
+            at = at + 4;
+            col = col + 1;
+        }
+        row = row + 1;
+    }
+    return new Tile { color: rgb, bg: bg, px: px };
+}
+
+/// 位图 (x, y) 起 w×h 整块落在面内时，得首个落墨像素处的现有颜色（拿来当底色找合成块）；不在面内或无墨得 -1。
+export function rInkBg(s: Surf, x: int, y: int, w: int, spans: List<int>): int {
+    const h: int = listLen(spans) - 1;
+    if (x < 0 || y < 0 || x + w > s.w || y + h > s.h) {
+        return -1;
+    }
+    let row: int = 0;
+    while (row < h) {
+        const e: int = listGet(spans, row);
+        if (e != 0) {
+            return bytesGetLE<u32>(s.px, ((y + row) * s.w + x + (e & 0xFFFF)) * 4) catch -1;
+        }
+        row = row + 1;
+    }
+    return -1;
+}
+
+// 目标里从字节偏移 at 起 n 个像素是否都是 bg（两个一组比较）。
+function runIs(px: Bytes, at: int, n: int, bg: int): bool {
+    const bb: int = bg | (bg << 32);
+    let i: int = 0;
+    while (i + 2 <= n) {
+        const v: int = (bytesGetLE<u64>(px, at + i * 4) catch 1) as int; // 1 不会等于 bb
+        if (v != bb) {
+            return false;
+        }
+        i = i + 2;
+    }
+    if (i < n) {
+        const v: int = bytesGetLE<u32>(px, at + i * 4) catch -1;
+        return v == bg;
+    }
+    return true;
+}
+
+/// 把位图按合成块贴到 (x, y)（须整块在面内，见 rInkBg）：每行落墨区间的目标都是合成块的底色时整段拷贝，
+/// 否则这一行按覆盖度逐像素混合。结果与 rBlendMask 相同。
+export function rTileBlend(s: Surf, x: int, y: int, w: int, cov: Bytes, spans: List<int>, t: Ref<Tile>): void {
+    const h: int = listLen(spans) - 1;
+    const sp: int = spread(t.color);
+    let row: int = 0;
+    while (row < h) {
+        const e: int = listGet(spans, row);
+        if (e != 0) {
+            const c0: int = e & 0xFFFF;
+            const n: int = ((e >> 16) & 0xFFFF) - c0;
+            const at: int = ((y + row) * s.w + x + c0) * 4;
+            if (runIs(s.px, at, n, t.bg)) {
+                bytesCopy(s.px, at, t.px, e >> 32, n * 4);
+            } else {
+                blendRow(s.px, at, cov, row * w + c0, n, t.color, sp);
+            }
         }
         row = row + 1;
     }
@@ -486,6 +692,17 @@ export function surfAt(h: int): Surf {
         return surfMake(0, 0);
     }
     return listTryGet(surfs, h - 1) catch surfMake(0, 0);
+}
+
+/// 丢掉面的绘制记录（像素不动），之后的投影从这里记起；句柄无效时不做事。
+export function surfDropRecords(h: int): void {
+    if (!surfOk(h)) {
+        return;
+    }
+    const s: Surf = listTryGet(surfs, h - 1) catch surfMake(0, 0);
+    if (listLen(s.ops) > 0 || listLen(s.texts) > 0) {
+        listSet(surfs, h - 1, { w: s.w, h: s.h, px: s.px, ops: listNew(), texts: listNew() });
+    }
 }
 
 /// 释放面（幂等）。

@@ -1,92 +1,258 @@
 // AES-128-GCM，SP 800-38D；固定 96 位 nonce 与 128 位 tag。相同密钥不可重复 nonce。
-import { aes128Expand, aes128Block } from "./aes_impl";
+// GHASH 在 GF(2^128) 上的乘法不查表：把 64 位字按位号模 4 分成四类，每类相邻两位之间留三个空位，用整数乘法做无进位乘法
+// （进位落在空位里，乘完用掩码去掉），只取乘积的低 64 位；高 64 位由位反转后的操作数再乘一次得到。128 位乘法用 Karatsuba 拆成三对 64 位乘法。
+// 这套“带空位的整数乘法”是 Thomas Pornin 在 BearSSL 的常量时间 GHASH（ghash_ctmul64）里公开说明的方法。
+// 每 4 个分组合并一次：Y ← (Y ^ X1)·H⁴ ^ X2·H³ ^ X3·H² ^ X4·H，各分组的乘积先按类累加，掩码、位反转与约减每组只做一次。
+// 运算只有与、或、异或、定值移位与环绕加乘：源码里没有依赖密钥或数据的查表下标、分支与循环次数，条件只随长度（公开量）变化。
+// 这是源码层面的性质：没有对生成的机器码逐条核对，乘法指令在目标处理器上是否定时由硬件决定。
+//
+// 记号：一个分组按大端读成两个 64 位字，这是“反射形式”——多项式的第 k 个系数在字的第 63 - k 位；把字位反转得到“自然形式”。
+// 自然形式的两数之积的低 64 位是乘积的低半；反射形式之积的低 64 位左移一位是乘积高半的反射形式。
+import { aes128Schedule, aesCtr, aesWipe } from "./aes_impl";
 import { constantTimeEqual, wipeBytes } from "./subtle";
 
-struct GHash { h0: int, h1: int, h2: int, h3: int, y0: int, y1: int, y2: int, y3: int }
+const BOUNDS = "gcm: internal bounds";
 
-function at(data: Bytes, index: int): int { return bytesGet(data, index) catch panic("gcm: internal bounds"); }
+function rev64(x: u64): u64 {
+    let y: u64 = 0;
+    y = wrapAdd((x >> 1) & 0x5555555555555555, (x & 0x5555555555555555) << 1); y = wrapAdd((y >> 2) & 0x3333333333333333, (y & 0x3333333333333333) << 2);
+    y = wrapAdd((y >> 4) & 0x0f0f0f0f0f0f0f0f, (y & 0x0f0f0f0f0f0f0f0f) << 4); y = wrapAdd((y >> 8) & 0x00ff00ff00ff00ff, (y & 0x00ff00ff00ff00ff) << 8);
+    y = wrapAdd((y >> 16) & 0x0000ffff0000ffff, (y & 0x0000ffff0000ffff) << 16); y = wrapAdd(y >> 32, y << 32);
+    return y;
+}
 
-function word(data: Bytes, offset: int, end: int): int {
-    let out = 0; let i = 0;
-    while (i < 4) {
-        let b = 0;
-        if (offset + i < end) { b = at(data, offset + i); }
-        out = (out << 8) | b; i = i + 1;
+// 64 位无进位乘积的低 64 位。
+function clmul(x: u64, y: u64): u64 {
+    const x0 = x & 0x1111111111111111; const x1 = x & 0x2222222222222222; const x2 = x & 0x4444444444444444; const x3 = x & 0x8888888888888888;
+    const y0 = y & 0x1111111111111111; const y1 = y & 0x2222222222222222; const y2 = y & 0x4444444444444444; const y3 = y & 0x8888888888888888;
+    const z0 = (wrapMul(x0, y0) ^ wrapMul(x1, y3) ^ wrapMul(x2, y2) ^ wrapMul(x3, y1)) & 0x1111111111111111;
+    const z1 = (wrapMul(x0, y1) ^ wrapMul(x1, y0) ^ wrapMul(x2, y3) ^ wrapMul(x3, y2)) & 0x2222222222222222;
+    const z2 = (wrapMul(x0, y2) ^ wrapMul(x1, y1) ^ wrapMul(x2, y0) ^ wrapMul(x3, y3)) & 0x4444444444444444;
+    const z3 = (wrapMul(x0, y3) ^ wrapMul(x1, y2) ^ wrapMul(x2, y1) ^ wrapMul(x3, y0)) & 0x8888888888888888;
+    return wrapAdd(wrapAdd(z0, z1), wrapAdd(z2, z3));
+}
+
+// 反射形式的 (a0, a1)·(b0, b1)，结果写入 out[0]、out[1]。
+function gfMul(a0: u64, a1: u64, b0: u64, b1: u64, out: List<u64>): void {
+    const m0 = rev64(a0); const m1 = rev64(a1); const n0 = rev64(b0); const n1 = rev64(b1);
+    const nl = clmul(m0, n0); const nh = clmul(m1, n1); const nm = clmul(m0 ^ m1, n0 ^ n1);
+    const rl = clmul(a0, b0); const rh = clmul(a1, b1); const rm = clmul(a0 ^ a1, b0 ^ b1);
+    // 256 位乘积的反射形式 p0..p3（系数由低到高），中项按 Karatsuba 去掉两端的积。
+    const p0 = rev64(nl); const p1 = (rl << 1) ^ rev64(nm ^ nl ^ nh); const p2 = rev64(nh) ^ ((rm ^ rl ^ rh) << 1); const p3 = rh << 1;
+    // 模 x^128 + x^7 + x^2 + x + 1 约减：高半的第 k 个系数折到第 k、k+1、k+2、k+7 个系数；溢出的 7 个系数再折一次。
+    const e = (p3 << 63) ^ (p3 << 62) ^ (p3 << 57);
+    listSet(out, 0, p0 ^ p2 ^ (p2 >> 1) ^ (p2 >> 2) ^ (p2 >> 7) ^ e ^ (e >> 1) ^ (e >> 2) ^ (e >> 7));
+    listSet(out, 1, p1 ^ p3 ^ (p3 >> 1) ^ (p2 << 63) ^ (p3 >> 2) ^ (p2 << 62) ^ (p3 >> 7) ^ (p2 << 57));
+}
+// 认证标签之前的 GHASH 值：依次吸收 aad、data[start..start+length) 与两者的位长，各自按 16 字节分块、末块补零。subkey 是 16 字节的 H。
+function ghash(subkey: Bytes, aad: Bytes, data: Bytes, start: int, length: int): Bytes {
+    // H 的 1 到 4 次幂（反射形式 h{p}0、h{p}1），以及各自三种操作数（低字、高字、两字之和）在两种形式下按位号模 4 的分类值：
+    // 自然形式 hn、hh、hm，反射形式 rl、rh、rm；名字末两位是幂次与类号。
+    const pw: List<u64> = [0, 0];
+    const h10 = bytesGetBE<u64>(subkey, 0) catch panic(BOUNDS); const h11 = bytesGetBE<u64>(subkey, 8) catch panic(BOUNDS);
+    gfMul(h10, h11, h10, h11, pw); const h20 = listGet(pw, 0); const h21 = listGet(pw, 1);
+    gfMul(h20, h21, h10, h11, pw); const h30 = listGet(pw, 0); const h31 = listGet(pw, 1);
+    gfMul(h30, h31, h10, h11, pw); const h40 = listGet(pw, 0); const h41 = listGet(pw, 1);
+    // 分类值经列表取回：直接由函数返回值算出的局部量在热循环里按通用值读写，慢得多。
+    const powers: List<u64> = [h10, h11, h20, h21, h30, h31, h40, h41]; const split: List<u64> = listNew(); let p = 0;
+    while (p < 8) {
+        const r0 = listGet(powers, p); const r1 = listGet(powers, p + 1); const n0 = rev64(r0); const n1 = rev64(r1);
+        for (x in [n0, n1, n0 ^ n1, r0, r1, r0 ^ r1]) {
+            listPush(split, x & 0x1111111111111111); listPush(split, x & 0x2222222222222222); listPush(split, x & 0x4444444444444444); listPush(split, x & 0x8888888888888888);
+        }
+        p = p + 2;
     }
+    const hn10 = listGet(split, 0); const hn11 = listGet(split, 1); const hn12 = listGet(split, 2); const hn13 = listGet(split, 3);
+    const hh10 = listGet(split, 4); const hh11 = listGet(split, 5); const hh12 = listGet(split, 6); const hh13 = listGet(split, 7);
+    const hm10 = listGet(split, 8); const hm11 = listGet(split, 9); const hm12 = listGet(split, 10); const hm13 = listGet(split, 11);
+    const rl10 = listGet(split, 12); const rl11 = listGet(split, 13); const rl12 = listGet(split, 14); const rl13 = listGet(split, 15);
+    const rh10 = listGet(split, 16); const rh11 = listGet(split, 17); const rh12 = listGet(split, 18); const rh13 = listGet(split, 19);
+    const rm10 = listGet(split, 20); const rm11 = listGet(split, 21); const rm12 = listGet(split, 22); const rm13 = listGet(split, 23);
+    const hn20 = listGet(split, 24); const hn21 = listGet(split, 25); const hn22 = listGet(split, 26); const hn23 = listGet(split, 27);
+    const hh20 = listGet(split, 28); const hh21 = listGet(split, 29); const hh22 = listGet(split, 30); const hh23 = listGet(split, 31);
+    const hm20 = listGet(split, 32); const hm21 = listGet(split, 33); const hm22 = listGet(split, 34); const hm23 = listGet(split, 35);
+    const rl20 = listGet(split, 36); const rl21 = listGet(split, 37); const rl22 = listGet(split, 38); const rl23 = listGet(split, 39);
+    const rh20 = listGet(split, 40); const rh21 = listGet(split, 41); const rh22 = listGet(split, 42); const rh23 = listGet(split, 43);
+    const rm20 = listGet(split, 44); const rm21 = listGet(split, 45); const rm22 = listGet(split, 46); const rm23 = listGet(split, 47);
+    const hn30 = listGet(split, 48); const hn31 = listGet(split, 49); const hn32 = listGet(split, 50); const hn33 = listGet(split, 51);
+    const hh30 = listGet(split, 52); const hh31 = listGet(split, 53); const hh32 = listGet(split, 54); const hh33 = listGet(split, 55);
+    const hm30 = listGet(split, 56); const hm31 = listGet(split, 57); const hm32 = listGet(split, 58); const hm33 = listGet(split, 59);
+    const rl30 = listGet(split, 60); const rl31 = listGet(split, 61); const rl32 = listGet(split, 62); const rl33 = listGet(split, 63);
+    const rh30 = listGet(split, 64); const rh31 = listGet(split, 65); const rh32 = listGet(split, 66); const rh33 = listGet(split, 67);
+    const rm30 = listGet(split, 68); const rm31 = listGet(split, 69); const rm32 = listGet(split, 70); const rm33 = listGet(split, 71);
+    const hn40 = listGet(split, 72); const hn41 = listGet(split, 73); const hn42 = listGet(split, 74); const hn43 = listGet(split, 75);
+    const hh40 = listGet(split, 76); const hh41 = listGet(split, 77); const hh42 = listGet(split, 78); const hh43 = listGet(split, 79);
+    const hm40 = listGet(split, 80); const hm41 = listGet(split, 81); const hm42 = listGet(split, 82); const hm43 = listGet(split, 83);
+    const rl40 = listGet(split, 84); const rl41 = listGet(split, 85); const rl42 = listGet(split, 86); const rl43 = listGet(split, 87);
+    const rh40 = listGet(split, 88); const rh41 = listGet(split, 89); const rh42 = listGet(split, 90); const rh43 = listGet(split, 91);
+    const rm40 = listGet(split, 92); const rm41 = listGet(split, 93); const rm42 = listGet(split, 94); const rm43 = listGet(split, 95);
+    const lengths = bytesNew(16); const pad = bytesNew(16);
+    bytesSetBE<u64>(lengths, 0, (bytesLen(aad) as u64) << 3); bytesSetBE<u64>(lengths, 8, (length as u64) << 3);
+    let y0: u64 = 0; let y1: u64 = 0;
+    let b0: u64 = 0; let b1: u64 = 0; let b2: u64 = 0; let b3: u64 = 0; let b4: u64 = 0; let b5: u64 = 0; let b6: u64 = 0; let b7: u64 = 0;
+    let r0: u64 = 0; let r1: u64 = 0; let n0: u64 = 0; let n1: u64 = 0; let nm: u64 = 0; let rm: u64 = 0; let x0: u64 = 0; let x1: u64 = 0;
+    let x2: u64 = 0; let x3: u64 = 0; let nl0: u64 = 0; let nl1: u64 = 0; let nl2: u64 = 0; let nl3: u64 = 0; let nh0: u64 = 0; let nh1: u64 = 0;
+    let nh2: u64 = 0; let nh3: u64 = 0; let nm0: u64 = 0; let nm1: u64 = 0; let nm2: u64 = 0; let nm3: u64 = 0; let rl0: u64 = 0; let rl1: u64 = 0;
+    let rl2: u64 = 0; let rl3: u64 = 0; let rh0: u64 = 0; let rh1: u64 = 0; let rh2: u64 = 0; let rh3: u64 = 0; let rm0: u64 = 0; let rm1: u64 = 0;
+    let rm2: u64 = 0; let rm3: u64 = 0; let nl: u64 = 0; let nh: u64 = 0; let rl: u64 = 0; let rh: u64 = 0; let p0: u64 = 0; let p1: u64 = 0;
+    let p2: u64 = 0; let p3: u64 = 0;
+    let part = 0; let source = aad; let offset = 0; let end = 0; let block = pad; let from = 0;
+    while (part < 3) {
+        source = aad; offset = 0; end = bytesLen(aad);
+        if (part == 1) { source = data; offset = start; end = start + length; } else if (part == 2) { source = lengths; end = 16; }
+        while (end - offset >= 64) {
+            b0 = wrapAdd(bytesGetBE<u64>(source, offset) catch panic(BOUNDS), 0); b1 = wrapAdd(bytesGetBE<u64>(source, offset + 8) catch panic(BOUNDS), 0);
+            b2 = wrapAdd(bytesGetBE<u64>(source, offset + 16) catch panic(BOUNDS), 0); b3 = wrapAdd(bytesGetBE<u64>(source, offset + 24) catch panic(BOUNDS), 0);
+            b4 = wrapAdd(bytesGetBE<u64>(source, offset + 32) catch panic(BOUNDS), 0); b5 = wrapAdd(bytesGetBE<u64>(source, offset + 40) catch panic(BOUNDS), 0);
+            b6 = wrapAdd(bytesGetBE<u64>(source, offset + 48) catch panic(BOUNDS), 0); b7 = wrapAdd(bytesGetBE<u64>(source, offset + 56) catch panic(BOUNDS), 0);
+            // 读入的字经 wrapAdd(·, 0) 取得确定的数值类型，否则其后的运算都按通用值读写。
+            // 第 k 个分组（r0、r1 反射形式，n0、n1 自然形式，rm、nm 两字之和）乘 H^(4-k)，六种乘积按类累加到 nl、nh、nm、rl、rh、rm 的 0..3。
+            r0 = y0 ^ b0; r1 = y1 ^ b1; n0 = wrapAdd((r0 >> 1) & 0x5555555555555555, (r0 & 0x5555555555555555) << 1); n0 = wrapAdd((n0 >> 2) & 0x3333333333333333, (n0 & 0x3333333333333333) << 2);
+            n0 = wrapAdd((n0 >> 4) & 0x0f0f0f0f0f0f0f0f, (n0 & 0x0f0f0f0f0f0f0f0f) << 4); n0 = wrapAdd((n0 >> 8) & 0x00ff00ff00ff00ff, (n0 & 0x00ff00ff00ff00ff) << 8);
+            n0 = wrapAdd((n0 >> 16) & 0x0000ffff0000ffff, (n0 & 0x0000ffff0000ffff) << 16); n0 = wrapAdd(n0 >> 32, n0 << 32);
+            n1 = wrapAdd((r1 >> 1) & 0x5555555555555555, (r1 & 0x5555555555555555) << 1); n1 = wrapAdd((n1 >> 2) & 0x3333333333333333, (n1 & 0x3333333333333333) << 2);
+            n1 = wrapAdd((n1 >> 4) & 0x0f0f0f0f0f0f0f0f, (n1 & 0x0f0f0f0f0f0f0f0f) << 4); n1 = wrapAdd((n1 >> 8) & 0x00ff00ff00ff00ff, (n1 & 0x00ff00ff00ff00ff) << 8);
+            n1 = wrapAdd((n1 >> 16) & 0x0000ffff0000ffff, (n1 & 0x0000ffff0000ffff) << 16); n1 = wrapAdd(n1 >> 32, n1 << 32);
+            nm = n0 ^ n1; rm = r0 ^ r1; x0 = n0 & 0x1111111111111111; x1 = n0 & 0x2222222222222222;
+            x2 = n0 & 0x4444444444444444; x3 = n0 & 0x8888888888888888; nl0 = wrapMul(x0, hn40) ^ wrapMul(x1, hn43) ^ wrapMul(x2, hn42) ^ wrapMul(x3, hn41);
+            nl1 = wrapMul(x0, hn41) ^ wrapMul(x1, hn40) ^ wrapMul(x2, hn43) ^ wrapMul(x3, hn42); nl2 = wrapMul(x0, hn42) ^ wrapMul(x1, hn41) ^ wrapMul(x2, hn40) ^ wrapMul(x3, hn43);
+            nl3 = wrapMul(x0, hn43) ^ wrapMul(x1, hn42) ^ wrapMul(x2, hn41) ^ wrapMul(x3, hn40); x0 = n1 & 0x1111111111111111;
+            x1 = n1 & 0x2222222222222222; x2 = n1 & 0x4444444444444444; x3 = n1 & 0x8888888888888888; nh0 = wrapMul(x0, hh40) ^ wrapMul(x1, hh43) ^ wrapMul(x2, hh42) ^ wrapMul(x3, hh41);
+            nh1 = wrapMul(x0, hh41) ^ wrapMul(x1, hh40) ^ wrapMul(x2, hh43) ^ wrapMul(x3, hh42); nh2 = wrapMul(x0, hh42) ^ wrapMul(x1, hh41) ^ wrapMul(x2, hh40) ^ wrapMul(x3, hh43);
+            nh3 = wrapMul(x0, hh43) ^ wrapMul(x1, hh42) ^ wrapMul(x2, hh41) ^ wrapMul(x3, hh40); x0 = nm & 0x1111111111111111;
+            x1 = nm & 0x2222222222222222; x2 = nm & 0x4444444444444444; x3 = nm & 0x8888888888888888; nm0 = wrapMul(x0, hm40) ^ wrapMul(x1, hm43) ^ wrapMul(x2, hm42) ^ wrapMul(x3, hm41);
+            nm1 = wrapMul(x0, hm41) ^ wrapMul(x1, hm40) ^ wrapMul(x2, hm43) ^ wrapMul(x3, hm42); nm2 = wrapMul(x0, hm42) ^ wrapMul(x1, hm41) ^ wrapMul(x2, hm40) ^ wrapMul(x3, hm43);
+            nm3 = wrapMul(x0, hm43) ^ wrapMul(x1, hm42) ^ wrapMul(x2, hm41) ^ wrapMul(x3, hm40); x0 = r0 & 0x1111111111111111;
+            x1 = r0 & 0x2222222222222222; x2 = r0 & 0x4444444444444444; x3 = r0 & 0x8888888888888888; rl0 = wrapMul(x0, rl40) ^ wrapMul(x1, rl43) ^ wrapMul(x2, rl42) ^ wrapMul(x3, rl41);
+            rl1 = wrapMul(x0, rl41) ^ wrapMul(x1, rl40) ^ wrapMul(x2, rl43) ^ wrapMul(x3, rl42); rl2 = wrapMul(x0, rl42) ^ wrapMul(x1, rl41) ^ wrapMul(x2, rl40) ^ wrapMul(x3, rl43);
+            rl3 = wrapMul(x0, rl43) ^ wrapMul(x1, rl42) ^ wrapMul(x2, rl41) ^ wrapMul(x3, rl40); x0 = r1 & 0x1111111111111111;
+            x1 = r1 & 0x2222222222222222; x2 = r1 & 0x4444444444444444; x3 = r1 & 0x8888888888888888; rh0 = wrapMul(x0, rh40) ^ wrapMul(x1, rh43) ^ wrapMul(x2, rh42) ^ wrapMul(x3, rh41);
+            rh1 = wrapMul(x0, rh41) ^ wrapMul(x1, rh40) ^ wrapMul(x2, rh43) ^ wrapMul(x3, rh42); rh2 = wrapMul(x0, rh42) ^ wrapMul(x1, rh41) ^ wrapMul(x2, rh40) ^ wrapMul(x3, rh43);
+            rh3 = wrapMul(x0, rh43) ^ wrapMul(x1, rh42) ^ wrapMul(x2, rh41) ^ wrapMul(x3, rh40); x0 = rm & 0x1111111111111111;
+            x1 = rm & 0x2222222222222222; x2 = rm & 0x4444444444444444; x3 = rm & 0x8888888888888888; rm0 = wrapMul(x0, rm40) ^ wrapMul(x1, rm43) ^ wrapMul(x2, rm42) ^ wrapMul(x3, rm41);
+            rm1 = wrapMul(x0, rm41) ^ wrapMul(x1, rm40) ^ wrapMul(x2, rm43) ^ wrapMul(x3, rm42); rm2 = wrapMul(x0, rm42) ^ wrapMul(x1, rm41) ^ wrapMul(x2, rm40) ^ wrapMul(x3, rm43);
+            rm3 = wrapMul(x0, rm43) ^ wrapMul(x1, rm42) ^ wrapMul(x2, rm41) ^ wrapMul(x3, rm40); r0 = b2; r1 = b3; n0 = wrapAdd((r0 >> 1) & 0x5555555555555555, (r0 & 0x5555555555555555) << 1);
+            n0 = wrapAdd((n0 >> 2) & 0x3333333333333333, (n0 & 0x3333333333333333) << 2); n0 = wrapAdd((n0 >> 4) & 0x0f0f0f0f0f0f0f0f, (n0 & 0x0f0f0f0f0f0f0f0f) << 4);
+            n0 = wrapAdd((n0 >> 8) & 0x00ff00ff00ff00ff, (n0 & 0x00ff00ff00ff00ff) << 8); n0 = wrapAdd((n0 >> 16) & 0x0000ffff0000ffff, (n0 & 0x0000ffff0000ffff) << 16);
+            n0 = wrapAdd(n0 >> 32, n0 << 32); n1 = wrapAdd((r1 >> 1) & 0x5555555555555555, (r1 & 0x5555555555555555) << 1);
+            n1 = wrapAdd((n1 >> 2) & 0x3333333333333333, (n1 & 0x3333333333333333) << 2); n1 = wrapAdd((n1 >> 4) & 0x0f0f0f0f0f0f0f0f, (n1 & 0x0f0f0f0f0f0f0f0f) << 4);
+            n1 = wrapAdd((n1 >> 8) & 0x00ff00ff00ff00ff, (n1 & 0x00ff00ff00ff00ff) << 8); n1 = wrapAdd((n1 >> 16) & 0x0000ffff0000ffff, (n1 & 0x0000ffff0000ffff) << 16);
+            n1 = wrapAdd(n1 >> 32, n1 << 32); nm = n0 ^ n1; rm = r0 ^ r1; x0 = n0 & 0x1111111111111111;
+            x1 = n0 & 0x2222222222222222; x2 = n0 & 0x4444444444444444; x3 = n0 & 0x8888888888888888; nl0 = nl0 ^ wrapMul(x0, hn30) ^ wrapMul(x1, hn33) ^ wrapMul(x2, hn32) ^ wrapMul(x3, hn31);
+            nl1 = nl1 ^ wrapMul(x0, hn31) ^ wrapMul(x1, hn30) ^ wrapMul(x2, hn33) ^ wrapMul(x3, hn32); nl2 = nl2 ^ wrapMul(x0, hn32) ^ wrapMul(x1, hn31) ^ wrapMul(x2, hn30) ^ wrapMul(x3, hn33);
+            nl3 = nl3 ^ wrapMul(x0, hn33) ^ wrapMul(x1, hn32) ^ wrapMul(x2, hn31) ^ wrapMul(x3, hn30); x0 = n1 & 0x1111111111111111;
+            x1 = n1 & 0x2222222222222222; x2 = n1 & 0x4444444444444444; x3 = n1 & 0x8888888888888888; nh0 = nh0 ^ wrapMul(x0, hh30) ^ wrapMul(x1, hh33) ^ wrapMul(x2, hh32) ^ wrapMul(x3, hh31);
+            nh1 = nh1 ^ wrapMul(x0, hh31) ^ wrapMul(x1, hh30) ^ wrapMul(x2, hh33) ^ wrapMul(x3, hh32); nh2 = nh2 ^ wrapMul(x0, hh32) ^ wrapMul(x1, hh31) ^ wrapMul(x2, hh30) ^ wrapMul(x3, hh33);
+            nh3 = nh3 ^ wrapMul(x0, hh33) ^ wrapMul(x1, hh32) ^ wrapMul(x2, hh31) ^ wrapMul(x3, hh30); x0 = nm & 0x1111111111111111;
+            x1 = nm & 0x2222222222222222; x2 = nm & 0x4444444444444444; x3 = nm & 0x8888888888888888; nm0 = nm0 ^ wrapMul(x0, hm30) ^ wrapMul(x1, hm33) ^ wrapMul(x2, hm32) ^ wrapMul(x3, hm31);
+            nm1 = nm1 ^ wrapMul(x0, hm31) ^ wrapMul(x1, hm30) ^ wrapMul(x2, hm33) ^ wrapMul(x3, hm32); nm2 = nm2 ^ wrapMul(x0, hm32) ^ wrapMul(x1, hm31) ^ wrapMul(x2, hm30) ^ wrapMul(x3, hm33);
+            nm3 = nm3 ^ wrapMul(x0, hm33) ^ wrapMul(x1, hm32) ^ wrapMul(x2, hm31) ^ wrapMul(x3, hm30); x0 = r0 & 0x1111111111111111;
+            x1 = r0 & 0x2222222222222222; x2 = r0 & 0x4444444444444444; x3 = r0 & 0x8888888888888888; rl0 = rl0 ^ wrapMul(x0, rl30) ^ wrapMul(x1, rl33) ^ wrapMul(x2, rl32) ^ wrapMul(x3, rl31);
+            rl1 = rl1 ^ wrapMul(x0, rl31) ^ wrapMul(x1, rl30) ^ wrapMul(x2, rl33) ^ wrapMul(x3, rl32); rl2 = rl2 ^ wrapMul(x0, rl32) ^ wrapMul(x1, rl31) ^ wrapMul(x2, rl30) ^ wrapMul(x3, rl33);
+            rl3 = rl3 ^ wrapMul(x0, rl33) ^ wrapMul(x1, rl32) ^ wrapMul(x2, rl31) ^ wrapMul(x3, rl30); x0 = r1 & 0x1111111111111111;
+            x1 = r1 & 0x2222222222222222; x2 = r1 & 0x4444444444444444; x3 = r1 & 0x8888888888888888; rh0 = rh0 ^ wrapMul(x0, rh30) ^ wrapMul(x1, rh33) ^ wrapMul(x2, rh32) ^ wrapMul(x3, rh31);
+            rh1 = rh1 ^ wrapMul(x0, rh31) ^ wrapMul(x1, rh30) ^ wrapMul(x2, rh33) ^ wrapMul(x3, rh32); rh2 = rh2 ^ wrapMul(x0, rh32) ^ wrapMul(x1, rh31) ^ wrapMul(x2, rh30) ^ wrapMul(x3, rh33);
+            rh3 = rh3 ^ wrapMul(x0, rh33) ^ wrapMul(x1, rh32) ^ wrapMul(x2, rh31) ^ wrapMul(x3, rh30); x0 = rm & 0x1111111111111111;
+            x1 = rm & 0x2222222222222222; x2 = rm & 0x4444444444444444; x3 = rm & 0x8888888888888888; rm0 = rm0 ^ wrapMul(x0, rm30) ^ wrapMul(x1, rm33) ^ wrapMul(x2, rm32) ^ wrapMul(x3, rm31);
+            rm1 = rm1 ^ wrapMul(x0, rm31) ^ wrapMul(x1, rm30) ^ wrapMul(x2, rm33) ^ wrapMul(x3, rm32); rm2 = rm2 ^ wrapMul(x0, rm32) ^ wrapMul(x1, rm31) ^ wrapMul(x2, rm30) ^ wrapMul(x3, rm33);
+            rm3 = rm3 ^ wrapMul(x0, rm33) ^ wrapMul(x1, rm32) ^ wrapMul(x2, rm31) ^ wrapMul(x3, rm30); r0 = b4; r1 = b5; n0 = wrapAdd((r0 >> 1) & 0x5555555555555555, (r0 & 0x5555555555555555) << 1);
+            n0 = wrapAdd((n0 >> 2) & 0x3333333333333333, (n0 & 0x3333333333333333) << 2); n0 = wrapAdd((n0 >> 4) & 0x0f0f0f0f0f0f0f0f, (n0 & 0x0f0f0f0f0f0f0f0f) << 4);
+            n0 = wrapAdd((n0 >> 8) & 0x00ff00ff00ff00ff, (n0 & 0x00ff00ff00ff00ff) << 8); n0 = wrapAdd((n0 >> 16) & 0x0000ffff0000ffff, (n0 & 0x0000ffff0000ffff) << 16);
+            n0 = wrapAdd(n0 >> 32, n0 << 32); n1 = wrapAdd((r1 >> 1) & 0x5555555555555555, (r1 & 0x5555555555555555) << 1);
+            n1 = wrapAdd((n1 >> 2) & 0x3333333333333333, (n1 & 0x3333333333333333) << 2); n1 = wrapAdd((n1 >> 4) & 0x0f0f0f0f0f0f0f0f, (n1 & 0x0f0f0f0f0f0f0f0f) << 4);
+            n1 = wrapAdd((n1 >> 8) & 0x00ff00ff00ff00ff, (n1 & 0x00ff00ff00ff00ff) << 8); n1 = wrapAdd((n1 >> 16) & 0x0000ffff0000ffff, (n1 & 0x0000ffff0000ffff) << 16);
+            n1 = wrapAdd(n1 >> 32, n1 << 32); nm = n0 ^ n1; rm = r0 ^ r1; x0 = n0 & 0x1111111111111111;
+            x1 = n0 & 0x2222222222222222; x2 = n0 & 0x4444444444444444; x3 = n0 & 0x8888888888888888; nl0 = nl0 ^ wrapMul(x0, hn20) ^ wrapMul(x1, hn23) ^ wrapMul(x2, hn22) ^ wrapMul(x3, hn21);
+            nl1 = nl1 ^ wrapMul(x0, hn21) ^ wrapMul(x1, hn20) ^ wrapMul(x2, hn23) ^ wrapMul(x3, hn22); nl2 = nl2 ^ wrapMul(x0, hn22) ^ wrapMul(x1, hn21) ^ wrapMul(x2, hn20) ^ wrapMul(x3, hn23);
+            nl3 = nl3 ^ wrapMul(x0, hn23) ^ wrapMul(x1, hn22) ^ wrapMul(x2, hn21) ^ wrapMul(x3, hn20); x0 = n1 & 0x1111111111111111;
+            x1 = n1 & 0x2222222222222222; x2 = n1 & 0x4444444444444444; x3 = n1 & 0x8888888888888888; nh0 = nh0 ^ wrapMul(x0, hh20) ^ wrapMul(x1, hh23) ^ wrapMul(x2, hh22) ^ wrapMul(x3, hh21);
+            nh1 = nh1 ^ wrapMul(x0, hh21) ^ wrapMul(x1, hh20) ^ wrapMul(x2, hh23) ^ wrapMul(x3, hh22); nh2 = nh2 ^ wrapMul(x0, hh22) ^ wrapMul(x1, hh21) ^ wrapMul(x2, hh20) ^ wrapMul(x3, hh23);
+            nh3 = nh3 ^ wrapMul(x0, hh23) ^ wrapMul(x1, hh22) ^ wrapMul(x2, hh21) ^ wrapMul(x3, hh20); x0 = nm & 0x1111111111111111;
+            x1 = nm & 0x2222222222222222; x2 = nm & 0x4444444444444444; x3 = nm & 0x8888888888888888; nm0 = nm0 ^ wrapMul(x0, hm20) ^ wrapMul(x1, hm23) ^ wrapMul(x2, hm22) ^ wrapMul(x3, hm21);
+            nm1 = nm1 ^ wrapMul(x0, hm21) ^ wrapMul(x1, hm20) ^ wrapMul(x2, hm23) ^ wrapMul(x3, hm22); nm2 = nm2 ^ wrapMul(x0, hm22) ^ wrapMul(x1, hm21) ^ wrapMul(x2, hm20) ^ wrapMul(x3, hm23);
+            nm3 = nm3 ^ wrapMul(x0, hm23) ^ wrapMul(x1, hm22) ^ wrapMul(x2, hm21) ^ wrapMul(x3, hm20); x0 = r0 & 0x1111111111111111;
+            x1 = r0 & 0x2222222222222222; x2 = r0 & 0x4444444444444444; x3 = r0 & 0x8888888888888888; rl0 = rl0 ^ wrapMul(x0, rl20) ^ wrapMul(x1, rl23) ^ wrapMul(x2, rl22) ^ wrapMul(x3, rl21);
+            rl1 = rl1 ^ wrapMul(x0, rl21) ^ wrapMul(x1, rl20) ^ wrapMul(x2, rl23) ^ wrapMul(x3, rl22); rl2 = rl2 ^ wrapMul(x0, rl22) ^ wrapMul(x1, rl21) ^ wrapMul(x2, rl20) ^ wrapMul(x3, rl23);
+            rl3 = rl3 ^ wrapMul(x0, rl23) ^ wrapMul(x1, rl22) ^ wrapMul(x2, rl21) ^ wrapMul(x3, rl20); x0 = r1 & 0x1111111111111111;
+            x1 = r1 & 0x2222222222222222; x2 = r1 & 0x4444444444444444; x3 = r1 & 0x8888888888888888; rh0 = rh0 ^ wrapMul(x0, rh20) ^ wrapMul(x1, rh23) ^ wrapMul(x2, rh22) ^ wrapMul(x3, rh21);
+            rh1 = rh1 ^ wrapMul(x0, rh21) ^ wrapMul(x1, rh20) ^ wrapMul(x2, rh23) ^ wrapMul(x3, rh22); rh2 = rh2 ^ wrapMul(x0, rh22) ^ wrapMul(x1, rh21) ^ wrapMul(x2, rh20) ^ wrapMul(x3, rh23);
+            rh3 = rh3 ^ wrapMul(x0, rh23) ^ wrapMul(x1, rh22) ^ wrapMul(x2, rh21) ^ wrapMul(x3, rh20); x0 = rm & 0x1111111111111111;
+            x1 = rm & 0x2222222222222222; x2 = rm & 0x4444444444444444; x3 = rm & 0x8888888888888888; rm0 = rm0 ^ wrapMul(x0, rm20) ^ wrapMul(x1, rm23) ^ wrapMul(x2, rm22) ^ wrapMul(x3, rm21);
+            rm1 = rm1 ^ wrapMul(x0, rm21) ^ wrapMul(x1, rm20) ^ wrapMul(x2, rm23) ^ wrapMul(x3, rm22); rm2 = rm2 ^ wrapMul(x0, rm22) ^ wrapMul(x1, rm21) ^ wrapMul(x2, rm20) ^ wrapMul(x3, rm23);
+            rm3 = rm3 ^ wrapMul(x0, rm23) ^ wrapMul(x1, rm22) ^ wrapMul(x2, rm21) ^ wrapMul(x3, rm20); r0 = b6; r1 = b7; n0 = wrapAdd((r0 >> 1) & 0x5555555555555555, (r0 & 0x5555555555555555) << 1);
+            n0 = wrapAdd((n0 >> 2) & 0x3333333333333333, (n0 & 0x3333333333333333) << 2); n0 = wrapAdd((n0 >> 4) & 0x0f0f0f0f0f0f0f0f, (n0 & 0x0f0f0f0f0f0f0f0f) << 4);
+            n0 = wrapAdd((n0 >> 8) & 0x00ff00ff00ff00ff, (n0 & 0x00ff00ff00ff00ff) << 8); n0 = wrapAdd((n0 >> 16) & 0x0000ffff0000ffff, (n0 & 0x0000ffff0000ffff) << 16);
+            n0 = wrapAdd(n0 >> 32, n0 << 32); n1 = wrapAdd((r1 >> 1) & 0x5555555555555555, (r1 & 0x5555555555555555) << 1);
+            n1 = wrapAdd((n1 >> 2) & 0x3333333333333333, (n1 & 0x3333333333333333) << 2); n1 = wrapAdd((n1 >> 4) & 0x0f0f0f0f0f0f0f0f, (n1 & 0x0f0f0f0f0f0f0f0f) << 4);
+            n1 = wrapAdd((n1 >> 8) & 0x00ff00ff00ff00ff, (n1 & 0x00ff00ff00ff00ff) << 8); n1 = wrapAdd((n1 >> 16) & 0x0000ffff0000ffff, (n1 & 0x0000ffff0000ffff) << 16);
+            n1 = wrapAdd(n1 >> 32, n1 << 32); nm = n0 ^ n1; rm = r0 ^ r1; x0 = n0 & 0x1111111111111111;
+            x1 = n0 & 0x2222222222222222; x2 = n0 & 0x4444444444444444; x3 = n0 & 0x8888888888888888; nl0 = nl0 ^ wrapMul(x0, hn10) ^ wrapMul(x1, hn13) ^ wrapMul(x2, hn12) ^ wrapMul(x3, hn11);
+            nl1 = nl1 ^ wrapMul(x0, hn11) ^ wrapMul(x1, hn10) ^ wrapMul(x2, hn13) ^ wrapMul(x3, hn12); nl2 = nl2 ^ wrapMul(x0, hn12) ^ wrapMul(x1, hn11) ^ wrapMul(x2, hn10) ^ wrapMul(x3, hn13);
+            nl3 = nl3 ^ wrapMul(x0, hn13) ^ wrapMul(x1, hn12) ^ wrapMul(x2, hn11) ^ wrapMul(x3, hn10); x0 = n1 & 0x1111111111111111;
+            x1 = n1 & 0x2222222222222222; x2 = n1 & 0x4444444444444444; x3 = n1 & 0x8888888888888888; nh0 = nh0 ^ wrapMul(x0, hh10) ^ wrapMul(x1, hh13) ^ wrapMul(x2, hh12) ^ wrapMul(x3, hh11);
+            nh1 = nh1 ^ wrapMul(x0, hh11) ^ wrapMul(x1, hh10) ^ wrapMul(x2, hh13) ^ wrapMul(x3, hh12); nh2 = nh2 ^ wrapMul(x0, hh12) ^ wrapMul(x1, hh11) ^ wrapMul(x2, hh10) ^ wrapMul(x3, hh13);
+            nh3 = nh3 ^ wrapMul(x0, hh13) ^ wrapMul(x1, hh12) ^ wrapMul(x2, hh11) ^ wrapMul(x3, hh10); x0 = nm & 0x1111111111111111;
+            x1 = nm & 0x2222222222222222; x2 = nm & 0x4444444444444444; x3 = nm & 0x8888888888888888; nm0 = nm0 ^ wrapMul(x0, hm10) ^ wrapMul(x1, hm13) ^ wrapMul(x2, hm12) ^ wrapMul(x3, hm11);
+            nm1 = nm1 ^ wrapMul(x0, hm11) ^ wrapMul(x1, hm10) ^ wrapMul(x2, hm13) ^ wrapMul(x3, hm12); nm2 = nm2 ^ wrapMul(x0, hm12) ^ wrapMul(x1, hm11) ^ wrapMul(x2, hm10) ^ wrapMul(x3, hm13);
+            nm3 = nm3 ^ wrapMul(x0, hm13) ^ wrapMul(x1, hm12) ^ wrapMul(x2, hm11) ^ wrapMul(x3, hm10); x0 = r0 & 0x1111111111111111;
+            x1 = r0 & 0x2222222222222222; x2 = r0 & 0x4444444444444444; x3 = r0 & 0x8888888888888888; rl0 = rl0 ^ wrapMul(x0, rl10) ^ wrapMul(x1, rl13) ^ wrapMul(x2, rl12) ^ wrapMul(x3, rl11);
+            rl1 = rl1 ^ wrapMul(x0, rl11) ^ wrapMul(x1, rl10) ^ wrapMul(x2, rl13) ^ wrapMul(x3, rl12); rl2 = rl2 ^ wrapMul(x0, rl12) ^ wrapMul(x1, rl11) ^ wrapMul(x2, rl10) ^ wrapMul(x3, rl13);
+            rl3 = rl3 ^ wrapMul(x0, rl13) ^ wrapMul(x1, rl12) ^ wrapMul(x2, rl11) ^ wrapMul(x3, rl10); x0 = r1 & 0x1111111111111111;
+            x1 = r1 & 0x2222222222222222; x2 = r1 & 0x4444444444444444; x3 = r1 & 0x8888888888888888; rh0 = rh0 ^ wrapMul(x0, rh10) ^ wrapMul(x1, rh13) ^ wrapMul(x2, rh12) ^ wrapMul(x3, rh11);
+            rh1 = rh1 ^ wrapMul(x0, rh11) ^ wrapMul(x1, rh10) ^ wrapMul(x2, rh13) ^ wrapMul(x3, rh12); rh2 = rh2 ^ wrapMul(x0, rh12) ^ wrapMul(x1, rh11) ^ wrapMul(x2, rh10) ^ wrapMul(x3, rh13);
+            rh3 = rh3 ^ wrapMul(x0, rh13) ^ wrapMul(x1, rh12) ^ wrapMul(x2, rh11) ^ wrapMul(x3, rh10); x0 = rm & 0x1111111111111111;
+            x1 = rm & 0x2222222222222222; x2 = rm & 0x4444444444444444; x3 = rm & 0x8888888888888888; rm0 = rm0 ^ wrapMul(x0, rm10) ^ wrapMul(x1, rm13) ^ wrapMul(x2, rm12) ^ wrapMul(x3, rm11);
+            rm1 = rm1 ^ wrapMul(x0, rm11) ^ wrapMul(x1, rm10) ^ wrapMul(x2, rm13) ^ wrapMul(x3, rm12); rm2 = rm2 ^ wrapMul(x0, rm12) ^ wrapMul(x1, rm11) ^ wrapMul(x2, rm10) ^ wrapMul(x3, rm13);
+            rm3 = rm3 ^ wrapMul(x0, rm13) ^ wrapMul(x1, rm12) ^ wrapMul(x2, rm11) ^ wrapMul(x3, rm10); nl = wrapAdd(wrapAdd(nl0 & 0x1111111111111111, nl1 & 0x2222222222222222), wrapAdd(nl2 & 0x4444444444444444, nl3 & 0x8888888888888888));
+            nh = wrapAdd(wrapAdd(nh0 & 0x1111111111111111, nh1 & 0x2222222222222222), wrapAdd(nh2 & 0x4444444444444444, nh3 & 0x8888888888888888));
+            nm = wrapAdd(wrapAdd(nm0 & 0x1111111111111111, nm1 & 0x2222222222222222), wrapAdd(nm2 & 0x4444444444444444, nm3 & 0x8888888888888888));
+            rl = wrapAdd(wrapAdd(rl0 & 0x1111111111111111, rl1 & 0x2222222222222222), wrapAdd(rl2 & 0x4444444444444444, rl3 & 0x8888888888888888));
+            rh = wrapAdd(wrapAdd(rh0 & 0x1111111111111111, rh1 & 0x2222222222222222), wrapAdd(rh2 & 0x4444444444444444, rh3 & 0x8888888888888888));
+            rm = wrapAdd(wrapAdd(rm0 & 0x1111111111111111, rm1 & 0x2222222222222222), wrapAdd(rm2 & 0x4444444444444444, rm3 & 0x8888888888888888));
+            p0 = wrapAdd((nl >> 1) & 0x5555555555555555, (nl & 0x5555555555555555) << 1); p0 = wrapAdd((p0 >> 2) & 0x3333333333333333, (p0 & 0x3333333333333333) << 2);
+            p0 = wrapAdd((p0 >> 4) & 0x0f0f0f0f0f0f0f0f, (p0 & 0x0f0f0f0f0f0f0f0f) << 4); p0 = wrapAdd((p0 >> 8) & 0x00ff00ff00ff00ff, (p0 & 0x00ff00ff00ff00ff) << 8);
+            p0 = wrapAdd((p0 >> 16) & 0x0000ffff0000ffff, (p0 & 0x0000ffff0000ffff) << 16); p0 = wrapAdd(p0 >> 32, p0 << 32);
+            x0 = nm ^ nl ^ nh; p1 = wrapAdd((x0 >> 1) & 0x5555555555555555, (x0 & 0x5555555555555555) << 1); p1 = wrapAdd((p1 >> 2) & 0x3333333333333333, (p1 & 0x3333333333333333) << 2);
+            p1 = wrapAdd((p1 >> 4) & 0x0f0f0f0f0f0f0f0f, (p1 & 0x0f0f0f0f0f0f0f0f) << 4); p1 = wrapAdd((p1 >> 8) & 0x00ff00ff00ff00ff, (p1 & 0x00ff00ff00ff00ff) << 8);
+            p1 = wrapAdd((p1 >> 16) & 0x0000ffff0000ffff, (p1 & 0x0000ffff0000ffff) << 16); p1 = wrapAdd(p1 >> 32, p1 << 32);
+            p1 = p1 ^ (rl << 1); p2 = wrapAdd((nh >> 1) & 0x5555555555555555, (nh & 0x5555555555555555) << 1); p2 = wrapAdd((p2 >> 2) & 0x3333333333333333, (p2 & 0x3333333333333333) << 2);
+            p2 = wrapAdd((p2 >> 4) & 0x0f0f0f0f0f0f0f0f, (p2 & 0x0f0f0f0f0f0f0f0f) << 4); p2 = wrapAdd((p2 >> 8) & 0x00ff00ff00ff00ff, (p2 & 0x00ff00ff00ff00ff) << 8);
+            p2 = wrapAdd((p2 >> 16) & 0x0000ffff0000ffff, (p2 & 0x0000ffff0000ffff) << 16); p2 = wrapAdd(p2 >> 32, p2 << 32);
+            p2 = p2 ^ ((rm ^ rl ^ rh) << 1); p3 = rh << 1; x0 = (p3 << 63) ^ (p3 << 62) ^ (p3 << 57); y0 = p0 ^ p2 ^ (p2 >> 1) ^ (p2 >> 2) ^ (p2 >> 7) ^ x0 ^ (x0 >> 1) ^ (x0 >> 2) ^ (x0 >> 7);
+            y1 = p1 ^ p3 ^ (p3 >> 1) ^ (p2 << 63) ^ (p3 >> 2) ^ (p2 << 62) ^ (p3 >> 7) ^ (p2 << 57);
+            offset = offset + 64;
+        }
+        while (offset < end) {
+            block = source; from = offset;
+            if (end - offset < 16) { bytesFill(pad, 0, 16, 0); bytesCopy(pad, 0, source, offset, end - offset); block = pad; from = 0; }
+            gfMul(y0 ^ (bytesGetBE<u64>(block, from) catch panic(BOUNDS)), y1 ^ (bytesGetBE<u64>(block, from + 8) catch panic(BOUNDS)), h10, h11, pw);
+            y0 = listGet(pw, 0); y1 = listGet(pw, 1);
+            offset = offset + 16;
+        }
+        part = part + 1;
+    }
+    const out = bytesNew(16); bytesSetBE<u64>(out, 0, y0); bytesSetBE<u64>(out, 8, y1);
+    wipeBytes(pad); listSet(pw, 0, 0); listSet(pw, 1, 0); p = 0;
+    while (p < 8) { listSet(powers, p, 0); p = p + 1; }
+    p = 0;
+    while (p < listLen(split)) { listSet(split, p, 0); p = p + 1; }
     return out;
 }
 
-function putWord(data: Bytes, offset: int, value: int): void {
-    let i = 0;
-    while (i < 4) { bytesSet(data, offset + i, (value >> ((3 - i) * 8)) & 255); i = i + 1; }
-}
-
-function update(h: Ref<GHash>, x0: int, x1: int, x2: int, x3: int): void {
-    const w0 = x0 ^ h.y0; const w1 = x1 ^ h.y1; const w2 = x2 ^ h.y2; const w3 = x3 ^ h.y3;
-    let v0 = h.h0; let v1 = h.h1; let v2 = h.h2; let v3 = h.h3;
-    let z0 = 0; let z1 = 0; let z2 = 0; let z3 = 0;
-    let i = 0;
-    while (i < 128) {
-        let w = w0;
-        if (i >= 96) { w = w3; } else if (i >= 64) { w = w2; } else if (i >= 32) { w = w1; }
-        const mask = -((w >> (31 - i % 32)) & 1);
-        z0 = z0 ^ (v0 & mask); z1 = z1 ^ (v1 & mask); z2 = z2 ^ (v2 & mask); z3 = z3 ^ (v3 & mask);
-        const low = v3 & 1;
-        v3 = (v3 >> 1) | ((v2 & 1) << 31);
-        v2 = (v2 >> 1) | ((v1 & 1) << 31);
-        v1 = (v1 >> 1) | ((v0 & 1) << 31);
-        v0 = (v0 >> 1) ^ (3774873600 & -low);
-        i = i + 1;
-    }
-    h.y0 = z0; h.y1 = z1; h.y2 = z2; h.y3 = z3;
-}
-
-function consume(h: Ref<GHash>, data: Bytes): void {
-    let offset = 0;
-    const end = bytesLen(data);
-    while (offset < end) {
-        update(h, word(data, offset, end), word(data, offset + 4, end), word(data, offset + 8, end), word(data, offset + 12, end));
-        offset = offset + 16;
-    }
-}
-
-function tag(schedule: Bytes, nonce: Bytes, aad: Bytes, ciphertext: Bytes): Bytes {
-    const subkey = aes128Block(schedule, bytesNew(16));
-    const h = new GHash { h0: word(subkey, 0, 16), h1: word(subkey, 4, 16), h2: word(subkey, 8, 16), h3: word(subkey, 12, 16),
-        y0: 0, y1: 0, y2: 0, y3: 0 };
+// 返回 16 字节标签。mask 是加密 nonce 接计数器 1 所得的 16 字节，位于 masked[at..at+16)。
+function tag(rk: List<u64>, aad: Bytes, data: Bytes, start: int, length: int, masked: Bytes, at: int): Bytes {
+    const subkey = bytesNew(16); aesCtr(rk, bytesNew(16), subkey, 0, 16);
+    const out = ghash(subkey, aad, data, start, length);
     wipeBytes(subkey);
-    consume(h, aad); consume(h, ciphertext);
-    const a = bytesLen(aad); const c = bytesLen(ciphertext);
-    update(h, a / 536870912, (a % 536870912) * 8, c / 536870912, (c % 536870912) * 8);
-    const initial = bytesNew(16);
-    bytesCopy(initial, 0, nonce, 0, 12); bytesSet(initial, 15, 1);
-    const out = aes128Block(schedule, initial);
-    const hash = bytesNew(16);
-    putWord(hash, 0, h.y0); putWord(hash, 4, h.y1); putWord(hash, 8, h.y2); putWord(hash, 12, h.y3);
-    let i = 0;
-    while (i < 16) { bytesSet(out, i, at(out, i) ^ at(hash, i)); i = i + 1; }
-    h.h0 = 0; h.h1 = 0; h.h2 = 0; h.h3 = 0; wipeBytes(hash);
+    bytesSetLE<u64>(out, 0, (bytesGetLE<u64>(out, 0) catch panic(BOUNDS)) ^ (bytesGetLE<u64>(masked, at) catch panic(BOUNDS)));
+    bytesSetLE<u64>(out, 8, (bytesGetLE<u64>(out, 8) catch panic(BOUNDS)) ^ (bytesGetLE<u64>(masked, at + 8) catch panic(BOUNDS)));
     return out;
 }
 
-function crypt(schedule: Bytes, nonce: Bytes, data: Bytes): Bytes {
-    const out = bytesNew(bytesLen(data));
-    const counter = bytesNew(16);
-    bytesCopy(counter, 0, nonce, 0, 12);
-    let index = 2; let offset = 0;
-    while (offset < bytesLen(data)) {
-        putWord(counter, 12, index);
-        const stream = aes128Block(schedule, counter);
-        let n = bytesLen(data) - offset;
-        if (n > 16) { n = 16; }
-        let i = 0;
-        while (i < n) { bytesSet(out, offset + i, at(data, offset + i) ^ at(stream, i)); i = i + 1; }
-        wipeBytes(stream);
-        offset = offset + n; index = index + 1;
-    }
-    return out;
+// nonce 接大端的 32 位计数器。
+function counterBlock(nonce: Bytes, counter: int): Bytes {
+    const out = bytesNew(16); bytesCopy(out, 0, nonce, 0, 12); bytesSet(out, 15, counter); return out;
 }
-
 function valid(key: Bytes, nonce: Bytes, aad: Bytes, length: int): void | Error {
     if (bytesLen(key) != 16 || bytesLen(nonce) != 12) { return err("gcm: requires 16-byte key and 12-byte nonce"); }
     if (length < 0 || length > 68719476704 || bytesLen(aad) > 2305843009213693951) { return err("gcm: input exceeds GCM length limit"); }
@@ -94,24 +260,30 @@ function valid(key: Bytes, nonce: Bytes, aad: Bytes, length: int): void | Error 
 }
 
 export function aes128GcmSeal(key: Bytes, nonce: Bytes, aad: Bytes, plaintext: Bytes): Bytes | Error {
-    valid(key, nonce, aad, bytesLen(plaintext))?;
-    const schedule = aes128Expand(key);
-    const ciphertext = crypt(schedule, nonce, plaintext);
-    bytesAppend(ciphertext, tag(schedule, nonce, aad, ciphertext));
-    wipeBytes(schedule);
-    return ciphertext;
+    const length = bytesLen(plaintext);
+    valid(key, nonce, aad, length)?;
+    const rk = aes128Schedule(key);
+    // 计数器从 1 起连续加密：前 16 字节（全零）得到标签掩码，其后是密文。
+    const work = bytesNew(length + 16); bytesCopy(work, 16, plaintext, 0, length);
+    aesCtr(rk, counterBlock(nonce, 1), work, 0, length + 16);
+    const mac = tag(rk, aad, work, 16, length, work, 0);
+    aesWipe(rk);
+    bytesCopy(work, 0, work, 16, length); bytesCopy(work, length, mac, 0, 16);
+    return work;
 }
 
 // 认证失败只交出 Error，不分配或返回明文缓冲。
 export function aes128GcmOpen(key: Bytes, nonce: Bytes, aad: Bytes, sealed: Bytes): Bytes | Error {
     const length = bytesLen(sealed) - 16;
     valid(key, nonce, aad, length)?;
-    const schedule = aes128Expand(key);
-    const ciphertext = bytesSlice(sealed, 0, length);
-    const received = bytesSlice(sealed, length, 16);
-    if (!constantTimeEqual(received, tag(schedule, nonce, aad, ciphertext))) { wipeBytes(schedule); return err("gcm: authentication failed"); }
-    const plaintext = crypt(schedule, nonce, ciphertext);
-    wipeBytes(schedule);
+    const rk = aes128Schedule(key);
+    const mask = bytesNew(16); aesCtr(rk, counterBlock(nonce, 1), mask, 0, 16);
+    const expected = tag(rk, aad, sealed, 0, length, mask, 0);
+    wipeBytes(mask);
+    if (!constantTimeEqual(bytesSlice(sealed, length, 16), expected)) { aesWipe(rk); return err("gcm: authentication failed"); }
+    const plaintext = bytesSlice(sealed, 0, length);
+    aesCtr(rk, counterBlock(nonce, 2), plaintext, 0, length);
+    aesWipe(rk);
     return plaintext;
 }
 

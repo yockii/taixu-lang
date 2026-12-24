@@ -1,0 +1,555 @@
+// ============================================================================
+// gui/shapes —— 抗锯齿形状：圆、椭圆、环、圆角矩形与框、多边形、折线、线段、锥形线段、路径（直线、二次与三次贝塞尔）。
+//
+// 形状是数据：构造函数只记逻辑像素（DIP）整数参数，画的时候按缩放 k（x100）换成物理像素、展平、光栅。画法四个：
+// fillShape／fillShapeA（填充、带 alpha）、strokeShape／strokeShapeA（居中描边），画布版 paintShape／paintShapeA／paintStroke／
+// paintStrokeA 取画布的 k、偏移与裁剪。选项是形状上的字段，用结构更新写：
+//   fillShape(s, { ...disc(40, 40, 3), aa: false }, 0xFFFFFF, k)          // 关抗锯齿（像素风）
+//   strokeShape(s, { ...polyline(pts), cap: CAP_ROUND, join: JOIN_ROUND }, 6, 0x203040, k)
+//   fillShape(s, { ...polygon(star), rule: RULE_EVENODD }, 0xF0C020, k)
+//
+// 换算：圆、椭圆、环的包围盒与圆角矩形、框的四条边按边换算成整像素（同 surfaceFillRectDip，与相邻矩形拼接、边缘锐利），
+// 圆心与半轴由取整后的边得出；圆角矩形框的厚度同 paintStrokeRect，换成整像素（至少 1）由外沿向内；圆角半径、椭圆环的厚度、多边形与路径各点、线段与锥形的端点和半径、线宽按 k 精确缩放到 1/256 像素。
+// 光栅是整数的（engine/shape），各平台逐字节相同。尺寸、半径、线宽不为正时不画，但仍记一条绘制记录（包围盒为空）。
+// 绘制记录的投影行：shape x= y= w= h=（物理像素包围盒）color= a= 之后是 fill 或 stroke 与形状的逻辑参数、k、aa、rule。
+// ============================================================================
+
+import { Canvas } from "gui/components";
+import { dipToPxK } from "gui/surface";
+import { Surf, surfOk, surfAt, rRecordShape } from "./engine/raster";
+import { Outline, Box, olNew, olMove, olLine, olClose, olQuad, olCubic, olEllipse, olRoundRect, olTaper, olStroke, floorDiv } from "./engine/shape";
+import { shFill } from "./engine/shape_raster";
+
+/// 填充规则：非零环绕（缺省）。
+export const RULE_NONZERO: int = 0;
+/// 填充规则：奇偶。
+export const RULE_EVENODD: int = 1;
+/// 端帽：平帽（缺省，止于端点）。
+export const CAP_BUTT: int = 0;
+/// 端帽：圆帽。
+export const CAP_ROUND: int = 1;
+/// 端帽：方帽（向外延半个线宽）。
+export const CAP_SQUARE: int = 2;
+/// 连接：斜接（缺省；斜接长超过线宽 4 倍时改平接）。
+export const JOIN_MITER: int = 0;
+/// 连接：圆接。
+export const JOIN_ROUND: int = 1;
+/// 连接：平接。
+export const JOIN_BEVEL: int = 2;
+
+const K_DISC: int = 1;
+const K_ELLIPSE: int = 2;
+const K_RING: int = 3;
+const K_RRECT: int = 4;
+const K_RRING: int = 5;
+const K_POLY: int = 6;
+const K_PLINE: int = 7;
+const K_LINE: int = 8;
+const K_TAPER: int = 9;
+const K_PATH: int = 10;
+
+const C_MOVE: int = 0;
+const C_LINE: int = 1;
+const C_QUAD: int = 2;
+const C_CUBIC: int = 3;
+const C_CLOSE: int = 4;
+
+const DIP_LIM: int = 16777216; // 逻辑坐标钳到 ±2^24
+const HW_LIM: int = 1048576; // 半线宽上限 4096 像素（1/256 像素单位）
+const NO_CLIP: int = 1073741824;
+
+/// 形状：kind 与 v 由构造函数填（v 为逻辑参数或路径命令）；aa、rule、cap、join 是画法选项。
+export struct Shape {
+    kind: int,
+    v: List<int>,
+    aa: bool,
+    rule: int,
+    cap: int,
+    join: int,
+}
+
+function make(kind: int, vals: List<int>): Shape {
+    const s: Shape = { kind: kind, v: vals, aa: true, rule: RULE_NONZERO, cap: CAP_BUTT, join: JOIN_MITER };
+    return s;
+}
+
+function copyInts(xs: List<int>): List<int> {
+    const out: List<int> = listNew();
+    for (x in xs) {
+        listPush(out, x);
+    }
+    return out;
+}
+
+// —— 构造 ——
+
+/// 实心圆：圆心 (cx, cy)，半径 r。
+export function disc(cx: int, cy: int, r: int): Shape {
+    return make(K_DISC, [cx, cy, r]);
+}
+
+/// 椭圆：圆心 (cx, cy)，半轴 rx、ry。
+export function ellipse(cx: int, cy: int, rx: int, ry: int): Shape {
+    return make(K_ELLIPSE, [cx, cy, rx, ry]);
+}
+
+/// 椭圆环：外沿为半轴 rx、ry 的椭圆，向内厚 t（t 不小于半轴时为实心椭圆）；rx = ry 即圆环。
+export function ring(cx: int, cy: int, rx: int, ry: int, t: int): Shape {
+    return make(K_RING, [cx, cy, rx, ry, t]);
+}
+
+/// 圆角矩形：左上 (x, y)、宽高 w、h，圆角半径 r（钳到短边一半；0 即直角矩形）。
+export function roundRect(x: int, y: int, w: int, h: int, r: int): Shape {
+    return make(K_RRECT, [x, y, w, h, r]);
+}
+
+/// 圆角矩形框：外沿同 roundRect(x, y, w, h, r)，向内厚 t；厚度同 paintStrokeRect 换成整像素（至少 1），四边一样厚，
+/// r 为 0、t 为 1 时与 paintStrokeRect 逐像素相同。内框空时为实心。
+export function roundRectRing(x: int, y: int, w: int, h: int, r: int, t: int): Shape {
+    return make(K_RRING, [x, y, w, h, r, t]);
+}
+
+/// 多边形：pts 为 [x0, y0, x1, y1, ...]（拷贝一份），自动闭合；不足 3 点时填充为空。
+export function polygon(pts: List<int>): Shape {
+    return make(K_POLY, copyInts(pts));
+}
+
+/// 折线：pts 为 [x0, y0, x1, y1, ...]（拷贝一份），不闭合；用于描边（填充按闭合算）。
+export function polyline(pts: List<int>): Shape {
+    return make(K_PLINE, copyInts(pts));
+}
+
+/// 线段 (x0, y0)→(x1, y1)；用于描边（粗线段＝strokeShape 加线宽，圆头用 cap: CAP_ROUND）。
+export function line(x0: int, y0: int, x1: int, y1: int): Shape {
+    return make(K_LINE, [x0, y0, x1, y1]);
+}
+
+/// 锥形线段：两端为圆心 (x0, y0) 半径 r0 与 (x1, y1) 半径 r1 的圆，侧边为两圆外公切线；用于填充。一圆含另一圆时为大圆。
+export function taper(x0: int, y0: int, r0: int, x1: int, y1: int, r1: int): Shape {
+    return make(K_TAPER, [x0, y0, r0, x1, y1, r1]);
+}
+
+/// 空路径；用 moveTo／lineTo／quadTo／cubicTo／closePath 追加（形状按值传入，命令表共享）。第一条画线命令前没有 moveTo 时，
+/// 它的第一个点（直线的终点、曲线的第一个控制点）作起点。填充时每条子路径都按闭合算。
+export function path(): Shape {
+    return make(K_PATH, listNew());
+}
+
+/// 开一条子路径，起点 (x, y)。
+export function moveTo(p: Shape, x: int, y: int): void {
+    pathCmd(p, C_MOVE, [x, y]);
+}
+
+/// 直线到 (x, y)（还没有起点时作起点）。
+export function lineTo(p: Shape, x: int, y: int): void {
+    pathCmd(p, C_LINE, [x, y]);
+}
+
+/// 二次贝塞尔：经控制点 (cx, cy) 到 (x, y)。
+export function quadTo(p: Shape, cx: int, cy: int, x: int, y: int): void {
+    pathCmd(p, C_QUAD, [cx, cy, x, y]);
+}
+
+/// 三次贝塞尔：经控制点 (c1x, c1y)、(c2x, c2y) 到 (x, y)。
+export function cubicTo(p: Shape, c1x: int, c1y: int, c2x: int, c2y: int, x: int, y: int): void {
+    pathCmd(p, C_CUBIC, [c1x, c1y, c2x, c2y, x, y]);
+}
+
+/// 闭合当前子路径（描边时首尾用连接）；之后的画线命令从该子路径的起点另起一条。
+export function closePath(p: Shape): void {
+    listPush(p.v, C_CLOSE);
+}
+
+function pathCmd(p: Shape, cmd: int, args: List<int>): void {
+    if (p.kind != K_PATH) {
+        return;
+    }
+    listPush(p.v, cmd);
+    for (a in args) {
+        listPush(p.v, a);
+    }
+}
+
+// —— 画 ——
+
+/// 填充形状（不透明）；k 为缩放 x100。
+export function fillShape(s: int, sh: Shape, color: int, k: int): void {
+    fillShapeA(s, sh, color, 255, k);
+}
+
+/// 按 alpha（0..255）填充形状；同一形状内部的重叠只混合一次。
+export function fillShapeA(s: int, sh: Shape, color: int, alpha: int, k: int): void {
+    if (surfOk(s)) {
+        drawOn(surfAt(s), sh, 0, 0, k, 0, 0, NO_CLIP, NO_CLIP, false, 0, color, alpha, true);
+    }
+}
+
+/// 描边（不透明）：沿轮廓居中，线宽 width（DIP）；闭合轮廓首尾用连接，开放的两端用端帽。
+export function strokeShape(s: int, sh: Shape, width: int, color: int, k: int): void {
+    strokeShapeA(s, sh, width, color, 255, k);
+}
+
+/// 按 alpha 描边；整条描边一次混合，段与连接的重叠处不会加深。
+export function strokeShapeA(s: int, sh: Shape, width: int, color: int, alpha: int, k: int): void {
+    if (surfOk(s)) {
+        drawOn(surfAt(s), sh, 0, 0, k, 0, 0, NO_CLIP, NO_CLIP, true, width, color, alpha, true);
+    }
+}
+
+/// 画布上填充：坐标为画布内容坐标（先减画布偏移），k 与裁剪取画布的；完全裁掉时不画也不记录。
+export function paintShape(c: Ref<Canvas>, sh: Shape, color: int): void {
+    paintShapeA(c, sh, color, 255);
+}
+
+/// 画布上按 alpha 填充。
+export function paintShapeA(c: Ref<Canvas>, sh: Shape, color: int, alpha: int): void {
+    if (surfOk(c.h)) {
+        drawOn(surfAt(c.h), sh, c.off_x, c.off_y, c.k, c.clip_x, c.clip_y, c.clip_x + c.clip_w, c.clip_y + c.clip_h, false, 0, color, alpha, false);
+    }
+}
+
+/// 画布上描边。
+export function paintStroke(c: Ref<Canvas>, sh: Shape, width: int, color: int): void {
+    paintStrokeA(c, sh, width, color, 255);
+}
+
+/// 画布上按 alpha 描边。
+export function paintStrokeA(c: Ref<Canvas>, sh: Shape, width: int, color: int, alpha: int): void {
+    if (surfOk(c.h)) {
+        drawOn(surfAt(c.h), sh, c.off_x, c.off_y, c.k, c.clip_x, c.clip_y, c.clip_x + c.clip_w, c.clip_y + c.clip_h, true, width, color, alpha, false);
+    }
+}
+
+function drawOn(sf: Surf, sh: Shape, ox: int, oy: int, k0: int, cx0: int, cy0: int, cx1: int, cy1: int, stroke: bool, width: int, color: int, alpha: int, keepEmpty: bool): void {
+    const k: int = clampI(k0, 1, 1000);
+    const a: int = clampI(alpha, 0, 255);
+    let o: Outline = outlineOf(sh, k, ox, oy);
+    let rule: int = sh.rule;
+    if (stroke) {
+        let hw: int = 0;
+        if (width > 0) {
+            hw = clampI(fx(width, k), 0, 2 * HW_LIM) / 2;
+        }
+        o = olStroke(o, hw, sh.cap, sh.join);
+        rule = RULE_NONZERO;
+    }
+    const b: Box = shFill(sf, o, rule, sh.aa, color, a, cx0, cy0, cx1, cy1);
+    if (!keepEmpty && (b.w <= 0 || b.h <= 0)) {
+        return;
+    }
+    rRecordShape(sf, b.x, b.y, b.w, b.h, color, a, descOf(sh, ox, oy, k, stroke, width));
+}
+
+function clampI(v: int, lo: int, hi: int): int {
+    if (v < lo) {
+        return lo;
+    }
+    if (v > hi) {
+        return hi;
+    }
+    return v;
+}
+
+// 逻辑坐标 → 1/256 像素（精确缩放，半数向大）。
+function fx(v: int, k: int): int {
+    return floorDiv(clampI(v, -DIP_LIM, DIP_LIM) * k * 256 + 50, 100);
+}
+
+// 逻辑坐标 → 按边换算的整像素，再记成 1/256 像素。
+function ex(v: int, k: int): int {
+    return dipToPxK(clampI(v, -DIP_LIM, DIP_LIM), k) * 256;
+}
+
+function at(v: List<int>, i: int): int {
+    return listTryGet(v, i) catch 0;
+}
+
+function outlineOf(sh: Shape, k: int, ox: int, oy: int): Outline {
+    const o: Outline = olNew();
+    const v: List<int> = sh.v;
+    const kind: int = sh.kind;
+    if (kind == K_DISC || kind == K_ELLIPSE || kind == K_RING) {
+        const cx: int = at(v, 0) - ox;
+        const cy: int = at(v, 1) - oy;
+        const rx: int = at(v, 2);
+        let ry: int = rx;
+        if (kind != K_DISC) {
+            ry = at(v, 3);
+        }
+        if (rx <= 0 || ry <= 0) {
+            return o;
+        }
+        const L: int = ex(cx - rx, k);
+        const R: int = ex(cx + rx, k);
+        const T: int = ex(cy - ry, k);
+        const B: int = ex(cy + ry, k);
+        const ccx: int = (L + R) / 2;
+        const ccy: int = (T + B) / 2;
+        const arx: int = (R - L) / 2;
+        const ary: int = (B - T) / 2;
+        if (kind == K_RING) {
+            const t: int = at(v, 4);
+            if (t <= 0) {
+                return o;
+            }
+            olEllipse(o, ccx, ccy, arx, ary, false);
+            const tp: int = fx(t, k);
+            olEllipse(o, ccx, ccy, arx - tp, ary - tp, true);
+        } else {
+            olEllipse(o, ccx, ccy, arx, ary, false);
+        }
+    } else if (kind == K_RRECT || kind == K_RRING) {
+        const x: int = at(v, 0) - ox;
+        const y: int = at(v, 1) - oy;
+        const w: int = at(v, 2);
+        const h: int = at(v, 3);
+        if (w <= 0 || h <= 0) {
+            return o;
+        }
+        const x0: int = ex(x, k);
+        const y0: int = ex(y, k);
+        const x1: int = ex(x + w, k);
+        const y1: int = ex(y + h, k);
+        const rr: int = maxI(0, fx(at(v, 4), k));
+        if (kind == K_RRECT) {
+            olRoundRect(o, x0, y0, x1, y1, rr, false);
+        } else {
+            const t: int = at(v, 5);
+            if (t <= 0) {
+                return o;
+            }
+            olRoundRect(o, x0, y0, x1, y1, rr, false);
+            // 厚度按 paintStrokeRect：换算成整像素（至少 1），由外沿向内，四边一样厚。
+            const tp: int = maxI(1, dipToPxK(clampI(t, 0, DIP_LIM), k)) * 256;
+            olRoundRect(o, x0 + tp, y0 + tp, x1 - tp, y1 - tp, maxI(0, rr - tp), true);
+        }
+    } else if (kind == K_POLY || kind == K_PLINE) {
+        const n: int = listLen(v) / 2;
+        let i: int = 0;
+        while (i < n) {
+            olLine(o, fx(at(v, i * 2) - ox, k), fx(at(v, i * 2 + 1) - oy, k)); // 第一点时 olLine 开一条子轮廓
+            i = i + 1;
+        }
+        if (kind == K_POLY && n > 0) {
+            olClose(o);
+        }
+    } else if (kind == K_LINE) {
+        olMove(o, fx(at(v, 0) - ox, k), fx(at(v, 1) - oy, k));
+        olLine(o, fx(at(v, 2) - ox, k), fx(at(v, 3) - oy, k));
+    } else if (kind == K_TAPER) {
+        olTaper(o, fx(at(v, 0) - ox, k), fx(at(v, 1) - oy, k), fx(at(v, 2), k), fx(at(v, 3) - ox, k), fx(at(v, 4) - oy, k), fx(at(v, 5), k));
+    } else if (kind == K_PATH) {
+        pathOutline(o, v, k, ox, oy);
+    }
+    return o;
+}
+
+function maxI(a: int, b: int): int {
+    if (a > b) {
+        return a;
+    }
+    return b;
+}
+
+function pathOutline(o: Outline, v: List<int>, k: int, ox: int, oy: int): void {
+    const n: int = listLen(v);
+    let i: int = 0;
+    let sx: int = 0;
+    let sy: int = 0;
+    let open: bool = false;
+    let started: bool = false;
+    while (i < n) {
+        const cmd: int = at(v, i);
+        if (cmd == C_MOVE) {
+            sx = fx(at(v, i + 1) - ox, k);
+            sy = fx(at(v, i + 2) - oy, k);
+            olMove(o, sx, sy);
+            open = true;
+            started = true;
+            i = i + 3;
+        } else if (cmd == C_CLOSE) {
+            if (open) {
+                olClose(o);
+                open = false;
+            }
+            i = i + 1;
+        } else {
+            if (!open && !started) {
+                // 还没有起点：画线命令的第一个点（直线的终点、曲线的第一个控制点）作起点。
+                sx = fx(at(v, i + 1) - ox, k);
+                sy = fx(at(v, i + 2) - oy, k);
+                started = true;
+            }
+            if (!open) {
+                olMove(o, sx, sy);
+                open = true;
+            }
+            if (cmd == C_LINE) {
+                olLine(o, fx(at(v, i + 1) - ox, k), fx(at(v, i + 2) - oy, k));
+                i = i + 3;
+            } else if (cmd == C_QUAD) {
+                olQuad(o, fx(at(v, i + 1) - ox, k), fx(at(v, i + 2) - oy, k), fx(at(v, i + 3) - ox, k), fx(at(v, i + 4) - oy, k));
+                i = i + 5;
+            } else if (cmd == C_CUBIC) {
+                olCubic(o, fx(at(v, i + 1) - ox, k), fx(at(v, i + 2) - oy, k), fx(at(v, i + 3) - ox, k), fx(at(v, i + 4) - oy, k), fx(at(v, i + 5) - ox, k), fx(at(v, i + 6) - oy, k));
+                i = i + 7;
+            } else {
+                i = n;
+            }
+        }
+    }
+}
+
+// —— 投影描述 ——
+
+const MAX_NUMS: int = 64;
+
+function descOf(sh: Shape, ox: int, oy: int, k: int, stroke: bool, width: int): string {
+    let head: string = "fill ";
+    if (stroke) {
+        head = "stroke width=" + toStr(width) + " cap=" + capName(sh.cap) + " join=" + joinName(sh.join) + " ";
+    }
+    let tail: string = " k=" + toStr(k) + " aa=" + (sh.aa ? "1" : "0");
+    if (!stroke) {
+        tail = tail + " rule=" + (sh.rule == RULE_EVENODD ? "evenodd" : "nonzero");
+    }
+    return head + geomOf(sh, ox, oy) + tail;
+}
+
+function capName(c: int): string {
+    if (c == CAP_ROUND) {
+        return "round";
+    }
+    if (c == CAP_SQUARE) {
+        return "square";
+    }
+    return "butt";
+}
+
+function joinName(j: int): string {
+    if (j == JOIN_ROUND) {
+        return "round";
+    }
+    if (j == JOIN_BEVEL) {
+        return "bevel";
+    }
+    return "miter";
+}
+
+// 名字表依次对应 v 的各项；x 类减 ox、y 类减 oy（画布偏移），其余照写。
+function named(v: List<int>, names: List<string>, axes: List<int>, ox: int, oy: int): string {
+    let out: string = "";
+    let i: int = 0;
+    while (i < listLen(names)) {
+        let val: int = at(v, i);
+        const ax: int = listGet(axes, i);
+        if (ax == 1) {
+            val = val - ox;
+        } else if (ax == 2) {
+            val = val - oy;
+        }
+        out = out + " " + listGet(names, i) + "=" + toStr(val);
+        i = i + 1;
+    }
+    return out;
+}
+
+function geomOf(sh: Shape, ox: int, oy: int): string {
+    const v: List<int> = sh.v;
+    const kind: int = sh.kind;
+    if (kind == K_DISC) {
+        return "disc" + named(v, ["cx", "cy", "r"], [1, 2, 0], ox, oy);
+    }
+    if (kind == K_ELLIPSE) {
+        return "ellipse" + named(v, ["cx", "cy", "rx", "ry"], [1, 2, 0, 0], ox, oy);
+    }
+    if (kind == K_RING) {
+        return "ring" + named(v, ["cx", "cy", "rx", "ry", "t"], [1, 2, 0, 0, 0], ox, oy);
+    }
+    if (kind == K_RRECT) {
+        return "round_rect" + named(v, ["x", "y", "w", "h", "r"], [1, 2, 0, 0, 0], ox, oy);
+    }
+    if (kind == K_RRING) {
+        return "round_rect_ring" + named(v, ["x", "y", "w", "h", "r", "t"], [1, 2, 0, 0, 0, 0], ox, oy);
+    }
+    if (kind == K_LINE) {
+        return "line" + named(v, ["x0", "y0", "x1", "y1"], [1, 2, 1, 2], ox, oy);
+    }
+    if (kind == K_TAPER) {
+        return "taper" + named(v, ["x0", "y0", "r0", "x1", "y1", "r1"], [1, 2, 0, 1, 2, 0], ox, oy);
+    }
+    if (kind == K_POLY || kind == K_PLINE) {
+        let name: string = "polygon";
+        if (kind == K_PLINE) {
+            name = "polyline";
+        }
+        return name + " pts=" + ptsOf(v, 0, listLen(v) / 2 * 2, ox, oy);
+    }
+    if (kind == K_PATH) {
+        return "path cmds=" + cmdsOf(v, ox, oy);
+    }
+    return "unknown";
+}
+
+// v[from, to) 的点写成 "x,y x,y …"，超过 MAX_NUMS 个数时截断并写 +N（N 为未写的数的个数）。
+function ptsOf(v: List<int>, from: int, to: int, ox: int, oy: int): string {
+    let out: string = "";
+    let i: int = from;
+    while (i + 1 < to) {
+        if (i - from >= MAX_NUMS) {
+            return out + " +" + toStr(to - i);
+        }
+        if (i > from) {
+            out = out + " ";
+        }
+        out = out + toStr(at(v, i) - ox) + "," + toStr(at(v, i + 1) - oy);
+        i = i + 2;
+    }
+    return out;
+}
+
+function cmdsOf(v: List<int>, ox: int, oy: int): string {
+    let out: string = "";
+    let nums: int = 0;
+    let i: int = 0;
+    const n: int = listLen(v);
+    while (i < n) {
+        const cmd: int = at(v, i);
+        let argc: int = 0;
+        let letter: string = "Z";
+        if (cmd == C_MOVE) {
+            letter = "M";
+            argc = 2;
+        } else if (cmd == C_LINE) {
+            letter = "L";
+            argc = 2;
+        } else if (cmd == C_QUAD) {
+            letter = "Q";
+            argc = 4;
+        } else if (cmd == C_CUBIC) {
+            letter = "C";
+            argc = 6;
+        }
+        if (nums >= MAX_NUMS) {
+            return out + " +" + toStr(n - i);
+        }
+        if (i > 0) {
+            out = out + " ";
+        }
+        out = out + letter;
+        let j: int = 0;
+        while (j < argc) {
+            let val: int = at(v, i + 1 + j);
+            if (j % 2 == 0) {
+                val = val - ox;
+            } else {
+                val = val - oy;
+            }
+            out = out + " " + toStr(val);
+            j = j + 1;
+        }
+        nums = nums + argc;
+        i = i + 1 + argc;
+    }
+    return out;
+}

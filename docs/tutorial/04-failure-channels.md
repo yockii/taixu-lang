@@ -31,8 +31,8 @@ function timesTen(a: int, b: int): int | Error {
 ```tx
 const a = div(9, 3) catch -1;            // ① 默认值：失败取默认
 div(1, 0) catch (e) {                    // ② 绑定块：e.message 诊断；
-    print("blocked:" + e.message);       //    成功侧非 void 时块须发散
-    return -1;                           //    （return/panic）
+    print("blocked:" + e.message);       //    成功侧非 void 时块须离开：
+    return -1;                           //    return、panic，循环里还可 break／continue
 };
 const m: int? = div(4, 2) catch None;    // ③ 降级：T | Error → T?
 const c = firstChar("") ?? -1;           // a ?? b 即 a catch b（None 与 Error 都合并）
